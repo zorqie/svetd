@@ -135,12 +135,41 @@ pub fn start_web_server(
                 });
             });
 
+            let group_store_post = group_store.clone();
+            let cue_store_post = cue_store.clone();
+
             let app = Router::new()
                 .route(
                     "/console",
                     post(move |Json(payload): Json<ConsoleReq>| {
                         let cmd = payload.form.command;
-                        if let Ok(Some(cue)) = crate::input::parser::parse_command_line(&cmd) {
+                        
+                        let mut resolver = |prefix: &str, name: &str| -> String {
+                            match prefix {
+                                "g" => {
+                                    if let Ok(store) = group_store_post.read() {
+                                        for (id, g) in store.groups.iter() {
+                                            if g.name.eq_ignore_ascii_case(name) || g.name.replace(" ", "_").eq_ignore_ascii_case(name) {
+                                                return id.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                                "q" => {
+                                    if let Ok(store) = cue_store_post.read() {
+                                        for (id, q) in store.cues.iter() {
+                                            if q.name.eq_ignore_ascii_case(name) || q.name.replace(" ", "_").eq_ignore_ascii_case(name) {
+                                                return id.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            format!("{}{}", prefix, name)
+                        };
+
+                        if let Ok(Some(cue)) = crate::input::parser::parse_command_line(&cmd, &mut resolver) {
                             let _ = cue_tx.send(cue);
                         }
                         async { "OK" }

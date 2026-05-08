@@ -1,8 +1,8 @@
-use crate::engine::command::{Command, Cue, Duration, Value};
+use crate::engine::command::{Command, Cue, Duration, SystemCommand, Value};
 use crate::engine::effects::{Easing, Effect, MathMethod};
 use crate::engine::target::{ChannelList, Target};
-use std::sync::{LazyLock, Mutex};
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Default)]
 pub struct ParserState {
@@ -14,21 +14,95 @@ pub struct ParserState {
 pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
     LazyLock::new(|| Mutex::new(ParserState::default()));
 
-pub fn parse_command_line(line: &str) -> Result<Option<Cue>, String> {
+pub fn parse_command_line(
+    line: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+) -> Result<Option<Cue>, String> {
     let mut state = PARSER_STATE.lock().unwrap();
     let line = line.trim();
-    if line.to_lowercase().starts_with("go ") {
-        let list = line[3..].trim().to_string();
-        let mut cue = Cue::new("CLI", vec![Command::StartCueList { list }]);
+    let lower_line = line.to_lowercase();
+
+    if lower_line == "clear" {
+        return Ok(Some(Cue::new_system(
+            "CLI",
+            vec![SystemCommand::ClearWorkspace {
+                workspace: "programmer".to_string(),
+            }],
+        )));
+    } else if lower_line == "clear live" {
+        return Ok(Some(Cue::new_system(
+            "CLI",
+            vec![SystemCommand::ClearWorkspace {
+                workspace: "live".to_string(),
+            }],
+        )));
+    } else if lower_line == "clear all" {
+        return Ok(Some(Cue::new_system(
+            "CLI",
+            vec![SystemCommand::ClearWorkspace {
+                workspace: "all".to_string(),
+            }],
+        )));
+    } else if lower_line.starts_with("save ") {
+        let remainder = line[5..].trim();
+        if remainder.to_lowercase().starts_with("q") && remainder.contains("=") {
+            let parts: Vec<&str> = remainder.splitn(2, '=').collect();
+            let q_id = parts[0].trim().to_lowercase();
+            let q_name = parts[1].trim().to_string();
+            return Ok(Some(Cue::new_system(
+                "CLI",
+                vec![SystemCommand::SaveProgrammer {
+                    name: q_name,
+                    id: Some(q_id),
+                }],
+            )));
+        } else {
+            return Ok(Some(Cue::new_system(
+                "CLI",
+                vec![SystemCommand::SaveProgrammer {
+                    name: remainder.to_string(),
+                    id: None,
+                }],
+            )));
+        }
+    }
+
+    if lower_line.starts_with("go ") {
+        let arg = line[3..].trim().to_string();
+        let cmd = if arg.to_lowercase().starts_with("q") {
+            SystemCommand::StartCue { cue: arg }
+        } else {
+            SystemCommand::StartCueList { list: arg }
+        };
+        let mut cue = Cue::new_system("CLI", vec![cmd]);
         cue.raw_commands = vec![line.to_string()];
         return Ok(Some(cue));
     }
-    
-    if line.to_lowercase().starts_with("stop ") {
-        let list = line[5..].trim().to_string();
-        let mut cue = Cue::new("CLI", vec![Command::StopCueList { list }]);
+
+    if lower_line.starts_with("stop ") {
+        let arg = line[5..].trim().to_string();
+        let cmd = if arg.to_lowercase().starts_with("q") {
+            SystemCommand::StopCue { cue: arg }
+        } else {
+            SystemCommand::StopCueList { list: arg }
+        };
+        let mut cue = Cue::new_system("CLI", vec![cmd]);
         cue.raw_commands = vec![line.to_string()];
         return Ok(Some(cue));
+    }
+
+    if lower_line.starts_with("add q") {
+        let cue_name = line[4..].trim().to_string();
+        let mut cue_obj = Cue::new_system("CLI", vec![SystemCommand::AddCue { cue: cue_name }]);
+        cue_obj.raw_commands = vec![line.to_string()];
+        return Ok(Some(cue_obj));
+    }
+
+    if lower_line.starts_with("sub q") {
+        let cue_name = line[4..].trim().to_string();
+        let mut cue_obj = Cue::new_system("CLI", vec![SystemCommand::SubCue { cue: cue_name }]);
+        cue_obj.raw_commands = vec![line.to_string()];
+        return Ok(Some(cue_obj));
     }
 
     if line.is_empty() || line.eq_ignore_ascii_case("go") {
@@ -48,7 +122,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Cue>, String> {
         line
     };
 
-    if let Some(mut cmds) = parse_command(line_to_parse, &mut state) {
+    if let Some(mut cmds) = parse_command(line_to_parse, &mut state, resolver) {
         if is_delayed {
             state.pending_commands.append(&mut cmds);
             Ok(None)
@@ -63,7 +137,11 @@ pub fn parse_command_line(line: &str) -> Result<Option<Cue>, String> {
     }
 }
 
-pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>> {
+pub fn parse_command(
+    line: &str,
+    state: &mut ParserState,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+) -> Option<Vec<Command>> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -75,7 +153,7 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
     let target = if target_str.is_empty() {
         state.last_target.clone()?
     } else {
-        let t = parse_target(target_str)?;
+        let t = parse_target(target_str, resolver)?;
         state.last_target = Some(t.clone());
         t
     };
@@ -97,9 +175,17 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
         }
 
         let effect_name = args[0].trim().to_lowercase();
-        
-        let min_str = if args.len() > 1 && !args[1].trim().is_empty() { args[1].trim() } else { "0" };
-        let max_str = if args.len() > 2 && !args[2].trim().is_empty() { args[2].trim() } else { "100" };
+
+        let min_str = if args.len() > 1 && !args[1].trim().is_empty() {
+            args[1].trim()
+        } else {
+            "0"
+        };
+        let max_str = if args.len() > 2 && !args[2].trim().is_empty() {
+            args[2].trim()
+        } else {
+            "100"
+        };
         let min_val = min_str.replace("%", "").parse::<f32>().unwrap_or(0.0);
         let max_val = max_str.replace("%", "").parse::<f32>().unwrap_or(100.0);
         let arg_offset = 3;
@@ -129,8 +215,8 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
         };
         let method = match method_str.as_str() {
             "add" => MathMethod::Add,
-            "subtract" => MathMethod::Subtract,
-            "multiply" => MathMethod::Multiply,
+            "sub" | "subtract" => MathMethod::Subtract,
+            "mul" | "multiply" => MathMethod::Multiply,
             _ => MathMethod::Absolute,
         };
 
@@ -160,10 +246,7 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
             }
         };
 
-        Command::StartEffect {
-            target,
-            effect,
-        }
+        Command::StartEffect { target, effect }
     } else if let Some(saved_effect) = state.saved_effects.get(action_str) {
         Command::StartEffect {
             target,
@@ -178,7 +261,11 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
             255.0
         } else {
             let num = val_str.replace("%", "").parse::<f32>().unwrap_or(0.0);
-            if val_str.contains("%") { num * 2.55 } else { num }
+            if val_str.contains("%") {
+                num * 2.55
+            } else {
+                num
+            }
         };
         let duration = parse_duration(dur_str).unwrap_or(Duration::Time(0.0));
 
@@ -195,7 +282,7 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
         } else {
             action_str
         };
-        
+
         let mut multiplier = 1.0;
         if val_str.ends_with('%') {
             val_str = &val_str[..val_str.len() - 1];
@@ -236,7 +323,10 @@ pub fn parse_command(line: &str, state: &mut ParserState) -> Option<Vec<Command>
     Some(vec![command])
 }
 
-fn parse_target(target_str: &str) -> Option<Target> {
+fn parse_target(
+    target_str: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+) -> Option<Target> {
     let mut channels = Vec::new();
     let mut fixtures = Vec::new();
     let mut groups = Vec::new();
@@ -249,7 +339,17 @@ fn parse_target(target_str: &str) -> Option<Target> {
 
         let lower = part.to_lowercase();
         if lower.starts_with('g') {
-            groups.push(part[1..].to_string());
+            let id_str = &part[1..];
+            let resolved = if id_str
+                .chars()
+                .next()
+                .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+            {
+                resolver("g", id_str)
+            } else {
+                format!("g{}", id_str)
+            };
+            groups.push(resolved);
         } else if lower.starts_with('f') {
             let f_part = &lower[1..];
             if f_part.contains("..") {
@@ -265,7 +365,16 @@ fn parse_target(target_str: &str) -> Option<Target> {
             } else if let Ok(num) = f_part.parse::<u16>() {
                 fixtures.push(format!("F{}", num));
             } else {
-                fixtures.push(part[1..].to_string()); // use original case or lower?
+                let resolved = if f_part
+                    .chars()
+                    .next()
+                    .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+                {
+                    resolver("f", f_part)
+                } else {
+                    format!("F{}", f_part)
+                };
+                fixtures.push(resolved);
             }
         } else if lower.chars().next().map_or(false, |c| c.is_ascii_digit()) {
             if lower.contains("..") {

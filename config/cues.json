@@ -2,6 +2,7 @@
   "cues": {
     "q1": {
       "name": "Initial Test Cue",
+      "priority": 50,
       "raw_commands": [
         "1..5,10,12..14@80/3",
         "gTop@cycle(0,255,4b)"
@@ -23,32 +24,27 @@
           }
         },
         {
-          "StartEffect": {
+          "SetLevel": {
             "target": {
               "Groups": [
-                "Top"
+                "gTop"
               ]
             },
-            "effect": {
-              "Cycle": {
-                "min_val": 0.0,
-                "max_val": 255.0,
-                "duration": {
-                  "Tempo": 4.0
-                },
-                "easing": "Sine",
-                "method": "Absolute"
-              }
+            "value": {
+              "Semantic": "cycle(0,255,4b)"
             }
           }
         }
       ]
     },
-    "q3": {
-      "name": "simple red",
+    "q99": {
+      "name": "Test Cue",
+      "priority": 50,
       "raw_commands": [
-        "1..48*3@255",
-        "2..48*3@0/1s"
+        "1..48*3@50",
+        "2..48*6@50",
+        "add q4",
+        "add q4"
       ],
       "commands": [
         {
@@ -57,22 +53,56 @@
               "Channels": "1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46"
             },
             "value": {
-              "Numeric": 255.0
+              "Numeric": 50.0
             }
           }
         },
         {
-          "StartEffect": {
+          "SetLevel": {
             "target": {
-              "Channels": "2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47"
+              "Channels": "2,8,14,20,26,32,38,44"
             },
-            "effect": {
-              "Fade": {
-                "target_val": 0.0,
-                "duration": {
-                  "Time": 1.0
-                }
-              }
+            "value": {
+              "Numeric": 50.0
+            }
+          }
+        },
+        {
+          "IncludeCue": {
+            "cue": "q4"
+          }
+        }
+      ]
+    },
+    "q100": {
+      "name": "Top Red",
+      "priority": 50,
+      "raw_commands": [
+        "gTop@50",
+        "gTop@Red"
+      ],
+      "commands": [
+        {
+          "SetLevel": {
+            "target": {
+              "Groups": [
+                "g1"
+              ]
+            },
+            "value": {
+              "Numeric": 50.0
+            }
+          }
+        },
+        {
+          "SetColor": {
+            "target": {
+              "Groups": [
+                "g1"
+              ]
+            },
+            "color": {
+              "Semantic": "red"
             }
           }
         }
@@ -80,6 +110,7 @@
     },
     "q4": {
       "name": "simple green",
+      "priority": 50,
       "raw_commands": [
         "2..48*3@255",
         "1..48*3@0/1s"
@@ -112,8 +143,44 @@
         }
       ]
     },
+    "q3": {
+      "name": "simple red",
+      "priority": 50,
+      "raw_commands": [
+        "1..48*3@255",
+        "2..48*3@0/1s"
+      ],
+      "commands": [
+        {
+          "SetLevel": {
+            "target": {
+              "Channels": "1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46"
+            },
+            "value": {
+              "Numeric": 255.0
+            }
+          }
+        },
+        {
+          "StartEffect": {
+            "target": {
+              "Channels": "2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47"
+            },
+            "effect": {
+              "Fade": {
+                "target_val": 0.0,
+                "duration": {
+                  "Time": 1.0
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "q2": {
       "name": "manual test",
+      "priority": 50,
       "raw_commands": [
         "1,4,7,10,13,16,19,22@255/3s",
         "26,29,32,35,38,41,44,47@255/5s"
@@ -146,6 +213,36 @@
                   "Time": 5.0
                 }
               }
+            }
+          }
+        }
+      ]
+    },
+    "q5": {
+      "name": "Top Candy",
+      "priority": 50,
+      "raw_commands": [
+        "1..48*3@50",
+        "2..48*6@50"
+      ],
+      "commands": [
+        {
+          "SetLevel": {
+            "target": {
+              "Channels": "1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46"
+            },
+            "value": {
+              "Numeric": 50.0
+            }
+          }
+        },
+        {
+          "SetLevel": {
+            "target": {
+              "Channels": "2,8,14,20,26,32,38,44"
+            },
+            "value": {
+              "Numeric": 50.0
             }
           }
         }

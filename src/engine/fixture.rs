@@ -61,13 +61,14 @@ impl Fixture {
         }
     }
 
-    pub fn handle_command(&self, cmd: &Command, global_presets: &crate::store::preset_store::PresetStore) {
+    pub fn handle_command(&self, cmd: &Command, global_presets: &crate::store::preset_store::PresetStore) -> Vec<(Arc<FloatParam>, f32)> {
+        let mut resolved = Vec::new();
         match cmd {
             Command::SetLevel { value, .. } => {
                 match value {
                     Value::Numeric(n) => {
                         if let Some(p) = self.parameters.get("Dimmer") {
-                            p.store(*n);
+                            resolved.push((p.clone(), *n));
                         }
                     }
                     Value::Semantic(s) => {
@@ -108,7 +109,7 @@ impl Fixture {
                         if let Some(values) = preset_values {
                             for (ch_name, val_pct) in values {
                                 if let Some(p) = self.parameters.get(ch_name) {
-                                    p.store(val_pct * 2.55);
+                                    resolved.push((p.clone(), val_pct * 2.55));
                                 }
                             }
                             applied = true;
@@ -116,7 +117,7 @@ impl Fixture {
 
                         if !applied && s.eq_ignore_ascii_case("full") {
                             if let Some(p) = self.parameters.get("Dimmer") {
-                                p.store(255.0);
+                                resolved.push((p.clone(), 255.0));
                             }
                         }
                     }
@@ -143,7 +144,7 @@ impl Fixture {
                     if let Some(values) = preset_values {
                         for (ch_name, val_pct) in values {
                             if let Some(p) = self.parameters.get(ch_name) {
-                                p.store(val_pct * 2.55);
+                                resolved.push((p.clone(), val_pct * 2.55));
                             }
                         }
                     } else {
@@ -156,11 +157,11 @@ impl Fixture {
                             "white" => (255.0, 255.0, 255.0),
                             _ => (0.0, 0.0, 0.0),
                         };
-                        if let Some(p) = self.parameters.get("Red") { p.store(r); }
-                        if let Some(p) = self.parameters.get("Green") { p.store(g); }
-                        if let Some(p) = self.parameters.get("Blue") { p.store(b); }
+                        if let Some(p) = self.parameters.get("Red") { resolved.push((p.clone(), r)); }
+                        if let Some(p) = self.parameters.get("Green") { resolved.push((p.clone(), g)); }
+                        if let Some(p) = self.parameters.get("Blue") { resolved.push((p.clone(), b)); }
                         if let Some(p) = self.parameters.get("White") {
-                            if c.to_lowercase() == "white" { p.store(255.0); } else { p.store(0.0); }
+                            if c.to_lowercase() == "white" { resolved.push((p.clone(), 255.0)); } else { resolved.push((p.clone(), 0.0)); }
                         }
                     }
                 }
@@ -186,7 +187,7 @@ impl Fixture {
                     if let Some(values) = preset_values {
                         for (ch_name, val_pct) in values {
                             if let Some(p) = self.parameters.get(ch_name) {
-                                p.store(val_pct * 2.55);
+                                resolved.push((p.clone(), val_pct * 2.55));
                             }
                         }
                     }
@@ -194,6 +195,7 @@ impl Fixture {
             }
             _ => {}
         }
+        resolved
     }
 
     pub fn render(&self, dmx_buffer: &mut [u8], times_buffer: &mut [u64]) {

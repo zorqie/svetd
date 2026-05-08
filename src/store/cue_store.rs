@@ -24,7 +24,8 @@ impl CueStore {
                     if cue.commands.is_empty() && !cue.raw_commands.is_empty() {
                         let mut state = ParserState::default();
                         for raw in &cue.raw_commands {
-                            if let Some(cmds) = parse_command(raw, &mut state) {
+                            let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
+                        if let Some(cmds) = parse_command(raw, &mut state, &mut dummy_resolver) {
                                 cue.commands.extend(cmds);
                             }
                         }

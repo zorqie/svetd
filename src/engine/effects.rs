@@ -1,6 +1,7 @@
 use std::time::Instant;
 use std::sync::Arc;
 use crate::param::FloatParam;
+use crate::engine::workspace::Origin;
 use super::command::Duration;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,17 @@ pub enum MathMethod {
     Add,
     Subtract,
     Multiply,
+}
+
+impl MathMethod {
+    pub fn to_u8(&self) -> u8 {
+        match self {
+            MathMethod::Absolute => 4,
+            MathMethod::Add => 1,
+            MathMethod::Subtract => 2,
+            MathMethod::Multiply => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +102,8 @@ pub struct ActiveEffect {
     pub start_beat: f32,
     pub start_val: f32,
     pub random_state: Option<RandomState>,
+    pub origin: Origin,
+    pub is_prog: bool,
 }
 
 pub struct EffectManager {
@@ -103,11 +117,11 @@ impl EffectManager {
         }
     }
 
-    pub fn add_effect(&mut self, param: Arc<FloatParam>, effect: Effect, start_beat: f32) {
+    pub fn add_effect(&mut self, param: Arc<FloatParam>, effect: Effect, start_beat: f32, origin: Origin, is_prog: bool) {
         // Remove existing effects on this param
-        self.active_effects.retain(|e| !Arc::ptr_eq(&e.param, &param));
+        self.clear_effects_for(&param);
         
-        let start_val = param.load();
+        let start_val = param.load_base();
         let random_state = match &effect {
             Effect::Random { min_val, max_val, .. } => {
                 Some(RandomState::new(start_val, *min_val, *max_val))
@@ -128,11 +142,48 @@ impl EffectManager {
             start_time: Instant::now(),
             start_beat,
             random_state,
+            origin,
+            is_prog,
         });
     }
     
     pub fn clear_effects_for(&mut self, param: &Arc<FloatParam>) {
+        param.clear_fx();
         self.active_effects.retain(|e| !Arc::ptr_eq(&e.param, param));
+    }
+
+    pub fn remove_origin(&mut self, origin: &Origin, is_prog: bool) {
+        for e in self.active_effects.iter() {
+            if e.origin == *origin && e.is_prog == is_prog {
+                e.param.clear_fx();
+            }
+        }
+        self.active_effects.retain(|e| e.origin != *origin || e.is_prog != is_prog);
+    }
+
+    pub fn clear_programmer(&mut self) {
+        for e in self.active_effects.iter() {
+            if e.is_prog {
+                e.param.clear_fx();
+            }
+        }
+        self.active_effects.retain(|e| !e.is_prog);
+    }
+
+    pub fn clear_live(&mut self) {
+        for e in self.active_effects.iter() {
+            if !e.is_prog {
+                e.param.clear_fx();
+            }
+        }
+        self.active_effects.retain(|e| e.is_prog);
+    }
+
+    pub fn clear_all(&mut self) {
+        for e in self.active_effects.iter() {
+            e.param.clear_fx();
+        }
+        self.active_effects.clear();
     }
 
     pub fn tick(&mut self, current_beat: f32) {
@@ -154,11 +205,11 @@ impl EffectManager {
                     };
 
                     if progress >= 1.0 {
-                        active.param.store(*target_val);
+                        active.param.set_fx(*target_val, MathMethod::Absolute.to_u8());
                         completed.push(i);
                     } else {
                         let new_val = active.start_val + (*target_val - active.start_val) * progress;
-                        active.param.store(new_val);
+                        active.param.set_fx(new_val, MathMethod::Absolute.to_u8());
                     }
                 }
                 Effect::Cycle { min_val, max_val, duration, easing, method } => {
@@ -191,14 +242,7 @@ impl EffectManager {
                     
                     let value = min_val + (max_val - min_val) * phase;
                     
-                    let new_val = match method {
-                        MathMethod::Absolute => value,
-                        MathMethod::Add => active.start_val + value,
-                        MathMethod::Subtract => active.start_val - value,
-                        MathMethod::Multiply => active.start_val * (value / 255.0),
-                    };
-                    
-                    active.param.store(new_val);
+                    active.param.set_fx(value, method.to_u8());
                 }
                 Effect::Random { min_val, max_val, duration, easing, method } 
                 | Effect::Random0 { min_val, max_val, duration, easing, method } => {
@@ -236,20 +280,14 @@ impl EffectManager {
                         
                         let value = state.prev_val + (state.next_val - state.prev_val) * phase;
                         
-                        let new_val = match method {
-                            MathMethod::Absolute => value,
-                            MathMethod::Add => active.start_val + value,
-                            MathMethod::Subtract => active.start_val - value,
-                            MathMethod::Multiply => active.start_val * (value / 255.0),
-                        };
-                        
-                        active.param.store(new_val);
+                        active.param.set_fx(value, method.to_u8());
                     }
                 }
             }
         }
 
         for i in completed.into_iter().rev() {
+            self.active_effects[i].param.clear_fx();
             self.active_effects.remove(i);
         }
     }

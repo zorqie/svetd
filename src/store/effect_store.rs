@@ -28,7 +28,8 @@ impl EffectStore {
                     if effect.params.is_none() && !effect.raw.is_empty() {
                         let mut state = ParserState::default();
                         let dummy_cmd = format!("1@{}", effect.raw);
-                        if let Some(cmds) = parse_command(&dummy_cmd, &mut state) {
+                        let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
+                        if let Some(cmds) = parse_command(&dummy_cmd, &mut state, &mut dummy_resolver) {
                             for cmd in cmds {
                                 if let Command::StartEffect {
                                     effect: parsed_fx, ..

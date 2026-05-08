@@ -55,7 +55,9 @@ pub static PARAM_MAP: LazyLock<Mutex<Params>> = LazyLock::new(|| Mutex::new(Para
 
 #[derive(Debug)]
 pub struct FloatParam {
-    val: AtomicU32,
+    base_val: AtomicU32,
+    fx_val: AtomicU32,
+    fx_method: AtomicU8, // 0=None, 1=Add, 2=Subtract, 3=Multiply, 4=Absolute
     last_updated: std::sync::atomic::AtomicU64,
 }
 
@@ -67,7 +69,9 @@ impl FloatParam {
     pub fn new_with_time(value: f32, time: u64) -> Self {
         let as_u32 = value.to_bits();
         Self { 
-            val: AtomicU32::new(as_u32),
+            base_val: AtomicU32::new(as_u32),
+            fx_val: AtomicU32::new(0),
+            fx_method: AtomicU8::new(0),
             last_updated: std::sync::atomic::AtomicU64::new(time),
         }
     }
@@ -78,13 +82,39 @@ impl FloatParam {
 
     pub fn store(&self, value: f32) {
         let as_u32 = value.to_bits();
-        self.val.store(as_u32, Ordering::SeqCst);
+        self.base_val.store(as_u32, Ordering::SeqCst);
         self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
     }
 
+    pub fn set_fx(&self, fx_value: f32, method: u8) {
+        self.fx_val.store(fx_value.to_bits(), Ordering::SeqCst);
+        self.fx_method.store(method, Ordering::SeqCst);
+        self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
+    }
+
+    pub fn clear_fx(&self) {
+        self.fx_method.store(0, Ordering::SeqCst);
+        self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
+    }
+
+    pub fn load_base(&self) -> f32 {
+        f32::from_bits(self.base_val.load(Ordering::SeqCst))
+    }
+
     pub fn load(&self) -> f32 {
-        let as_u32 = self.val.load(Ordering::SeqCst);
-        f32::from_bits(as_u32)
+        let base = self.load_base();
+        let method = self.fx_method.load(Ordering::SeqCst);
+        if method == 0 {
+            return base;
+        }
+        let fx = f32::from_bits(self.fx_val.load(Ordering::SeqCst));
+        match method {
+            1 => base + fx,
+            2 => base - fx,
+            3 => base * fx,
+            4 => fx,
+            _ => base,
+        }
     }
 
     pub fn last_updated(&self) -> u64 {
