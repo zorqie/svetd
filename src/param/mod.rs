@@ -65,10 +65,10 @@ impl FloatParam {
     pub fn new(value: f32) -> Self {
         Self::new_with_time(value, Self::now_micros())
     }
-    
+
     pub fn new_with_time(value: f32, time: u64) -> Self {
         let as_u32 = value.to_bits();
-        Self { 
+        Self {
             base_val: AtomicU32::new(as_u32),
             fx_val: AtomicU32::new(0),
             fx_method: AtomicU8::new(0),
@@ -77,24 +77,26 @@ impl FloatParam {
     }
 
     fn now_micros() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64
     }
 
     pub fn store(&self, value: f32) {
         let as_u32 = value.to_bits();
         self.base_val.store(as_u32, Ordering::SeqCst);
-        self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
+        self.last_updated
+            .store(Self::now_micros(), Ordering::SeqCst);
     }
 
     pub fn set_fx(&self, fx_value: f32, method: u8) {
         self.fx_val.store(fx_value.to_bits(), Ordering::SeqCst);
         self.fx_method.store(method, Ordering::SeqCst);
-        self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
     }
 
     pub fn clear_fx(&self) {
         self.fx_method.store(0, Ordering::SeqCst);
-        self.last_updated.store(Self::now_micros(), Ordering::SeqCst);
     }
 
     pub fn load_base(&self) -> f32 {
@@ -107,14 +109,7 @@ impl FloatParam {
         if method == 0 {
             return base;
         }
-        let fx = f32::from_bits(self.fx_val.load(Ordering::SeqCst));
-        match method {
-            1 => base + fx,
-            2 => base - fx,
-            3 => base * fx,
-            4 => fx,
-            _ => base,
-        }
+        f32::from_bits(self.fx_val.load(Ordering::SeqCst))
     }
 
     pub fn last_updated(&self) -> u64 {

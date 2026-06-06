@@ -1,8 +1,8 @@
+use crate::engine::command::Cue;
+use crate::input::parser::{ParserState, parse_command};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use serde::{Deserialize, Serialize};
-use crate::engine::command::Cue;
-use crate::input::parser::{parse_command, ParserState};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CueStore {
@@ -19,29 +19,29 @@ impl CueStore {
     pub fn load_from_file(path: &str) -> Self {
         if let Ok(contents) = fs::read_to_string(path) {
             if let Ok(mut store) = serde_json::from_str::<CueStore>(&contents) {
-                let mut modified = false;
+                // Always re-interpret raw_commands into commands at load time.
+                // The commands field is never serialized, so it's always empty here.
                 for cue in store.cues.values_mut() {
-                    if cue.commands.is_empty() && !cue.raw_commands.is_empty() {
+                    if !cue.raw_commands.is_empty() {
+                        cue.commands.clear(); // Drop any deserialized legacy commands
                         let mut state = ParserState::default();
                         for raw in &cue.raw_commands {
                             let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
-                        if let Some(cmds) = parse_command(raw, &mut state, &mut dummy_resolver) {
+                            if let Some(cmds) = parse_command(raw, &mut state, &mut dummy_resolver)
+                            {
                                 cue.commands.extend(cmds);
                             }
                         }
-                        modified = true;
                     }
                 }
-                
-                if modified {
-                    store.save_to_file(path);
-                }
+                // Re-save to strip legacy serialized 'commands' field from disk
+                store.save_to_file(path);
                 return store;
             } else {
                 log::warn!("Could not parse cues file");
             }
         }
-        
+
         Self::new()
     }
 

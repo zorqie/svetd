@@ -2,15 +2,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use log::debug;
+
 use crate::param::FloatParam;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Origin {
     Playback(u16),
     Executor(u16),
     CueList(String),
     Cue(String),
-    Programmer, // The flattened output of the Programmer workspace into Live
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +59,14 @@ impl ParameterState {
         self.recalculate();
     }
 
+    pub fn clear_live(&mut self) {
+        self.active_sources.retain(|origin, _| match origin {
+            Origin::Cue(id) => id == "programmer" || id == "blind",
+            _ => false,
+        });
+        self.recalculate();
+    }
+
     fn recalculate(&mut self) {
         // Find the winner: Highest priority first, then latest timestamp (LTP) for ties.
         let winner = self.active_sources.values().max_by(|a, b| {
@@ -86,13 +97,7 @@ impl LiveWorkspace {
         }
     }
 
-    pub fn set_value(
-        &mut self,
-        param: &Arc<FloatParam>,
-        origin: Origin,
-        priority: u8,
-        value: f32,
-    ) {
+    pub fn set_value(&mut self, param: &Arc<FloatParam>, origin: Origin, priority: u8, value: f32) {
         let key = Arc::as_ptr(param) as usize;
         let state = self
             .param_states
@@ -112,11 +117,15 @@ impl LiveWorkspace {
             state.clear();
         }
     }
+
+    pub fn clear_live(&mut self) {
+        for state in self.param_states.values_mut() {
+            state.clear_live();
+        }
+    }
 }
 
 pub struct ProgrammerWorkspace {
-    // origin_tag (e.g. "CLI", "q_parent") -> Map of param pointer to value
-    staged_values: HashMap<String, HashMap<usize, (Arc<FloatParam>, f32)>>,
     pub commands: Vec<crate::engine::command::Command>,
     pub raw_commands: Vec<String>,
 }
@@ -124,75 +133,24 @@ pub struct ProgrammerWorkspace {
 impl ProgrammerWorkspace {
     pub fn new() -> Self {
         Self {
-            staged_values: HashMap::new(),
             commands: Vec::new(),
             raw_commands: Vec::new(),
         }
     }
 
-    pub fn add_values(
-        &mut self,
-        origin: &str,
-        values: Vec<(Arc<FloatParam>, f32)>,
-        live: &mut LiveWorkspace,
-    ) {
-        let origin_map = self
-            .staged_values
-            .entry(origin.to_string())
-            .or_insert_with(HashMap::new);
-
-        for (param, value) in values {
-            let key = Arc::as_ptr(&param) as usize;
-            origin_map.insert(key, (param, value));
-        }
-
-        self.flush_to_live(live);
+    pub fn remove_origin(&mut self, origin: &str) {
+        let origin_string = origin.to_string();
+        self.commands.retain(|c| {
+            if let crate::engine::command::Command::IncludeCue { cue } = c {
+                cue != &origin_string
+            } else {
+                true
+            }
+        });
     }
 
-    pub fn remove_origin(&mut self, origin: &str, live: &mut LiveWorkspace) {
-        if origin == "CLI" {
-            // Cannot 'sub CLI', must use clear.
-            return;
-        }
-
-        if self.staged_values.remove(origin).is_some() {
-            self.flush_to_live(live);
-        }
-    }
-
-    pub fn clear(&mut self, live: &mut LiveWorkspace) {
-        self.staged_values.clear();
+    pub fn clear(&mut self) {
         self.commands.clear();
         self.raw_commands.clear();
-        live.remove_origin(&Origin::Programmer);
-    }
-
-    fn flush_to_live(&self, live: &mut LiveWorkspace) {
-        live.remove_origin(&Origin::Programmer);
-        // Flatten the programmer to Live.
-        // CLI wins over anything else.
-        let mut flattened: HashMap<usize, (Arc<FloatParam>, f32)> = HashMap::new();
-
-        // 1. Apply all included cues (LTP if conflicts, though we could just iterate arbitrarily since they shouldn't conflict heavily, or we track time).
-        for (origin, map) in &self.staged_values {
-            if origin == "CLI" {
-                continue;
-            }
-            for (key, val) in map {
-                flattened.insert(*key, val.clone());
-            }
-        }
-
-        // 2. Apply CLI (Overrides included cues)
-        if let Some(cli_map) = self.staged_values.get("CLI") {
-            for (key, val) in cli_map {
-                flattened.insert(*key, val.clone());
-            }
-        }
-
-        // 3. Push to Live
-        for (_, (param, value)) in flattened {
-            live.set_value(&param, Origin::Programmer, 255, value);
-        }
     }
 }

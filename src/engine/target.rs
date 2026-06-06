@@ -87,4 +87,5 @@ pub enum Target {
     Groups(Vec<String>),
     Parameters(Vec<String>),
     Mixed(Vec<Target>),
+    WithParameters(Box<Target>, Vec<String>),
 }

@@ -1,14 +1,14 @@
 use std::io::{self, BufRead};
 use std::thread;
 use crossbeam_channel::Sender;
-use crate::engine::command::Cue;
+use crate::engine::command::SystemCommand;
 use super::parser::parse_command_line;
 use std::sync::{Arc, RwLock};
 use crate::store::cue_store::CueStore;
 use crate::store::group_store::GroupStore;
 
 pub fn start_cli_thread(
-    tx: Sender<Cue>,
+    tx: Sender<Vec<crate::engine::command::SystemCommand>>,
     group_store: Arc<RwLock<GroupStore>>,
     cue_store: Arc<RwLock<CueStore>>
 ) {
@@ -42,8 +42,8 @@ pub fn start_cli_thread(
                 };
 
                 match parse_command_line(&line, &mut resolver) {
-                    Ok(Some(cue)) => {
-                        let _ = tx.send(cue);
+                    Ok(Some(cmds)) => {
+                        let _ = tx.send(cmds);
                     }
                     Ok(None) => {}
                     Err(_) => {

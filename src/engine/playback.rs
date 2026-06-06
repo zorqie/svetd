@@ -1,6 +1,6 @@
 use crate::store::cue_list_store::{CueListStore, CueListStepConfig};
 use crate::store::cue_store::CueStore;
-use crate::engine::command::{Cue, Duration};
+use crate::engine::command::{Duration, SystemCommand};
 use std::sync::{Arc, RwLock};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -18,20 +18,20 @@ pub struct PlaybackManager {
     active_lists: HashMap<String, ActiveCueList>,
     cue_list_store: Arc<RwLock<CueListStore>>,
     cue_store: Arc<RwLock<CueStore>>,
-    cue_tx: Sender<Cue>,
+    sys_tx: Sender<Vec<SystemCommand>>,
 }
 
 impl PlaybackManager {
     pub fn new(
         cue_list_store: Arc<RwLock<CueListStore>>,
         cue_store: Arc<RwLock<CueStore>>,
-        cue_tx: Sender<Cue>,
+        sys_tx: Sender<Vec<SystemCommand>>,
     ) -> Self {
         Self {
             active_lists: HashMap::new(),
             cue_list_store,
             cue_store,
-            cue_tx,
+            sys_tx,
         }
     }
 
@@ -64,7 +64,11 @@ impl PlaybackManager {
         };
 
         if let Some(cue) = self.cue_store.read().unwrap().cues.get(&cue_id) {
-            let _ = self.cue_tx.send(cue.clone());
+            let cmd = crate::engine::command::SystemCommand::AddCue {
+                workspace: "live".to_string(),
+                cue: crate::engine::command::CueOrId::Cue(cue.clone()),
+            };
+            let _ = self.sys_tx.send(vec![cmd]);
         }
 
         self.active_lists.insert(list_name.to_string(), ActiveCueList {

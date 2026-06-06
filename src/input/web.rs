@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
-use crate::engine::command::Cue;
+
 use crate::store::cue_store::CueStore;
 use crate::store::group_store::GroupStore;
 use crate::store::layout_store::LayoutStore;
@@ -31,7 +31,7 @@ pub fn start_web_server(
     cue_store: Arc<RwLock<CueStore>>,
     group_store: Arc<RwLock<GroupStore>>,
     layout_store: Arc<RwLock<LayoutStore>>,
-    cue_tx: crossbeam_channel::Sender<Cue>,
+    sys_tx: crossbeam_channel::Sender<Vec<crate::engine::command::SystemCommand>>,
     dmx_data: Arc<RwLock<Vec<u8>>>,
 ) {
     thread::spawn(move || {
@@ -169,8 +169,8 @@ pub fn start_web_server(
                             format!("{}{}", prefix, name)
                         };
 
-                        if let Ok(Some(cue)) = crate::input::parser::parse_command_line(&cmd, &mut resolver) {
-                            let _ = cue_tx.send(cue);
+                        if let Ok(Some(cmds)) = crate::input::parser::parse_command_line(&cmd, &mut resolver) {
+                            let _ = sys_tx.send(cmds);
                         }
                         async { "OK" }
                     }),

@@ -103,7 +103,6 @@ pub struct ActiveEffect {
     pub start_val: f32,
     pub random_state: Option<RandomState>,
     pub origin: Origin,
-    pub is_prog: bool,
 }
 
 pub struct EffectManager {
@@ -117,11 +116,11 @@ impl EffectManager {
         }
     }
 
-    pub fn add_effect(&mut self, param: Arc<FloatParam>, effect: Effect, start_beat: f32, origin: Origin, is_prog: bool) {
+    pub fn add_effect(&mut self, param: Arc<FloatParam>, effect: Effect, start_beat: f32, origin: Origin, start_val: Option<f32>) {
         // Remove existing effects on this param
         self.clear_effects_for(&param);
         
-        let start_val = param.load_base();
+        let start_val = start_val.unwrap_or_else(|| param.load_base());
         let random_state = match &effect {
             Effect::Random { min_val, max_val, .. } => {
                 Some(RandomState::new(start_val, *min_val, *max_val))
@@ -143,7 +142,6 @@ impl EffectManager {
             start_beat,
             random_state,
             origin,
-            is_prog,
         });
     }
     
@@ -152,31 +150,26 @@ impl EffectManager {
         self.active_effects.retain(|e| !Arc::ptr_eq(&e.param, param));
     }
 
-    pub fn remove_origin(&mut self, origin: &Origin, is_prog: bool) {
+    pub fn remove_origin(&mut self, origin: &Origin) {
         for e in self.active_effects.iter() {
-            if e.origin == *origin && e.is_prog == is_prog {
+            if e.origin == *origin {
                 e.param.clear_fx();
             }
         }
-        self.active_effects.retain(|e| e.origin != *origin || e.is_prog != is_prog);
-    }
-
-    pub fn clear_programmer(&mut self) {
-        for e in self.active_effects.iter() {
-            if e.is_prog {
-                e.param.clear_fx();
-            }
-        }
-        self.active_effects.retain(|e| !e.is_prog);
+        self.active_effects.retain(|e| e.origin != *origin);
     }
 
     pub fn clear_live(&mut self) {
         for e in self.active_effects.iter() {
-            if !e.is_prog {
-                e.param.clear_fx();
+            match &e.origin {
+                Origin::Cue(id) if id == "programmer" || id == "blind" => {}
+                _ => e.param.clear_fx(),
             }
         }
-        self.active_effects.retain(|e| e.is_prog);
+        self.active_effects.retain(|e| match &e.origin {
+            Origin::Cue(id) => id == "programmer" || id == "blind",
+            _ => false,
+        });
     }
 
     pub fn clear_all(&mut self) {
