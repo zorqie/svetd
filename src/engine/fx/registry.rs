@@ -7,6 +7,7 @@ use super::types::ParamId;
 /// Category of a parameter — used for debugging and introspection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParamCategory {
+    Channel,
     Fixture,
     Effect,
     Global,

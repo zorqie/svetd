@@ -2,16 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use log::debug;
-
 use crate::param::FloatParam;
 
 use serde::{Serialize, Deserialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Origin {
-    Playback(u16),
-    Executor(u16),
+    Playback(String),
+    Executor(String),
     CueList(String),
     Cue(String),
 }

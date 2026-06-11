@@ -24,4 +24,13 @@ impl GroupStore {
             let _ = fs::write(path, json);
         }
     }
+
+    pub fn resolve_id_by_name(&self, name: &str) -> Option<String> {
+        for (id, g) in &self.groups {
+            if g.name.eq_ignore_ascii_case(name) || g.name.replace(" ", "_").eq_ignore_ascii_case(name) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
 }

@@ -9,16 +9,16 @@ use std::{
     },
 };
 
-pub struct Param(Arc<AtomicIsize>);
+// pub struct Param(Arc<AtomicIsize>);
 
-impl Param {
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicIsize::new(0)))
-    }
-    pub fn value(&self) -> isize {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+// impl Param {
+//     pub fn new() -> Self {
+//         Self(Arc::new(AtomicIsize::new(0)))
+//     }
+//     pub fn value(&self) -> isize {
+//         self.0.load(Ordering::SeqCst)
+//     }
+// }
 
 pub struct Params {
     map: HashMap<String, Arc<FloatParam>>,

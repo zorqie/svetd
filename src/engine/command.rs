@@ -35,9 +35,9 @@ pub enum CueOrId {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SystemCommand {
-    StartCueList { list: String },
-    StopCueList { list: String },
-    AddCue { workspace: String, cue: CueOrId },
+    StartCueList { list: String, playback: Option<String> },
+    StopCueList { list: String, playback: Option<String> },
+    AddCue { workspace: String, cue: CueOrId, playback: Option<String> },
     RemoveCue { workspace: String, cue: String },
     ClearWorkspace { workspace: String },
     SaveProgrammer { name: String, id: Option<String> },

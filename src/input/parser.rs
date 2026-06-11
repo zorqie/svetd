@@ -2,13 +2,17 @@ use crate::engine::command::{Command, Cue, Duration, SystemCommand, Value};
 use crate::engine::effects::Effect;
 use crate::engine::fx_graph::{FxDuration, FxParam, GeneratorNode, GeneratorType, MathOp, ParsedEffect, Easing};
 use crate::engine::target::{ChannelList, Target};
+use crate::store::cue_store::CueStore;
+use crate::store::group_store::GroupStore;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 #[derive(Default)]
 pub struct ParserState {
     pub last_target: Option<Target>,
     pub saved_effects: HashMap<String, Effect>,
+    pub cue_store: Option<Arc<RwLock<CueStore>>>,
+    pub group_store: Option<Arc<RwLock<GroupStore>>>,
 }
 
 pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
@@ -16,9 +20,25 @@ pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
 
 pub fn parse_command_line(
     line: &str,
-    resolver: &mut dyn FnMut(&str, &str) -> String,
 ) -> Result<Option<Vec<SystemCommand>>, String> {
     let mut state = PARSER_STATE.lock().unwrap();
+    let cue_store = state.cue_store.clone();
+    let group_store = state.group_store.clone();
+    let mut resolver = move |prefix: &str, name: &str| -> String {
+        match prefix {
+            "g" => group_store
+                .as_ref()
+                .and_then(|store_arc| store_arc.read().ok())
+                .and_then(|store| store.resolve_id_by_name(name))
+                .unwrap_or_else(|| format!("{}{}", prefix, name)),
+            "q" => cue_store
+                .as_ref()
+                .and_then(|store_arc| store_arc.read().ok())
+                .and_then(|store| store.resolve_id_by_name(name))
+                .unwrap_or_else(|| format!("{}{}", prefix, name)),
+            _ => format!("{}{}", prefix, name),
+        }
+    };
     let line = line.trim();
     let lower_line = line.to_lowercase();
 
@@ -60,53 +80,32 @@ pub fn parse_command_line(
 
     if lower_line.starts_with("go ") {
         let arg = line[3..].trim().to_string();
-        let resolved = if arg.to_lowercase().starts_with("q") {
-            arg.clone()
-        } else {
-            let res = resolver("q", &arg);
-            if res == format!("q{}", arg) {
-                arg.clone()
-            } else {
-                res
-            }
-        };
-
-        let cmd = if resolved.to_lowercase().starts_with("q") {
+        let cmd = if arg.to_lowercase().starts_with("q") {
             SystemCommand::AddCue {
                 workspace: "live".to_string(),
-                cue: crate::engine::command::CueOrId::Id(resolved),
+                cue: crate::engine::command::CueOrId::Id(arg),
+                playback: None,
             }
         } else {
-            SystemCommand::StartCueList { list: arg }
+            SystemCommand::StartCueList { list: arg, playback: None }
         };
         return Ok(Some(vec![cmd]));
     }
 
     if lower_line.starts_with("stop ") {
         let arg = line[5..].trim().to_string();
-        let resolved = if arg.to_lowercase().starts_with("q") {
-            arg.clone()
-        } else {
-            let res = resolver("q", &arg);
-            if res == format!("q{}", arg) {
-                arg.clone()
-            } else {
-                res
-            }
-        };
-
-        let cmd = if resolved.to_lowercase().starts_with("q") {
+        let cmd = if arg.to_lowercase().starts_with("q") {
             SystemCommand::RemoveCue {
                 workspace: "live".to_string(),
-                cue: resolved,
+                cue: arg,
             }
-        } else if resolved.to_lowercase() == "blind" {
+        } else if arg.to_lowercase() == "blind" {
             SystemCommand::RemoveCue {
                 workspace: "live".to_string(),
                 cue: "blind".to_string(),
             }
         } else {
-            SystemCommand::StopCueList { list: arg }
+            SystemCommand::StopCueList { list: arg, playback: None }
         };
         return Ok(Some(vec![cmd]));
     }
@@ -122,25 +121,10 @@ pub fn parse_command_line(
         let is_blind = lower_line.ends_with('?');
         let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
         let workspace = if is_blind { "blind" } else { "programmer" }.to_string();
-        let resolved = if cue_name.to_lowercase().starts_with('q') {
-            let rest = &cue_name[1..];
-            let res = resolver("q", rest);
-            if res == format!("q{}", rest) {
-                cue_name
-            } else {
-                res
-            }
-        } else {
-            let res = resolver("q", &cue_name);
-            if res == format!("q{}", cue_name) {
-                format!("q{}", cue_name)
-            } else {
-                res
-            }
-        };
         return Ok(Some(vec![SystemCommand::AddCue {
             workspace,
-            cue: crate::engine::command::CueOrId::Id(resolved),
+            cue: crate::engine::command::CueOrId::Id(cue_name),
+            playback: None,
         }]));
     }
 
@@ -148,25 +132,9 @@ pub fn parse_command_line(
         let is_blind = lower_line.ends_with('?');
         let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
         let workspace = if is_blind { "blind" } else { "programmer" }.to_string();
-        let resolved = if cue_name.to_lowercase().starts_with('q') {
-            let rest = &cue_name[1..];
-            let res = resolver("q", rest);
-            if res == format!("q{}", rest) {
-                cue_name
-            } else {
-                res
-            }
-        } else {
-            let res = resolver("q", &cue_name);
-            if res == format!("q{}", cue_name) {
-                format!("q{}", cue_name)
-            } else {
-                res
-            }
-        };
         return Ok(Some(vec![SystemCommand::RemoveCue {
             workspace,
-            cue: resolved,
+            cue: cue_name,
         }]));
     }
 
@@ -175,6 +143,7 @@ pub fn parse_command_line(
             return Ok(Some(vec![SystemCommand::AddCue {
                 workspace: "live".to_string(),
                 cue: crate::engine::command::CueOrId::Id("blind".to_string()),
+                playback: None,
             }]));
         } else {
             // Empty string without "go" does nothing now that pending_commands is gone
@@ -189,7 +158,7 @@ pub fn parse_command_line(
         line
     };
 
-    if let Some(cmds) = parse_command(line_to_parse, &mut state, resolver) {
+    if let Some(cmds) = parse_command(line_to_parse, &mut state, &mut resolver) {
         let workspace = if is_delayed { "blind" } else { "programmer" }.to_string();
         let mut cue = Cue::new("CLI", cmds);
         cue.raw_commands = vec![line.to_string()];
@@ -197,6 +166,7 @@ pub fn parse_command_line(
         Ok(Some(vec![SystemCommand::AddCue {
             workspace,
             cue: crate::engine::command::CueOrId::Cue(cue),
+            playback: None,
         }]))
     } else {
         Err("Unrecognized command format.".to_string())
@@ -211,49 +181,6 @@ pub fn parse_command(
     let line = line.trim();
     if line.is_empty() {
         return None;
-    }
-
-    let lower_line = line.to_lowercase();
-    if lower_line.starts_with("add q") {
-        let cue_name = lower_line[4..].trim().to_string();
-        let resolved = if cue_name.to_lowercase().starts_with('q') {
-            let rest = cue_name[1..].trim();
-            let res = resolver("q", rest);
-            if res == format!("q{}", rest) {
-                cue_name
-            } else {
-                res
-            }
-        } else {
-            let res = resolver("q", &cue_name);
-            if res == format!("q{}", cue_name) {
-                format!("q{}", cue_name)
-            } else {
-                res
-            }
-        };
-        return Some(vec![Command::IncludeCue { cue: resolved }]);
-    }
-
-    if lower_line.starts_with("sub q") {
-        let cue_name = lower_line[4..].trim().to_string();
-        let resolved = if cue_name.to_lowercase().starts_with('q') {
-            let rest = cue_name[1..].trim();
-            let res = resolver("q", rest);
-            if res == format!("q{}", rest) {
-                cue_name
-            } else {
-                res
-            }
-        } else {
-            let res = resolver("q", &cue_name);
-            if res == format!("q{}", cue_name) {
-                format!("q{}", cue_name)
-            } else {
-                res
-            }
-        };
-        return Some(vec![Command::ExcludeCue { cue: resolved }]);
     }
 
     let parts: Vec<&str> = line.splitn(2, '@').collect();

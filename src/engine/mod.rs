@@ -22,7 +22,7 @@ use crate::engine::{command::Cue, fixture::Fixture};
 use crate::engine::{command::SystemCommand, profile::OflProfile};
 use crate::engine::{
     command::{Command, Value},
-    fx::EffectEngine,
+    fx::{EffectEngine, MathOp},
     target::Target,
     workspace::Origin,
 };
@@ -47,6 +47,7 @@ pub struct Engine {
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
+    pub playback_store: Arc<RwLock<crate::store::playback_store::PlaybackStore>>,
     pub settings: crate::settings::Settings,
 }
 
@@ -91,6 +92,30 @@ impl Engine {
             raw_channels.push(Arc::new(crate::param::FloatParam::new_with_time(0.0, 0)));
         }
 
+        // Load and hydrate playbacks configuration
+        let playback_store_data = crate::store::playback_store::PlaybackStore::load_from_file(
+            &settings.engine.playbacks_file,
+        );
+        {
+            let mut playbacks_lock = crate::param::playback::PLAYBACKS.write().unwrap();
+            for (name, config) in &playback_store_data.playbacks {
+                playbacks_lock.insert(
+                    name.clone(),
+                    Arc::new(crate::param::playback::Playback::new(
+                        name.clone(),
+                        config.cue_list.clone(),
+                        config.min,
+                        config.max,
+                        config.priority,
+                        config.at_min.clone(),
+                        config.above_min.clone(),
+                        config.at_max.clone(),
+                        config.below_max.clone(),
+                    )),
+                );
+            }
+        }
+
         // Build the unified EffectEngine and register all fixture params
         let mut effect_engine = EffectEngine::new();
         let mut ptr_to_param_id = HashMap::new();
@@ -113,9 +138,29 @@ impl Engine {
             let pid = effect_engine.registry.register(
                 name,
                 rc.clone(),
-                crate::engine::fx::ParamCategory::Fixture,
+                crate::engine::fx::ParamCategory::Channel,
             );
             ptr_to_param_id.insert(Arc::as_ptr(rc) as usize, pid);
+        }
+
+        // Register Playbacks faders and values in ParamRegistry
+        {
+            let playbacks_lock = crate::param::playback::PLAYBACKS.read().unwrap();
+            for (pb_name, pb) in playbacks_lock.iter() {
+                let fader_pid = effect_engine.registry.register(
+                    pb_name.clone(),
+                    pb.fader_param.clone(),
+                    crate::engine::fx::ParamCategory::Input,
+                );
+                ptr_to_param_id.insert(Arc::as_ptr(&pb.fader_param) as usize, fader_pid);
+
+                let value_pid = effect_engine.registry.register(
+                    format!("{}.value", pb_name),
+                    pb.value_param.clone(),
+                    crate::engine::fx::ParamCategory::Input,
+                );
+                ptr_to_param_id.insert(Arc::as_ptr(&pb.value_param) as usize, value_pid);
+            }
         }
 
         Self {
@@ -158,11 +203,17 @@ impl Engine {
             )),
             raw_channels: Arc::new(raw_channels),
             ptr_to_param_id: Arc::new(ptr_to_param_id),
+            playback_store: Arc::new(RwLock::new(playback_store_data)),
             settings,
         }
     }
 
     pub fn start(&self) {
+        {
+            let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+            state.cue_store = Some(self.cue_store.clone());
+            state.group_store = Some(self.group_store.clone());
+        }
         let data = Arc::new(RwLock::new(vec![0u8; 512]));
 
         let data_clone = Arc::clone(&data);
@@ -243,8 +294,6 @@ impl Engine {
         });
         crate::input::cli::start_cli_thread(
             sys_tx.clone(),
-            self.group_store.clone(),
-            self.cue_store.clone(),
         );
         crate::input::web::start_web_server(
             self.settings.web.clone(),
@@ -256,14 +305,63 @@ impl Engine {
             Arc::clone(&data),
         );
 
-        let osc_rx = input::osc::start_osc_thread(self.settings.osc.clone());
+        let (input_tx, input_rx) = crossbeam_channel::unbounded::<crate::input::InputCommand>();
+
+        crate::input::osc::start_osc_thread(self.settings.osc.clone(), input_tx.clone());
+        crate::input::midi::start_midi_thread(self.settings.midi.clone(), input_tx.clone());
+        let sys_tx_input = sys_tx.clone();
 
         thread::spawn(move || {
+            let route_playback = |pb_name: &str, play_cmd: crate::param::playback::PlayCommand, cue_list: &Option<String>| -> Vec<SystemCommand> {
+                if let Some(list_name) = cue_list {
+                    match play_cmd {
+                        crate::param::playback::PlayCommand::Go => vec![SystemCommand::StartCueList {
+                            list: list_name.clone(),
+                            playback: Some(pb_name.to_string()),
+                        }],
+                        crate::param::playback::PlayCommand::Stop => vec![SystemCommand::StopCueList {
+                            list: list_name.clone(),
+                            playback: Some(pb_name.to_string()),
+                        }],
+                        _ => vec![],
+                    }
+                } else {
+                    vec![]
+                }
+            };
+
             loop {
-                if let Ok(Some(_cmd)) = osc_rx.recv() {
-                    // TODO: Route OSC commands to Playbacks and Executors.
-                    // The engine loop should only receive explicit Cues and system commands,
-                    // not raw OSC mappings.
+                if let Ok(cmd) = input_rx.recv() {
+                    match cmd {
+                        crate::input::InputCommand::SetLevel { target, value, source: _ } => {
+                            if target.starts_with("PB") {
+                                let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                                if let Some(pb) = playbacks.get(&target) {
+                                    // Scale normalized input value (0.0..=1.0) to physical fader range (0.0..=255.0)
+                                    let scaled_level = value * 255.0;
+                                    if let Some(play_cmd) = pb.set_level(scaled_level) {
+                                        let sys_cmds = route_playback(&target, play_cmd, &pb.cue_list);
+                                        if !sys_cmds.is_empty() {
+                                            let _ = sys_tx_input.send(sys_cmds);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::input::InputCommand::SetButton { target, pressed, source: _ } => {
+                            if target.starts_with("PB") {
+                                let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                                if let Some(pb) = playbacks.get(&target) {
+                                    if let Some(play_cmd) = pb.handle_flash(pressed) {
+                                        let sys_cmds = route_playback(&target, play_cmd, &pb.cue_list);
+                                        if !sys_cmds.is_empty() {
+                                            let _ = sys_tx_input.send(sys_cmds);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -287,19 +385,25 @@ impl Engine {
         thread::spawn(move || {
             loop {
                 if let Ok(sys_cmds) = sys_rx.recv() {
-                    let mut resolution_queue = Vec::new();
+                    let mut resolution_queue: Vec<(Origin, Vec<Command>, u8, String)> = Vec::new();
 
                     for sys_cmd in sys_cmds {
                         match sys_cmd {
-                            SystemCommand::StartCueList { list } => {
+                            SystemCommand::StartCueList { list, playback } => {
                                 let beat = timing_exec2.read().unwrap().beat_progression();
                                 playback_manager_cmd
                                     .write()
                                     .unwrap()
-                                    .start_list(&list, beat);
+                                    .start_list(&list, beat, playback);
                             }
-                            SystemCommand::StopCueList { list } => {
+                            SystemCommand::StopCueList { list, playback } => {
                                 playback_manager_cmd.write().unwrap().stop_list(&list);
+                                let origin = match playback {
+                                    Some(pb) => Origin::Playback(pb),
+                                    None => Origin::CueList(list),
+                                };
+                                live_workspace.remove_origin(&origin);
+                                effect_engine_exec.write().unwrap().remove_origin(&origin);
                             }
                             SystemCommand::ClearWorkspace { workspace } => {
                                 if workspace == "programmer" || workspace == "all" {
@@ -373,7 +477,7 @@ impl Engine {
                                     .unwrap()
                                     .remove_origin(&Origin::Cue("programmer".to_string()));
                                 resolution_queue.push((
-                                    "programmer".to_string(),
+                                    Origin::Cue("programmer".to_string()),
                                     programmer.commands.clone(),
                                     255,
                                     "live".to_string(),
@@ -392,7 +496,7 @@ impl Engine {
                                         .unwrap()
                                         .remove_origin(&Origin::Cue("programmer".to_string()));
                                     resolution_queue.push((
-                                        "programmer".to_string(),
+                                        Origin::Cue("programmer".to_string()),
                                         programmer.commands.clone(),
                                         255,
                                         "live".to_string(),
@@ -410,6 +514,7 @@ impl Engine {
                             SystemCommand::AddCue {
                                 workspace,
                                 cue: cue_or_id,
+                                playback,
                             } => {
                                 let cue_opt = match cue_or_id {
                                     crate::engine::command::CueOrId::Id(id) => {
@@ -423,7 +528,7 @@ impl Engine {
                                                 .unwrap()
                                                 .remove_origin(&Origin::Cue("blind".to_string()));
                                             resolution_queue.push((
-                                                "blind".to_string(),
+                                                Origin::Cue("blind".to_string()),
                                                 cmds,
                                                 255,
                                                 "live".to_string(),
@@ -463,7 +568,7 @@ impl Engine {
                                             .unwrap()
                                             .remove_origin(&Origin::Cue("programmer".to_string()));
                                         resolution_queue.push((
-                                            "programmer".to_string(),
+                                            Origin::Cue("programmer".to_string()),
                                             programmer.commands.clone(),
                                             255,
                                             "live".to_string(),
@@ -488,8 +593,12 @@ impl Engine {
                                         // Blind commands are deferred until flushed to live (which merges them into Programmer)
                                     } else {
                                         // live
+                                        let origin = match &playback {
+                                            Some(pb) => Origin::Playback(pb.clone()),
+                                            None => Origin::Cue(cue.name.clone()),
+                                        };
                                         resolution_queue.push((
-                                            cue.name.clone(),
+                                            origin,
                                             cue.commands.clone(),
                                             cue.priority,
                                             workspace.clone(),
@@ -500,7 +609,7 @@ impl Engine {
                         }
                     }
 
-                    while let Some((origin_name, commands, priority, workspace)) =
+                    while let Some((origin, commands, priority, workspace)) =
                         resolution_queue.pop()
                     {
                         let mut cue_resolved_params = Vec::new();
@@ -509,8 +618,12 @@ impl Engine {
                         for cmd in commands {
                             if let Command::IncludeCue { cue: cue_id } = &cmd {
                                 if let Some(c) = cue_store_exec.read().unwrap().cues.get(cue_id) {
+                                    let nested_origin = match &origin {
+                                        Origin::Playback(pb) => Origin::Playback(pb.clone()),
+                                        _ => Origin::Cue(cue_id.clone()),
+                                    };
                                     resolution_queue.push((
-                                        cue_id.clone(),
+                                        nested_origin,
                                         c.commands.clone(),
                                         c.priority,
                                         workspace.clone(),
@@ -520,7 +633,10 @@ impl Engine {
                             }
 
                             if let Command::ExcludeCue { cue: cue_id } = &cmd {
-                                let origin_to_remove = Origin::Cue(cue_id.clone());
+                                let origin_to_remove = match &origin {
+                                    Origin::Playback(pb) => Origin::Playback(pb.clone()),
+                                    _ => Origin::Cue(cue_id.clone()),
+                                };
                                 live_workspace.remove_origin(&origin_to_remove);
                                 effect_engine_exec
                                     .write()
@@ -574,9 +690,9 @@ impl Engine {
                                                     raw_params_to_set.push(p.clone());
                                                     params.push(p.clone());
                                                 } else {
-                                                    let p = raw_channels_exec[addr].clone();
-                                                    raw_params_to_set.push(p.clone());
-                                                    params.push(p.clone());
+                                                     let p = raw_channels_exec[addr].clone();
+                                                     raw_params_to_set.push(p.clone());
+                                                     params.push(p.clone());
                                                 }
                                             }
                                         }
@@ -660,7 +776,7 @@ impl Engine {
                                     }
                                     _ => {}
                                 }
-                            }
+                             }
 
                             resolve_target(
                                 targets,
@@ -680,12 +796,46 @@ impl Engine {
                                         Value::Semantic(_) => 255.0,
                                     };
                                     let mut ee = effect_engine_exec.write().unwrap();
+
+                                    let is_dimmer = |p: &Arc<FloatParam>| -> bool {
+                                        fixtures_exec.values().any(|fix| {
+                                            if let Some(dim_p) = fix.parameters.get("Dimmer") {
+                                                Arc::ptr_eq(dim_p, p)
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                    };
+
                                     for fix in &targeted_fixtures {
                                         let handled = fix.handle_command(&cmd, &presets);
                                         for (p, _) in &handled {
                                             let p_addr = Arc::as_ptr(p) as usize;
                                             if let Some(&pid) = ptr_to_param_id_exec.get(&p_addr) {
                                                 ee.clear_effects_for(pid);
+
+                                                if is_dimmer(p) {
+                                                    if let Origin::Playback(ref pb_name) = origin {
+                                                        if let Some(source_pid) = ee.registry.lookup(pb_name) {
+                                                             ee.add_effect(
+                                                                 pid,
+                                                                 crate::engine::fx::instance::EffectFn::Follow {
+                                                                     source: source_pid,
+                                                                     delay: crate::engine::fx::types::EffectDuration::Seconds(
+                                                                         crate::engine::fx::types::ParamRef::Literal(0.0)
+                                                                     ),
+                                                                     offset: 0.0,
+                                                                     scale: Some(1.0 / 255.0),
+                                                                 },
+                                                                 MathOp::Multiply,
+                                                                 0.0,
+                                                                 origin.clone(),
+                                                                 0.0,
+                                                                 true,
+                                                             );
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         cue_resolved_params.extend(handled);
@@ -694,6 +844,29 @@ impl Engine {
                                         let p_addr = Arc::as_ptr(p) as usize;
                                         if let Some(&pid) = ptr_to_param_id_exec.get(&p_addr) {
                                             ee.clear_effects_for(pid);
+
+                                            if is_dimmer(p) {
+                                                if let Origin::Playback(ref pb_name) = origin {
+                                                     if let Some(source_pid) = ee.registry.lookup(pb_name) {
+                                                         ee.add_effect(
+                                                             pid,
+                                                             crate::engine::fx::instance::EffectFn::Follow {
+                                                                 source: source_pid,
+                                                                 delay: crate::engine::fx::types::EffectDuration::Seconds(
+                                                                     crate::engine::fx::types::ParamRef::Literal(0.0)
+                                                                 ),
+                                                                 offset: 0.0,
+                                                                 scale: Some(1.0 / 255.0),
+                                                             },
+                                                             MathOp::Multiply,
+                                                             0.0,
+                                                             origin.clone(),
+                                                             0.0,
+                                                             true,
+                                                         );
+                                                     }
+                                                }
+                                            }
                                         }
                                         cue_resolved_params.push((p.clone(), level));
                                     }
@@ -732,7 +905,7 @@ impl Engine {
                                 }
                                 Command::StartEffect { effect, .. } => {
                                     let start_beat = timing_exec.read().unwrap().beat_progression();
-                                    let effect_origin = Origin::Cue(origin_name.clone());
+                                    let effect_origin = origin.clone();
                                     let mut ee = effect_engine_exec.write().unwrap();
                                     for param in &params {
                                         let p_addr = Arc::as_ptr(param) as usize;
@@ -784,7 +957,7 @@ impl Engine {
                                 }
                                 Command::StartFx { fx, .. } => {
                                     let start_beat = timing_exec.read().unwrap().beat_progression();
-                                    let effect_origin = Origin::Cue(origin_name.clone());
+                                    let effect_origin = origin.clone();
 
                                     let mut ee = effect_engine_exec.write().unwrap();
                                     let converted =
@@ -814,9 +987,9 @@ impl Engine {
                                         let elements_per_cycle =
                                             (converted.width / 100.0) * params.len() as f32;
                                         if elements_per_cycle > 0.0 {
-                                            1.0 / elements_per_cycle
+                                             1.0 / elements_per_cycle
                                         } else {
-                                            0.0
+                                             0.0
                                         }
                                     };
 
@@ -837,7 +1010,7 @@ impl Engine {
                                     }
                                 }
                                 Command::StopEffect { .. } => {
-                                    let effect_origin = Origin::Cue(origin_name.clone());
+                                    let effect_origin = origin.clone();
                                     effect_engine_exec
                                         .write()
                                         .unwrap()
@@ -848,7 +1021,7 @@ impl Engine {
                         }
 
                         if !cue_resolved_params.is_empty() {
-                            let origin_enum = Origin::Cue(origin_name.clone());
+                            let origin_enum = origin.clone();
                             for (param, value) in cue_resolved_params {
                                 live_workspace.set_value(
                                     &param,

@@ -1,19 +1,10 @@
 {
   "cues": {
-    "q2": {
-      "name": "manual test",
+    "q12": {
+      "name": "Red2",
       "priority": 50,
       "raw_commands": [
-        "1,4,7,10,13,16,19,22@255/3s",
-        "26,29,32,35,38,41,44,47@255/5s"
-      ]
-    },
-    "q5": {
-      "name": "Top Candy",
-      "priority": 50,
-      "raw_commands": [
-        "1..48*3@50",
-        "2..48*6@50"
+        "4..48*6@50"
       ]
     },
     "q4": {
@@ -22,37 +13,6 @@
       "raw_commands": [
         "2..48*3@255",
         "1..48*3@0/1s"
-      ]
-    },
-    "q12": {
-      "name": "Red2",
-      "priority": 50,
-      "raw_commands": [
-        "4..48*6@50"
-      ]
-    },
-    "q3": {
-      "name": "simple red",
-      "priority": 50,
-      "raw_commands": [
-        "f1..32@red",
-        "f1..32@100/3s"
-      ]
-    },
-    "q101": {
-      "name": "test2",
-      "priority": 50,
-      "raw_commands": [
-        "add q11",
-        "add q12",
-        "sub q11"
-      ]
-    },
-    "q11": {
-      "name": "Red1",
-      "priority": 50,
-      "raw_commands": [
-        "1..48*6@50"
       ]
     },
     "q99": {
@@ -65,12 +25,27 @@
         "add q4"
       ]
     },
-    "q1": {
-      "name": "Initial Test Cue",
+    "q3": {
+      "name": "simple red",
       "priority": 50,
       "raw_commands": [
-        "1..5,10,12..14@80/3",
-        "gTop@fx(cycle,0,255,4b)"
+        "f1..32@red",
+        "f1..32@100/3s"
+      ]
+    },
+    "q2": {
+      "name": "manual test",
+      "priority": 50,
+      "raw_commands": [
+        "1,4,7,10,13,16,19,22@255/3s",
+        "26,29,32,35,38,41,44,47@255/5s"
+      ]
+    },
+    "q11": {
+      "name": "Red1",
+      "priority": 50,
+      "raw_commands": [
+        "1..48*6@50"
       ]
     },
     "q100": {
@@ -79,6 +54,31 @@
       "raw_commands": [
         "gTop@50",
         "gTop@Red"
+      ]
+    },
+    "q101": {
+      "name": "test2",
+      "priority": 50,
+      "raw_commands": [
+        "add q11",
+        "add q12",
+        "sub q11"
+      ]
+    },
+    "q5": {
+      "name": "Top Candy",
+      "priority": 50,
+      "raw_commands": [
+        "1..48*3@50",
+        "2..48*6@50"
+      ]
+    },
+    "q1": {
+      "name": "Initial Test Cue",
+      "priority": 50,
+      "raw_commands": [
+        "1..5,10,12..14@80/3",
+        "gTop@fx(cycle,0,255,4b)"
       ]
     }
   }

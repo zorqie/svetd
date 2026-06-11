@@ -50,4 +50,13 @@ impl CueStore {
             let _ = fs::write(path, json);
         }
     }
+
+    pub fn resolve_id_by_name(&self, name: &str) -> Option<String> {
+        for (id, q) in &self.cues {
+            if q.name.eq_ignore_ascii_case(name) || q.name.replace(" ", "_").eq_ignore_ascii_case(name) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
 }

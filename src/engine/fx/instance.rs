@@ -43,6 +43,7 @@ pub enum EffectFn {
         source: ParamId,
         delay: EffectDuration,
         offset: f32,
+        scale: Option<f32>,
     },
 }
 
@@ -197,11 +198,11 @@ impl EffectInstance {
                 }
             }
 
-            EffectFn::Follow { source, delay, offset } => {
+            EffectFn::Follow { source, delay, offset, scale } => {
                 let secs = delay.resolve_secs(registry, ctx.tempo_bpm);
                 let frames_back = (secs * 50.0) as usize; // assuming ~50fps history
 
-                let source_val = if frames_back == 0 {
+                let mut source_val = if frames_back == 0 {
                     registry.load(*source)
                 } else if let Some(hist) = history.get(frames_back) {
                     hist.get(source.0 as usize).copied().unwrap_or(0.0)
@@ -210,6 +211,10 @@ impl EffectInstance {
                 } else {
                     registry.load(*source)
                 };
+
+                if let Some(s) = scale {
+                    source_val *= s;
+                }
 
                 source_val + offset
             }

@@ -7,6 +7,7 @@ pub struct Settings {
     pub osc: OscSettings,
     pub engine: EngineSettings,
     pub artnet: ArtnetSettings,
+    pub midi: MidiSettings,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -21,6 +22,11 @@ pub struct OscSettings {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+pub struct MidiSettings {
+    pub device_name: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct EngineSettings {
     pub patch_file: String,
     pub profiles_dir: String,
@@ -30,6 +36,7 @@ pub struct EngineSettings {
     pub layout_file: String,
     pub effects_file: String,
     pub cue_lists_file: String,
+    pub playbacks_file: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -60,8 +67,10 @@ impl Settings {
             .set_default("engine.layout_file", "config/layout.json")?
             .set_default("engine.effects_file", "config/effects.json")?
             .set_default("engine.cue_lists_file", "config/cue_lists.json")?
+            .set_default("engine.playbacks_file", "config/playbacks.json")?
             .set_default("artnet.target_ip", "2.0.0.1")?
             .set_default("artnet.universe", 0)?
+            .set_default("midi.device_name", "MC-707")?
             .build()?;
 
         s.try_deserialize()

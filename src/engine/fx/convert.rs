@@ -149,6 +149,7 @@ fn convert_generator_type(
                     source: source_id,
                     delay: convert_fx_duration(delay, param_id_map),
                     offset: 0.0,
+                    scale: None,
                 },
                 MathOp::Add,
             )

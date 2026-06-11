@@ -12,6 +12,7 @@ pub struct ActiveCueList {
     pub start_time: Instant,
     pub start_beat: f32,
     pub hold_duration: Option<Duration>,
+    pub playback_name: Option<String>,
 }
 
 pub struct PlaybackManager {
@@ -35,13 +36,13 @@ impl PlaybackManager {
         }
     }
 
-    pub fn start_list(&mut self, list_name: &str, current_beat: f32) {
+    pub fn start_list(&mut self, list_name: &str, current_beat: f32, playback_name: Option<String>) {
         let has_cues = {
             let store = self.cue_list_store.read().unwrap();
             store.lists.get(list_name).map_or(false, |l| !l.cues.is_empty())
         };
         if has_cues {
-            self.trigger_step(list_name, 0, current_beat);
+            self.trigger_step(list_name, 0, current_beat, playback_name);
         }
     }
 
@@ -53,7 +54,7 @@ impl PlaybackManager {
         }
     }
 
-    fn trigger_step(&mut self, list_name: &str, step_index: usize, current_beat: f32) {
+    fn trigger_step(&mut self, list_name: &str, step_index: usize, current_beat: f32, playback_name: Option<String>) {
         let store = self.cue_list_store.read().unwrap();
         let list = store.lists.get(list_name).unwrap(); // safe because checked in caller
         
@@ -67,6 +68,7 @@ impl PlaybackManager {
             let cmd = crate::engine::command::SystemCommand::AddCue {
                 workspace: "live".to_string(),
                 cue: crate::engine::command::CueOrId::Cue(cue.clone()),
+                playback: playback_name.clone(),
             };
             let _ = self.sys_tx.send(vec![cmd]);
         }
@@ -77,6 +79,7 @@ impl PlaybackManager {
             start_time: Instant::now(),
             start_beat: current_beat,
             hold_duration,
+            playback_name,
         });
     }
 
@@ -97,12 +100,12 @@ impl PlaybackManager {
                     }
                 };
                 if is_done {
-                    lists_to_advance.push((name.clone(), active.step_index + 1));
+                    lists_to_advance.push((name.clone(), active.step_index + 1, active.playback_name.clone()));
                 }
             }
         }
 
-        for (name, next_index) in lists_to_advance {
+        for (name, next_index, playback_name) in lists_to_advance {
             let store = self.cue_list_store.read().unwrap();
             if let Some(list) = store.lists.get(&name) {
                 let actual_index = if next_index >= list.cues.len() {
@@ -111,7 +114,7 @@ impl PlaybackManager {
                     next_index
                 };
                 drop(store);
-                self.trigger_step(&name, actual_index, current_beat);
+                self.trigger_step(&name, actual_index, current_beat, playback_name);
             }
         }
     }

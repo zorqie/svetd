@@ -1,90 +1,117 @@
-use std::{collections::HashMap, ops::{Deref, DerefMut}, sync::{Arc, LazyLock}};
+use std::{collections::HashMap, sync::{Arc, LazyLock, RwLock}};
+use crate::param::{FloatParam, PARAM_MAP};
+pub use crate::store::playback_store::PlayCommand;
 
-use log::{debug, trace};
-
-use crate::param::{FloatParam, PARAM_MAP, Param};
-
-pub static PLAYBACKS: LazyLock<HashMap<String, Arc<Playback>>> = LazyLock::new(|| {
+pub static PLAYBACKS: LazyLock<RwLock<HashMap<String, Arc<Playback>>>> = LazyLock::new(|| {
     let mut m = HashMap::new();
     for p in 1..30 {
-        m.insert(format!("PB{p}"), Arc::new(Playback::new(format!("PB{p}"))));
+        let name = format!("PB{p}");
+        m.insert(
+            name.clone(),
+            Arc::new(Playback::new(
+                name,
+                None,
+                0.0,
+                255.0,
+                50,
+                Some(PlayCommand::Stop),
+                Some(PlayCommand::Go),
+                None,
+                None,
+            )),
+        );
     }
-    m
+    RwLock::new(m)
 });
 
-
-
-#[derive(Debug, PartialEq, Clone)]
-pub enum PlayCommand {
-    At( f32),
-    FlashOn, FlashOff,
-    Go, Stop, Pause,
-    Next, Prev,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Playback {
-    name: String,
-    min: f32,
-    max: f32,
-    last: f32,
-    pub param: Arc<FloatParam>,
-    at_min: Option<PlayCommand>, // what to do when level goes down to zero, usually Stop
-    above_min: Option<PlayCommand>, // what to do when level goes up above zero, usually Go
-    at_max: Option<PlayCommand>, // what to do when level goes up to max, usually nothing
-    below_max: Option<PlayCommand>, // what to do when level goes down below max, usually nothing
-    priority: usize,
-}
+    pub name: String,
+    pub cue_list: Option<String>,
+    pub min: f32,
+    pub max: f32,
+    pub priority: usize,
+    pub fader_param: Arc<FloatParam>,   // Physical fader level (0..255)
+    pub value_param: Arc<FloatParam>,   // Mapped output value (min..max)
 
+    pub at_min: Option<PlayCommand>, // what to do when level goes down to zero, usually Stop
+    pub above_min: Option<PlayCommand>, // what to do when level goes up above zero, usually Go
+    pub at_max: Option<PlayCommand>, // what to do when level goes up to max, usually nothing
+    pub below_max: Option<PlayCommand>, // what to do when level goes down below max, usually nothing
+
+    // Tracks the last physical level to detect boundary crossings (0 to >0, >0 to 0)
+    last_fader_level: std::sync::atomic::AtomicU32,
+    // Flash backup level
+    flash_backup: std::sync::atomic::AtomicU32,
+}
 
 impl Playback {
-    pub fn new(name: String) -> Self {
-        let param = PARAM_MAP.lock().unwrap().create_param(&name);
-        Self { 
-            name: name.clone(), 
-            min: 0.,
-            max: 255.,
-            last: 0.,
-            priority: 0,
-            at_min: Some(PlayCommand::Stop),
-            above_min: Some(PlayCommand::Go),
-            at_max: None,
-            below_max: None,
-            param,
+    pub fn new(
+        name: String,
+        cue_list: Option<String>,
+        min: f32,
+        max: f32,
+        priority: usize,
+        at_min: Option<PlayCommand>,
+        above_min: Option<PlayCommand>,
+        at_max: Option<PlayCommand>,
+        below_max: Option<PlayCommand>,
+    ) -> Self {
+        let mut param_map = PARAM_MAP.lock().unwrap();
+        let fader_param = param_map.create_param(&name);
+        let value_param = param_map.create_param(&format!("playback.{}.value", name));
+        Self {
+            name,
+            cue_list,
+            min,
+            max,
+            priority,
+            fader_param,
+            value_param,
+            at_min,
+            above_min,
+            at_max,
+            below_max,
+            last_fader_level: std::sync::atomic::AtomicU32::new(0),
+            flash_backup: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
-    pub fn set_level(&mut self, level: f32) {
-        &self.param.store(level);
+    pub fn set_level(&self, level: f32) -> Option<PlayCommand> {
+        self.fader_param.store(level);
+        let mapped = self.min + (self.max - self.min) * (level / 255.0);
+        self.value_param.store(mapped);
+
+        // Check for boundary crossings to trigger actions (Go/Stop)
+        let last_level_bits = self.last_fader_level.swap(level.to_bits(), std::sync::atomic::Ordering::SeqCst);
+        let last_level = f32::from_bits(last_level_bits);
+
+        if last_level == 0.0 && level > 0.0 {
+            self.above_min.clone()
+        } else if last_level > 0.0 && level == 0.0 {
+            self.at_min.clone()
+        } else {
+            None
+        }
     }
 
     pub fn level(&self) -> f32 {
-        self.param.load()
+        self.fader_param.load()
     }
 
-    pub fn levels(&self) -> Vec<(usize, u8)> {
-        let mut vals = Vec::new();
-        let v = self.level();
-        for i in 0..3 {
-            vals.push((i, v as u8));
-        }
-        vals
+    pub fn value(&self) -> f32 {
+        self.value_param.load()
     }
 
-    pub fn handle_cmd(&mut self, cmd: PlayCommand) {
-        trace!("Got cmd {cmd:?}");
-        match cmd {
-            PlayCommand::At (level) => {
-                self.param.store(level);
-            },
-            PlayCommand::FlashOn => {
-                self.last = self.param.load();
-                self.param.store(255.);
-            },
-            PlayCommand::FlashOff => {
-                self.param.store(self.last);
-            },
-            _ => {},
+    pub fn handle_flash(&self, on: bool) -> Option<PlayCommand> {
+        if on {
+            let current = self.level();
+            self.flash_backup.store(current.to_bits(), std::sync::atomic::Ordering::SeqCst);
+            self.set_level(255.0)
+        } else {
+            let backup_bits = self.flash_backup.load(std::sync::atomic::Ordering::SeqCst);
+            let backup = f32::from_bits(backup_bits);
+            self.set_level(backup)
         }
     }
 }
