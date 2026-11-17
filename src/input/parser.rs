@@ -1,8 +1,9 @@
-use crate::engine::command::{Command, Cue, Duration, SystemCommand, Value};
-use crate::engine::effects::Effect;
-use crate::engine::fx_graph::{FxDuration, FxParam, GeneratorNode, GeneratorType, MathOp, ParsedEffect, Easing};
+use crate::engine::command::{Command, Duration, SystemCommand, Value};
+use crate::engine::fx::{
+    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, SubEffectSpec,
+};
 use crate::engine::target::{ChannelList, Target};
-use crate::store::cue_store::CueStore;
+use crate::store::cue_store::{Cue, CueStore};
 use crate::store::group_store::GroupStore;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -10,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 #[derive(Default)]
 pub struct ParserState {
     pub last_target: Option<Target>,
-    pub saved_effects: HashMap<String, Effect>,
+    pub saved_effects: HashMap<String, EffectSpec>,
     pub cue_store: Option<Arc<RwLock<CueStore>>>,
     pub group_store: Option<Arc<RwLock<GroupStore>>>,
 }
@@ -46,7 +47,7 @@ pub fn parse_command_line(
         return Ok(Some(vec![SystemCommand::SwapWorkspaces]));
     } else if lower_line == "clear" {
         return Ok(Some(vec![SystemCommand::ClearWorkspace {
-            workspace: "programmer".to_string(),
+            workspace: "pgm".to_string(),
         }]));
     } else if lower_line == "clear live" {
         return Ok(Some(vec![SystemCommand::ClearWorkspace {
@@ -120,7 +121,7 @@ pub fn parse_command_line(
     if lower_line.starts_with("add q") {
         let is_blind = lower_line.ends_with('?');
         let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
-        let workspace = if is_blind { "blind" } else { "programmer" }.to_string();
+        let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::AddCue {
             workspace,
             cue: crate::engine::command::CueOrId::Id(cue_name),
@@ -131,7 +132,7 @@ pub fn parse_command_line(
     if lower_line.starts_with("sub q") {
         let is_blind = lower_line.ends_with('?');
         let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
-        let workspace = if is_blind { "blind" } else { "programmer" }.to_string();
+        let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::RemoveCue {
             workspace,
             cue: cue_name,
@@ -159,7 +160,7 @@ pub fn parse_command_line(
     };
 
     if let Some(cmds) = parse_command(line_to_parse, &mut state, &mut resolver) {
-        let workspace = if is_delayed { "blind" } else { "programmer" }.to_string();
+        let workspace = if is_delayed { "blind" } else { "pgm" }.to_string();
         let mut cue = Cue::new("CLI", cmds);
         cue.raw_commands = vec![line.to_string()];
         
@@ -211,16 +212,15 @@ pub fn parse_command(
     }
 
     let command = if action_str.starts_with("fx(") && action_str.ends_with(')') {
-        if let Some(parsed_fx) = parse_fx_node(action_str) {
-            Command::StartFx { target, fx: parsed_fx }
+        if let Some(spec) = parse_fx_spec(action_str) {
+            Command::StartEffect { target, spec }
         } else {
-            // fallback if it fails?
             return None;
         }
-    } else if let Some(saved_effect) = state.saved_effects.get(action_str) {
+    } else if let Some(saved_spec) = state.saved_effects.get(action_str) {
         Command::StartEffect {
             target,
-            effect: saved_effect.clone(),
+            spec: saved_spec.clone(),
         }
     } else if action_str.contains('/') {
         let parts: Vec<&str> = action_str.splitn(2, '/').collect();
@@ -241,9 +241,15 @@ pub fn parse_command(
 
         Command::StartEffect {
             target,
-            effect: Effect::Fade {
-                target_val,
-                duration,
+            spec: EffectSpec {
+                effect: EffectFn::Fade {
+                    from_val: None,
+                    to_val: target_val,
+                    duration: convert_duration(&duration),
+                },
+                op: MathOp::Replace,
+                sub_effects: vec![],
+                width: 100.0,
             },
         }
     } else {
@@ -483,7 +489,7 @@ fn split_fx_args(input: &str) -> Vec<String> {
     args
 }
 
-fn parse_fx_node(input: &str) -> Option<ParsedEffect> {
+fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
     let input = input.trim();
     if !input.starts_with("fx(") || !input.ends_with(')') {
         return None;
@@ -493,38 +499,47 @@ fn parse_fx_node(input: &str) -> Option<ParsedEffect> {
     if args.is_empty() { return None; }
 
     let effect_name = args[0].to_lowercase();
-    
-    let mut inner_gens = Vec::new();
-    
-    // Helper to parse an FxParam, detecting nested fx()
-    let parse_param = |val: &str, default: f32, inner_gens: &mut Vec<GeneratorNode>| -> FxParam {
+
+    let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
+
+    // Parse a value param, detecting nested fx() and linking via SubEffect index
+    let parse_param = |val: &str, default: f32, subs: &mut Vec<SubEffectSpec>| -> ParamRef {
         if val.starts_with("fx(") {
-            if let Some(nested) = parse_fx_node(val) {
-                inner_gens.push(nested.root);
-                inner_gens.extend(nested.inner_generators);
-                return FxParam::Modulated { base: 0.0, generator_id: inner_gens.last().unwrap().id };
+            if let Some(nested) = parse_fx_spec(val) {
+                // Flatten: add nested sub_effects first, then the root as a new sub_effect
+                let offset = subs.len();
+                subs.extend(nested.sub_effects);
+                subs.push(SubEffectSpec {
+                    effect: nested.effect,
+                    op: nested.op,
+                });
+                return ParamRef::SubEffect(offset + subs.len() - 1 - offset);
             }
         }
-        FxParam::Static(val.replace("%", "").parse::<f32>().unwrap_or(default))
+        ParamRef::Literal(val.replace("%", "").parse::<f32>().unwrap_or(default))
     };
 
-    let parse_duration_param = |val: &str, inner_gens: &mut Vec<GeneratorNode>| -> FxDuration {
+    let parse_duration_param = |val: &str, subs: &mut Vec<SubEffectSpec>| -> EffectDuration {
         if val.starts_with("fx(") {
-            if let Some(nested) = parse_fx_node(val) {
-                inner_gens.push(nested.root);
-                inner_gens.extend(nested.inner_generators);
-                return FxDuration::Time(FxParam::Modulated { base: 0.0, generator_id: inner_gens.last().unwrap().id });
+            if let Some(nested) = parse_fx_spec(val) {
+                let offset = subs.len();
+                subs.extend(nested.sub_effects);
+                subs.push(SubEffectSpec {
+                    effect: nested.effect,
+                    op: nested.op,
+                });
+                return EffectDuration::Seconds(ParamRef::SubEffect(offset + subs.len() - 1 - offset));
             }
         }
-        FxDuration::from_duration(parse_duration(val).unwrap_or(Duration::Tempo(1.0)))
+        convert_duration(&parse_duration(val).unwrap_or(Duration::Tempo(1.0)))
     };
 
     // Dictionary for named parameters and positional tracking
     let mut named_args = HashMap::new();
     let mut positional = Vec::new();
-    
+
     for arg in args.iter().skip(1) {
-        if arg.contains('=') && !arg.starts_with("fx(") { // Basic named arg check
+        if arg.contains('=') && !arg.starts_with("fx(") {
             let parts: Vec<&str> = arg.splitn(2, '=').collect();
             named_args.insert(parts[0].trim().to_lowercase(), parts[1].trim().to_string());
         } else {
@@ -535,10 +550,10 @@ fn parse_fx_node(input: &str) -> Option<ParsedEffect> {
     let min_str = named_args.get("min").cloned().unwrap_or_else(|| positional.get(0).cloned().unwrap_or("0".to_string()));
     let max_str = named_args.get("max").cloned().unwrap_or_else(|| positional.get(1).cloned().unwrap_or("100".to_string()));
     let dur_str = named_args.get("duration").or(named_args.get("speed")).or(named_args.get("rate")).cloned().unwrap_or_else(|| positional.get(2).cloned().unwrap_or("1b".to_string()));
-    
-    let min_val = parse_param(&min_str, 0.0, &mut inner_gens);
-    let max_val = parse_param(&max_str, 100.0, &mut inner_gens);
-    let duration = parse_duration_param(&dur_str, &mut inner_gens);
+
+    let min_val = parse_param(&min_str, 0.0, &mut sub_effects);
+    let max_val = parse_param(&max_str, 100.0, &mut sub_effects);
+    let duration = parse_duration_param(&dur_str, &mut sub_effects);
 
     let wave_str = named_args.get("wave").or(named_args.get("easing")).cloned().unwrap_or_else(|| positional.get(3).cloned().unwrap_or("linear".to_string()));
     let easing = match wave_str.to_lowercase().as_str() {
@@ -552,33 +567,31 @@ fn parse_fx_node(input: &str) -> Option<ParsedEffect> {
         "add" => MathOp::Add,
         "sub" | "subtract" => MathOp::Subtract,
         "mul" | "multiply" => MathOp::Multiply,
-        _ => MathOp::Replace, // Used to be Absolute
+        _ => MathOp::Replace,
     };
 
     let width_str = named_args.get("width").or(named_args.get("w")).cloned().unwrap_or("100".to_string());
     let width = width_str.replace("%", "").parse::<f32>().unwrap_or(100.0);
 
-    let gen_type = if effect_name == "rnd" {
-        GeneratorType::Random { min_val, max_val, duration, easing, is_rnd0: false }
+    let effect = if effect_name == "rnd" {
+        EffectFn::Random { min: min_val, max: max_val, duration, easing, zero_return: false }
     } else if effect_name == "rnd0" {
-        GeneratorType::Random { min_val, max_val, duration, easing, is_rnd0: true }
+        EffectFn::Random { min: min_val, max: max_val, duration, easing, zero_return: true }
     } else {
-        GeneratorType::Cycle { min_val, max_val, duration, easing }
+        EffectFn::Cycle { min: min_val, max: max_val, duration, easing }
     };
 
-    let root = GeneratorNode {
-        id: uuid::Uuid::new_v4(),
-        gen_type,
-        phase_offset: 0.0,
-        current_phase: 0.0,
-        current_val: 0.0,
-        random_state: None,
-    };
-
-    Some(ParsedEffect {
-        root,
-        inner_generators: inner_gens,
-        operation,
+    Some(EffectSpec {
+        effect,
+        op: operation,
+        sub_effects,
         width,
     })
+}
+
+fn convert_duration(dur: &Duration) -> EffectDuration {
+    match dur {
+        Duration::Time(s) => EffectDuration::Seconds(ParamRef::Literal(*s)),
+        Duration::Tempo(b) => EffectDuration::Beats(ParamRef::Literal(*b)),
+    }
 }

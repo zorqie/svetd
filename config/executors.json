@@ -1,0 +1,31 @@
+{
+  "executors": {
+    "x1": {
+      "name": "Exec 1",
+      "exec_type": "Button",
+      "on_cmd": "go q1",
+      "off_cmd": null,
+      "fade_in": null,
+      "fade_out": null,
+      "priority": 50
+    },
+    "x2": {
+      "name": "Exec 2",
+      "exec_type": "Button",
+      "on_cmd": "f1..10@full",
+      "off_cmd": null,
+      "fade_in": null,
+      "fade_out": null,
+      "priority": 50
+    }
+  },
+  "pages": [
+    {
+      "cols": 8,
+      "rows": 8,
+      "grid": [
+        ["x1", "x2"]
+      ]
+    }
+  ]
+}

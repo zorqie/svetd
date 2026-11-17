@@ -1,8 +1,36 @@
-use crate::engine::command::Cue;
+use crate::engine::command::Command;
 use crate::input::parser::{ParserState, parse_command};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cue {
+    pub name: String,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_commands: Vec<String>,
+    /// Interpreted at load time from raw_commands. Never serialized.
+    #[serde(default, skip_serializing)]
+    pub commands: Vec<Command>,
+}
+
+impl Cue {
+    pub fn new(name: &str, commands: Vec<Command>) -> Self {
+        Self {
+            name: name.to_string(),
+            priority: 50,
+            raw_commands: Vec::new(),
+            commands,
+        }
+    }
+}
+
+fn default_priority() -> u8 {
+    50
+}
+
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CueStore {

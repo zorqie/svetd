@@ -1,8 +1,6 @@
 pub mod command;
-pub mod effects;
 pub mod fixture;
 pub mod fx;
-pub mod fx_graph;
 pub mod patch;
 pub mod playback;
 pub mod profile;
@@ -18,7 +16,7 @@ use std::{
 
 use log::debug;
 
-use crate::engine::{command::Cue, fixture::Fixture};
+use crate::{engine::fixture::Fixture, store::cue_store::Cue};
 use crate::engine::{command::SystemCommand, profile::OflProfile};
 use crate::engine::{
     command::{Command, Value},
@@ -28,7 +26,6 @@ use crate::engine::{
 };
 use crate::store::cue_store::CueStore;
 use crate::{
-    input,
     output::artnet::ArtNetSender,
     param::{FloatParam, Params},
     timing::Timer,
@@ -48,6 +45,7 @@ pub struct Engine {
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
     pub playback_store: Arc<RwLock<crate::store::playback_store::PlaybackStore>>,
+    pub executor_store: Arc<RwLock<crate::store::executor_store::ExecutorStore>>,
     pub settings: crate::settings::Settings,
 }
 
@@ -204,6 +202,11 @@ impl Engine {
             raw_channels: Arc::new(raw_channels),
             ptr_to_param_id: Arc::new(ptr_to_param_id),
             playback_store: Arc::new(RwLock::new(playback_store_data)),
+            executor_store: Arc::new(RwLock::new(
+                crate::store::executor_store::ExecutorStore::load_from_file(
+                    &settings.engine.executors_file,
+                )
+            )),
             settings,
         }
     }
@@ -292,6 +295,9 @@ impl Engine {
                 thread::sleep(Duration::from_millis(20));
             }
         });
+        let (input_tx, input_rx) = crossbeam_channel::unbounded::<crate::input::InputCommand>();
+        let (sync_tx, sync_rx) = crossbeam_channel::unbounded::<crate::input::SyncEvent>();
+
         crate::input::cli::start_cli_thread(
             sys_tx.clone(),
         );
@@ -301,15 +307,17 @@ impl Engine {
             self.cue_store.clone(),
             self.group_store.clone(),
             self.layout_store.clone(),
+            self.executor_store.clone(),
             sys_tx.clone(),
             Arc::clone(&data),
+            input_tx.clone(),
+            sync_rx,
         );
-
-        let (input_tx, input_rx) = crossbeam_channel::unbounded::<crate::input::InputCommand>();
 
         crate::input::osc::start_osc_thread(self.settings.osc.clone(), input_tx.clone());
         crate::input::midi::start_midi_thread(self.settings.midi.clone(), input_tx.clone());
         let sys_tx_input = sys_tx.clone();
+        let sync_tx_input = sync_tx.clone();
 
         thread::spawn(move || {
             let route_playback = |pb_name: &str, play_cmd: crate::param::playback::PlayCommand, cue_list: &Option<String>| -> Vec<SystemCommand> {
@@ -347,6 +355,10 @@ impl Engine {
                                     }
                                 }
                             }
+                            let _ = sync_tx_input.send(crate::input::SyncEvent::Level {
+                                target: target.clone(),
+                                value,
+                            });
                         }
                         crate::input::InputCommand::SetButton { target, pressed, source: _ } => {
                             if target.starts_with("PB") {
@@ -360,6 +372,10 @@ impl Engine {
                                     }
                                 }
                             }
+                            let _ = sync_tx_input.send(crate::input::SyncEvent::Button {
+                                target: target.clone(),
+                                pressed,
+                            });
                         }
                     }
                 }
@@ -406,14 +422,14 @@ impl Engine {
                                 effect_engine_exec.write().unwrap().remove_origin(&origin);
                             }
                             SystemCommand::ClearWorkspace { workspace } => {
-                                if workspace == "programmer" || workspace == "all" {
+                                if workspace == "pgm" || workspace == "all" {
                                     programmer.clear();
                                     live_workspace
-                                        .remove_origin(&Origin::Cue("programmer".to_string()));
+                                        .remove_origin(&Origin::Cue("pgm".to_string()));
                                     effect_engine_exec
                                         .write()
                                         .unwrap()
-                                        .remove_origin(&Origin::Cue("programmer".to_string()));
+                                        .remove_origin(&Origin::Cue("pgm".to_string()));
                                 }
                                 if workspace == "blind" || workspace == "all" {
                                     blind.clear();
@@ -458,7 +474,7 @@ impl Engine {
                                     format!("q{}", max + 1)
                                 };
 
-                                let mut new_cue = crate::engine::command::Cue::new(
+                                let mut new_cue = Cue::new(
                                     &name,
                                     programmer.commands.clone(),
                                 );
@@ -471,13 +487,13 @@ impl Engine {
                                 std::mem::swap(&mut programmer, &mut blind);
 
                                 live_workspace
-                                    .remove_origin(&Origin::Cue("programmer".to_string()));
+                                    .remove_origin(&Origin::Cue("pgm".to_string()));
                                 effect_engine_exec
                                     .write()
                                     .unwrap()
-                                    .remove_origin(&Origin::Cue("programmer".to_string()));
+                                    .remove_origin(&Origin::Cue("pgm".to_string()));
                                 resolution_queue.push((
-                                    Origin::Cue("programmer".to_string()),
+                                    Origin::Cue("pgm".to_string()),
                                     programmer.commands.clone(),
                                     255,
                                     "live".to_string(),
@@ -487,16 +503,16 @@ impl Engine {
                                 workspace,
                                 cue: cue_id,
                             } => {
-                                if workspace == "programmer" {
+                                if workspace == "pgm" {
                                     programmer.remove_origin(&cue_id);
                                     live_workspace
-                                        .remove_origin(&Origin::Cue("programmer".to_string()));
+                                        .remove_origin(&Origin::Cue("pgm".to_string()));
                                     effect_engine_exec
                                         .write()
                                         .unwrap()
-                                        .remove_origin(&Origin::Cue("programmer".to_string()));
+                                        .remove_origin(&Origin::Cue("pgm".to_string()));
                                     resolution_queue.push((
-                                        Origin::Cue("programmer".to_string()),
+                                        Origin::Cue("pgm".to_string()),
                                         programmer.commands.clone(),
                                         255,
                                         "live".to_string(),
@@ -542,7 +558,7 @@ impl Engine {
                                 };
 
                                 if let Some(cue) = cue_opt {
-                                    if workspace == "programmer" {
+                                    if workspace == "pgm" {
                                         for cmd in cue.commands.clone() {
                                             if let Some(pos) =
                                                 programmer.commands.iter().position(|x| x == &cmd)
@@ -562,13 +578,13 @@ impl Engine {
                                             programmer.raw_commands.push(raw);
                                         }
                                         live_workspace
-                                            .remove_origin(&Origin::Cue("programmer".to_string()));
+                                            .remove_origin(&Origin::Cue("pgm".to_string()));
                                         effect_engine_exec
                                             .write()
                                             .unwrap()
-                                            .remove_origin(&Origin::Cue("programmer".to_string()));
+                                            .remove_origin(&Origin::Cue("pgm".to_string()));
                                         resolution_queue.push((
-                                            Origin::Cue("programmer".to_string()),
+                                            Origin::Cue("pgm".to_string()),
                                             programmer.commands.clone(),
                                             255,
                                             "live".to_string(),
@@ -651,7 +667,6 @@ impl Engine {
                                 Command::SetPosition { target, .. } => target,
                                 Command::SetStrobe { target, .. } => target,
                                 Command::StartEffect { target, .. } => target,
-                                Command::StartFx { target, .. } => target,
                                 Command::StopEffect { target } => target,
                                 _ => continue,
                             };
@@ -903,89 +918,44 @@ impl Engine {
                                             .extend(fix.handle_command(&cmd, &presets));
                                     }
                                 }
-                                Command::StartEffect { effect, .. } => {
+                                Command::StartEffect { spec, .. } => {
                                     let start_beat = timing_exec.read().unwrap().beat_progression();
                                     let effect_origin = origin.clone();
                                     let mut ee = effect_engine_exec.write().unwrap();
-                                    for param in &params {
-                                        let p_addr = Arc::as_ptr(param) as usize;
-                                        if let Some(&pid) = ptr_to_param_id_exec.get(&p_addr) {
-                                            // Find if there is a pending base value for this parameter
-                                            let pending_val = cue_resolved_params
-                                                .iter()
-                                                .rev()
-                                                .find_map(|(p, v)| {
-                                                    if Arc::ptr_eq(p, param) {
-                                                        Some(*v)
-                                                    } else {
-                                                        None
-                                                    }
-                                                });
 
-                                            let (mut effect_fn, math_op) =
-                                                crate::engine::fx::convert::convert_effect(&effect);
-                                            if let crate::engine::fx::EffectFn::Fade {
-                                                ref mut from_val,
-                                                ..
-                                            } = effect_fn
-                                            {
-                                                if let Some(v) = pending_val {
-                                                    *from_val = Some(v);
-                                                }
-                                            }
-
-                                            ee.add_effect(
-                                                pid,
-                                                effect_fn,
-                                                math_op,
-                                                0.0,
-                                                effect_origin.clone(),
-                                                start_beat,
-                                                true, // replace
-                                            );
-
-                                            if let crate::engine::effects::Effect::Fade {
-                                                target_val,
-                                                ..
-                                            } = effect
-                                            {
-                                                cue_resolved_params
-                                                    .push((param.clone(), target_val));
-                                            }
-                                        }
-                                    }
-                                }
-                                Command::StartFx { fx, .. } => {
-                                    let start_beat = timing_exec.read().unwrap().beat_progression();
-                                    let effect_origin = origin.clone();
-
-                                    let mut ee = effect_engine_exec.write().unwrap();
-                                    let converted =
-                                        crate::engine::fx::convert::convert_parsed_effect(
-                                            &fx,
-                                            &mut ee.registry,
+                                    // Resolve sub-effects: register shared params, bind effects,
+                                    // and collect ParamIds for SubEffect placeholder resolution
+                                    let mut sub_param_ids = Vec::new();
+                                    for sub in &spec.sub_effects {
+                                        let param_name = format!("_fx_sub_{}", sub_param_ids.len());
+                                        let sub_param = std::sync::Arc::new(crate::param::FloatParam::new(0.0));
+                                        let sub_pid = ee.registry.register(
+                                            param_name,
+                                            sub_param,
+                                            crate::engine::fx::ParamCategory::Effect,
                                         );
-
-                                    // Bind sub-effects first
-                                    for &(sub_param_id, ref sub_eff, ref sub_op) in
-                                        &converted.sub_effects
-                                    {
                                         ee.add_effect(
-                                            sub_param_id,
-                                            sub_eff.clone(),
-                                            sub_op.clone(),
+                                            sub_pid,
+                                            sub.effect.clone(),
+                                            sub.op,
                                             0.0,
                                             effect_origin.clone(),
                                             start_beat,
-                                            true, // replace
+                                            true,
                                         );
+                                        sub_param_ids.push(sub_pid);
                                     }
 
-                                    let offset_step = if converted.width == 0.0 {
+                                    // Resolve SubEffect placeholders in the root effect
+                                    let mut root_effect = spec.effect.clone();
+                                    resolve_sub_effects(&mut root_effect, &sub_param_ids);
+
+                                    // Compute phase spread from width
+                                    let offset_step = if spec.width == 0.0 || spec.width == 100.0 && params.len() <= 1 {
                                         0.0
                                     } else {
                                         let elements_per_cycle =
-                                            (converted.width / 100.0) * params.len() as f32;
+                                            (spec.width / 100.0) * params.len() as f32;
                                         if elements_per_cycle > 0.0 {
                                              1.0 / elements_per_cycle
                                         } else {
@@ -996,16 +966,51 @@ impl Engine {
                                     for (i, param) in params.iter().enumerate() {
                                         let p_addr = Arc::as_ptr(param) as usize;
                                         if let Some(&pid) = ptr_to_param_id_exec.get(&p_addr) {
+                                            let mut effect_fn = root_effect.clone();
+
+                                            // For Fade: capture pending base value as from_val
+                                            if let crate::engine::fx::EffectFn::Fade {
+                                                ref mut from_val,
+                                                ..
+                                            } = effect_fn
+                                            {
+                                                if from_val.is_none() {
+                                                    let pending_val = cue_resolved_params
+                                                        .iter()
+                                                        .rev()
+                                                        .find_map(|(p, v)| {
+                                                            if Arc::ptr_eq(p, param) {
+                                                                Some(*v)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        });
+                                                    if let Some(v) = pending_val {
+                                                        *from_val = Some(v);
+                                                    }
+                                                }
+                                            }
+
                                             let phase_offset = offset_step * i as f32;
                                             ee.add_effect(
                                                 pid,
-                                                converted.root_effect.clone(),
-                                                converted.root_op.clone(),
+                                                effect_fn.clone(),
+                                                spec.op,
                                                 phase_offset,
                                                 effect_origin.clone(),
                                                 start_beat,
-                                                true, // replace
+                                                true,
                                             );
+
+                                            // Track fade target for LTP resolution
+                                            if let crate::engine::fx::EffectFn::Fade {
+                                                to_val,
+                                                ..
+                                            } = &effect_fn
+                                            {
+                                                cue_resolved_params
+                                                    .push((param.clone(), *to_val));
+                                            }
                                         }
                                     }
                                 }
@@ -1035,5 +1040,43 @@ impl Engine {
                 } // End if let Ok(cue)
             } // End loop
         }); // End thread::spawn
+    }
+}
+
+/// Replace `ParamRef::SubEffect(idx)` placeholders in an EffectFn with
+/// resolved `ParamRef::Param(ParamId)` references.
+fn resolve_sub_effects(effect: &mut fx::EffectFn, sub_param_ids: &[fx::ParamId]) {
+    match effect {
+        fx::EffectFn::Cycle { min, max, duration, .. } => {
+            resolve_param_ref(min, sub_param_ids);
+            resolve_param_ref(max, sub_param_ids);
+            resolve_duration_ref(duration, sub_param_ids);
+        }
+        fx::EffectFn::Random { min, max, duration, .. } => {
+            resolve_param_ref(min, sub_param_ids);
+            resolve_param_ref(max, sub_param_ids);
+            resolve_duration_ref(duration, sub_param_ids);
+        }
+        fx::EffectFn::Follow { delay, .. } => {
+            resolve_duration_ref(delay, sub_param_ids);
+        }
+        fx::EffectFn::Fade { duration, .. } => {
+            resolve_duration_ref(duration, sub_param_ids);
+        }
+        fx::EffectFn::Static { .. } => {}
+    }
+}
+
+fn resolve_param_ref(param: &mut fx::ParamRef, sub_param_ids: &[fx::ParamId]) {
+    if let fx::ParamRef::SubEffect(idx) = param {
+        *param = fx::ParamRef::Param(sub_param_ids[*idx]);
+    }
+}
+
+fn resolve_duration_ref(dur: &mut fx::EffectDuration, sub_param_ids: &[fx::ParamId]) {
+    match dur {
+        fx::EffectDuration::Seconds(p) | fx::EffectDuration::Beats(p) => {
+            resolve_param_ref(p, sub_param_ids);
+        }
     }
 }

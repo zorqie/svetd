@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 /// How an effect slot combines with the previous slot's output.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy)]
 pub enum MathOp {
     Add,
     Subtract,
     Multiply,
+    #[serde(alias = "Absolute")]
     Replace,
 }
 
@@ -31,7 +32,7 @@ impl MathOp {
 }
 
 /// Easing function for oscillating effects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy)]
 pub enum Easing {
     Linear,
     Sine,
@@ -64,7 +65,7 @@ impl Easing {
 }
 
 /// Deterministic xorshift64-based random state for Random/Random0 effects.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RandomState {
     pub prev_val: f32,
     pub next_val: f32,
@@ -107,10 +108,13 @@ impl RandomState {
 /// A value reference — either a literal or a reference to another parameter.
 /// ParamRef::Param creates a named entry in ParamRegistry ONLY when an effect
 /// parameter is modulated by another effect. Literals create no registry entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ParamRef {
     Literal(f32),
     Param(ParamId),
+    /// Parse-time placeholder: index into EffectSpec.sub_effects.
+    /// Resolved to Param(ParamId) at bind time by the engine.
+    SubEffect(usize),
 }
 
 impl ParamRef {
@@ -119,12 +123,15 @@ impl ParamRef {
         match self {
             ParamRef::Literal(v) => *v,
             ParamRef::Param(id) => registry.load(*id),
+            ParamRef::SubEffect(idx) => {
+                panic!("Unresolved SubEffect({}) reached runtime — must be resolved at bind time", idx)
+            }
         }
     }
 }
 
 /// Duration expressed in seconds or beats.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EffectDuration {
     Seconds(ParamRef),
     Beats(ParamRef),
@@ -148,9 +155,33 @@ impl EffectDuration {
 }
 
 /// Unique identifier for a parameter in the registry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ParamId(pub u32);
 
 /// Unique identifier for an effect instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EffectId(pub u32);
+
+/// A complete effect specification emitted by the parser.
+/// Carries everything needed to bind the effect to the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectSpec {
+    pub effect: super::instance::EffectFn,
+    pub op: MathOp,
+    /// Inner effects that produce shared parameters.
+    /// Referenced via ParamRef::SubEffect(idx) in the root effect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_effects: Vec<SubEffectSpec>,
+    #[serde(default = "default_width")]
+    pub width: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubEffectSpec {
+    pub effect: super::instance::EffectFn,
+    pub op: MathOp,
+}
+
+fn default_width() -> f32 {
+    100.0
+}

@@ -3,9 +3,11 @@ use std::time::Instant;
 use crate::engine::workspace::Origin;
 use super::types::*;
 
+use serde::{Deserialize, Serialize};
+
 /// The effect function — what this effect does each tick.
 /// Extensible: add new variants for custom functions (e.g. Raindrop).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EffectFn {
     /// Constant value. Typically used as a base or after Fade completion.
     Static { value: f32 },

@@ -73,3 +73,25 @@ For any parameter, the output value is determined by comparing update timestamps
 2. If not in the programmer, the engine evaluates all active playbacks and cues.
 3. It takes the value with the **latest timestamp** (LTP).
 4. If no active playbacks are modulating the parameter, it defaults to `0.0`.
+
+---
+
+## 4. End-to-End Data & Command Lifecycle Blueprint
+
+The following outlines how user actions and remote signals propagate through the system's asynchronous boundaries.
+
+### Flow A: CLI/Web Terminal String Execution (e.g. `g1 @ red` or `f1..10 @ full`)
+1. **Ingestion & Compilation:** The Stdin (`input::cli`) or Web Server (`input::web`) thread reads a command string. It calls `input::parser::parse_command_line` to compile it into a vector of engine-executable `SystemCommand`s (e.g. `SystemCommand::AddCue`).
+2. **Channel Dispatch:** The resulting `SystemCommand`s are sent down the `sys_tx` crossbeam channel.
+3. **Target & Preset Resolution:** The Engine thread reads from `sys_rx` (in its main command loop), locks the target workspaces, resolves the selection target range (using `engine::target`), matches presets (using the global `PresetStore` / `Fixture` local presets), and updates the winning `FloatParam` base values in the `programmer` workspace.
+4. **DMX Render Loop:** The 50Hz render loop pulls the updated `FloatParam` values and builds the master DMX buffer.
+
+### Flow B: Fader/Slider Level Modulation (e.g. MIDI, OSC, Web Sliders)
+1. **Trigger Reception:** Incoming control change (CC) messages or UDP packets are received by the MIDI (`input::midi`), OSC (`input::osc`), or WebSocket (`input::web`) threads, yielding a normalized level (0.0 to 1.0) for a target (e.g. playback fader `"PB1"`).
+2. **Input Controller Dispatch:** The value is wrapped in `InputCommand::SetLevel` and sent via the `input_tx` crossbeam channel.
+3. **Boundary Transition & Playback Processing:** The Engine input thread reads `input_rx` and updates the static `PLAYBACKS` map. 
+   - Moving a fader above 0.0 triggers a boundary transition event, generating a `SystemCommand::StartCueList` sent via `sys_tx`.
+   - The thread simultaneously broadcasts a `SyncEvent::Level` on the `sync_tx` channel to sync other connected UI clients.
+4. **Effects Pipeline Modulation:** The `EffectEngine` (ticked at 50Hz) evaluates Slot-major modulations. Intensity channels map a `Follow` effect from their associated Playback fader level to scale outputs.
+5. **UDP Broadcast:** The ArtNet loop (`output::artnet`) reads the rendered DMX buffer and sends UDP packets to target IPs at ~40Hz.
+

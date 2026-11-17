@@ -24,3 +24,15 @@ pub enum InputCommand {
         source: InputTriggerSource,
     },
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncEvent {
+    Level {
+        target: String,
+        value: f32, // Normalized 0.0..=1.0
+    },
+    Button {
+        target: String,
+        pressed: bool,
+    },
+}

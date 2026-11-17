@@ -59,7 +59,7 @@ impl ParameterState {
 
     pub fn clear_live(&mut self) {
         self.active_sources.retain(|origin, _| match origin {
-            Origin::Cue(id) => id == "programmer" || id == "blind",
+            Origin::Cue(id) => id == "pgm" || id == "blind",
             _ => false,
         });
         self.recalculate();

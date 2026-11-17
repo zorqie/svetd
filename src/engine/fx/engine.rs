@@ -212,7 +212,7 @@ impl EffectEngine {
         for slot in &mut self.slots {
             slot.retain(|entry| {
                 let keep = match &entry.instance.origin {
-                    Origin::Cue(id) => id == "programmer" || id == "blind",
+                    Origin::Cue(id) => id == "pgm" || id == "blind",
                     _ => false,
                 };
                 if !keep {

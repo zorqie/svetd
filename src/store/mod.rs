@@ -5,3 +5,5 @@ pub mod layout_store;
 pub mod preset_store;
 pub mod cue_list_store;
 pub mod playback_store;
+pub mod executor_store;
+

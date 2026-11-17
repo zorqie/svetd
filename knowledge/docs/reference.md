@@ -7,8 +7,8 @@ This document provides a documentation reference for the modules, structs, enums
 ## Crate Modules
 
 * [`param`](#module-param) — Thread-safe atomic parameter mappings and playbacks.
-* [`store`](#module-store) — Persistence layers for configurations (cues, lists, groups, presets, layout).
-* [`input`](#module-input) — Terminal and Web-based API command parser and input loops.
+* [`store`](#module-store) — Persistence layers for configurations (cues, lists, groups, presets, layout, playbacks, effects).
+* [`input`](#module-input) — Terminal, Web, OSC, and MIDI APIs, command parser, and input loops.
 * [`engine`](#module-engine) — Workspace manager, DMX target resolver, and the unified effects engine.
 * [`output`](#module-output) — Art-Net packetizer and output loop.
 
@@ -28,7 +28,7 @@ pub struct FloatParam {
     base_val: AtomicU32,     // f32 representation in bits
     fx_val: AtomicU32,       // f32 representation of modulation
     fx_method: AtomicU8,     // 0=None, 1=Add, 2=Subtract, 3=Multiply, 4=Absolute
-    last_updated: AtomicU64, // microsecond timestamp of last store update
+    last_updated: std::sync::atomic::AtomicU64,
 }
 
 impl FloatParam {
@@ -38,10 +38,11 @@ impl FloatParam {
     pub fn set_fx(&self, fx_value: f32, method: u8); // Writes FX value and activation method
     pub fn clear_fx(&self);                      // Disables FX modulation
     pub fn load_base(&self) -> f32;              // Returns base value
-    pub fn load(&self) -> f32;                  // Returns calculated base modulated by active FX
+    pub fn load(&self) -> f32;                   // Returns calculated base modulated by active FX
+    pub fn last_updated(&self) -> u64;           // Returns last updated timestamp in micros
+    pub fn load_u8(&self) -> u8;                 // Returns active value cast to u8
 }
 ```
-
 
 #### `Params`
 A name-to-parameter registry map.
@@ -70,42 +71,39 @@ Virtual and physical playback master faders.
 #### `Playback`
 ```rust
 pub struct Playback {
-    name: String,
-    min: f32,
-    max: f32,
-    last: f32,
-    pub param: Arc<FloatParam>,
-    at_min: Option<PlayCommand>,
-    above_min: Option<PlayCommand>,
-    at_max: Option<PlayCommand>,
-    below_max: Option<PlayCommand>,
-    priority: usize,
+    pub name: String,
+    pub cue_list: Option<String>,
+    pub min: f32,
+    pub max: f32,
+    pub priority: usize,
+    pub fader_param: Arc<FloatParam>,   // Physical fader level (0..255)
+    pub value_param: Arc<FloatParam>,   // Mapped output value (min..max)
+    pub at_min: Option<PlayCommand>,
+    pub above_min: Option<PlayCommand>,
+    pub at_max: Option<PlayCommand>,
+    pub below_max: Option<PlayCommand>,
 }
 
 impl Playback {
-    pub fn new(name: String) -> Self;
-    pub fn set_level(&mut self, level: f32);
+    pub fn new(
+        name: String,
+        cue_list: Option<String>,
+        min: f32,
+        max: f32,
+        priority: usize,
+        at_min: Option<PlayCommand>,
+        above_min: Option<PlayCommand>,
+        at_max: Option<PlayCommand>,
+        below_max: Option<PlayCommand>,
+    ) -> Self;
+    pub fn set_level(&self, level: f32) -> Option<PlayCommand>;
     pub fn level(&self) -> f32;
-    pub fn levels(&self) -> Vec<(usize, u8)>;
-    pub fn handle_cmd(&mut self, cmd: PlayCommand);
+    pub fn value(&self) -> f32;
+    pub fn handle_flash(&self, on: bool) -> Option<PlayCommand>;
 }
 ```
 
-#### `PlayCommand`
-```rust
-pub enum PlayCommand {
-    At(f32),
-    FlashOn,
-    FlashOff,
-    Go,
-    Stop,
-    Pause,
-    Next,
-    Prev,
-}
-```
-
-* `pub static PLAYBACKS: LazyLock<HashMap<String, Arc<Playback>>>` — Static map of `PB1` to `PB29`.
+* `pub static PLAYBACKS: LazyLock<RwLock<HashMap<String, Arc<Playback>>>>` — Static map of `PB1` to `PB29`.
 
 ---
 
@@ -124,8 +122,8 @@ File-based configurations loaded and saved to the `config/` directory.
       pub file_path: String,
   }
   impl CueStore {
-      pub fn load(path: &str) -> Self;
-      pub fn save(&self) -> std::io::Result<()>;
+      pub fn load_from_file(path: &str) -> Self;
+      pub fn save_to_file(&self, path: &str);
   }
   ```
 * **`Cue`**
@@ -177,7 +175,7 @@ File-based configurations loaded and saved to the `config/` directory.
   pub struct Group {
       pub id: String,
       pub name: String,
-      pub fixtures: Vec<usize>,
+      pub heads: Vec<String>,
   }
   ```
 
@@ -185,15 +183,12 @@ File-based configurations loaded and saved to the `config/` directory.
 * **`PresetStore`**
   ```rust
   pub struct PresetStore {
-      pub presets: HashMap<String, Preset>,
+      pub intensity: HashMap<String, HashMap<String, f32>>,
+      pub position: HashMap<String, HashMap<String, f32>>,
+      pub color: HashMap<String, HashMap<String, f32>>,
+      pub beam: HashMap<String, HashMap<String, f32>>,
+      pub other: HashMap<String, HashMap<String, f32>>,
       pub file_path: String,
-  }
-  ```
-* **`Preset`**
-  ```rust
-  pub struct Preset {
-      pub name: String,
-      pub values: HashMap<String, f32>,
   }
   ```
 
@@ -201,8 +196,64 @@ File-based configurations loaded and saved to the `config/` directory.
 * **`LayoutStore`**
   ```rust
   pub struct LayoutStore {
-      pub fixtures: HashMap<usize, LayoutFixture>,
+      pub layouts: HashMap<String, LayoutConfig>,
       pub file_path: String,
+  }
+  ```
+
+#### `playback_store`
+* **`PlaybackStore`**
+  ```rust
+  pub struct PlaybackStore {
+      pub playbacks: HashMap<String, PlaybackConfig>,
+  }
+  impl PlaybackStore {
+      pub fn new() -> Self;
+      pub fn load_from_file(path: &str) -> Self;
+      pub fn save_to_file(&self, path: &str);
+  }
+  ```
+* **`PlaybackConfig`**
+  ```rust
+  pub struct PlaybackConfig {
+      pub name: String,
+      pub cue_list: Option<String>,
+      pub priority: usize,
+      pub min: f32,
+      pub max: f32,
+      pub at_min: Option<PlayCommand>,
+      pub above_min: Option<PlayCommand>,
+      pub at_max: Option<PlayCommand>,
+      pub below_max: Option<PlayCommand>,
+  }
+  ```
+* **`PlayCommand`**
+  ```rust
+  pub enum PlayCommand {
+      Go,
+      Stop,
+      Pause,
+      Next,
+      Prev,
+  }
+  ```
+
+#### `effect_store`
+* **`EffectStore`**
+  ```rust
+  pub struct EffectStore {
+      pub effects: HashMap<String, SavedEffect>,
+  }
+  impl EffectStore {
+      pub fn load_from_file(path: &str) -> Self;
+  }
+  ```
+* **`SavedEffect`**
+  ```rust
+  pub struct SavedEffect {
+      pub name: String,
+      pub raw: String,
+      pub params: Option<crate::engine::effects::LegacyEffect>,
   }
   ```
 
@@ -211,7 +262,40 @@ File-based configurations loaded and saved to the `config/` directory.
 <a name="module-input"></a>
 ## Module `svetd::input`
 
-User interfaces for command execution.
+User interfaces and parsers for command execution and external trigger sources.
+
+### Core Types
+```rust
+pub enum InputTriggerSource {
+    Osc,
+    Midi,
+    WebSocket,
+}
+
+pub enum InputCommand {
+    SetLevel {
+        target: String,
+        value: f32, // Normalized 0.0..=1.0
+        source: InputTriggerSource,
+    },
+    SetButton {
+        target: String,
+        pressed: bool,
+        source: InputTriggerSource,
+    },
+}
+
+pub enum SyncEvent {
+    Level {
+        target: String,
+        value: f32, // Normalized 0.0..=1.0
+    },
+    Button {
+        target: String,
+        pressed: bool,
+    },
+}
+```
 
 ### Submodules
 
@@ -220,11 +304,13 @@ Command CLI string compiler.
 ```rust
 pub struct ParserState {
     pub last_target: Option<crate::engine::target::Target>,
+    pub saved_effects: HashMap<String, crate::engine::effects::LegacyEffect>,
+    pub cue_store: Option<Arc<RwLock<crate::store::cue_store::CueStore>>>,
+    pub group_store: Option<Arc<RwLock<crate::store::group_store::GroupStore>>>,
 }
 
 pub fn parse_command_line(
     line: &str,
-    resolver: &mut dyn FnMut(&str, &str) -> String,
 ) -> Result<Option<Vec<crate::engine::command::SystemCommand>>, String>;
 
 pub fn parse_command(
@@ -233,13 +319,12 @@ pub fn parse_command(
     resolver: &mut dyn FnMut(&str, &str) -> String,
 ) -> Option<Vec<crate::engine::command::Command>>;
 ```
+
 #### `cli`
 Starts the interactive CLI stdin reading thread.
 ```rust
 pub fn start_cli_thread(
     tx: crossbeam_channel::Sender<Vec<crate::engine::command::SystemCommand>>,
-    group_store: Arc<std::sync::RwLock<crate::store::group_store::GroupStore>>,
-    cue_store: Arc<std::sync::RwLock<crate::store::cue_store::CueStore>>,
 );
 ```
 
@@ -254,24 +339,37 @@ pub fn start_web_server(
     layout_store: Arc<std::sync::RwLock<crate::store::layout_store::LayoutStore>>,
     sys_tx: crossbeam_channel::Sender<Vec<crate::engine::command::SystemCommand>>,
     dmx_data: Arc<std::sync::RwLock<Vec<u8>>>,
+    input_tx: crossbeam_channel::Sender<crate::input::InputCommand>,
+    sync_rx: crossbeam_channel::Receiver<crate::input::SyncEvent>,
 );
 ```
 
 #### `osc`
 Starts the UDP OSC listener thread for remote control inputs.
 ```rust
-pub enum OscCommand {
-    At { level: f32, target: String },
-    On { target: String },
-    Off { target: String },
-}
-
 pub fn start_osc_thread(
     settings: crate::settings::OscSettings,
-) -> crossbeam_channel::Receiver<Option<OscCommand>>;
+    input_tx: crossbeam_channel::Sender<crate::input::InputCommand>,
+);
 ```
 
----
+#### `midi`
+Starts the background listener for incoming MIDI messages.
+```rust
+pub enum MidiEvent {
+    NoteOn { channel: u8, note: u8, velocity: u8 },
+    NoteOff { channel: u8, note: u8, velocity: u8 },
+    ControlChange { channel: u8, control: u8, value: u8 },
+    PitchBend { channel: u8, value: u16 },
+    Other { status: u8, data1: u8, data2: u8 },
+}
+
+pub fn start_midi_thread(
+    settings: crate::settings::MidiSettings,
+    input_tx: crossbeam_channel::Sender<crate::input::InputCommand>,
+);
+```
+
 ---
 
 <a name="module-engine"></a>
@@ -284,45 +382,100 @@ Execution controller, lighting state machine, and workspace LTP merges.
 #### `Engine`
 ```rust
 pub struct Engine {
-    pub workspaces: HashMap<String, Workspace>,
-    pub fixtures: HashMap<usize, Fixture>,
-    pub playback_manager: PlaybackManager,
-    pub effect_engine: Option<crate::engine::fx::EffectEngine>,
-    // stores...
+    pub timing: Arc<RwLock<Timer>>,
+    pub params: Params,
+    pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
+    pub effect_engine: Arc<RwLock<EffectEngine>>,
+    pub cue_store: Arc<RwLock<CueStore>>,
+    pub cue_list_store: Arc<RwLock<crate::store::cue_list_store::CueListStore>>,
+    pub preset_store: Arc<RwLock<crate::store::preset_store::PresetStore>>,
+    pub group_store: Arc<RwLock<crate::store::group_store::GroupStore>>,
+    pub layout_store: Arc<RwLock<crate::store::layout_store::LayoutStore>>,
+    pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
+    pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
+    pub playback_store: Arc<RwLock<crate::store::playback_store::PlaybackStore>>,
+    pub settings: crate::settings::Settings,
 }
 
 impl Engine {
-    pub fn new(
-        cue_store: Arc<RwLock<CueStore>>,
-        cue_list_store: Arc<RwLock<CueListStore>>,
-        group_store: Arc<RwLock<GroupStore>>,
-        preset_store: Arc<RwLock<PresetStore>>,
-        layout_store: Arc<RwLock<LayoutStore>>,
-        sys_tx: crossbeam_channel::Sender<Vec<SystemCommand>>,
-    ) -> Self;
-    pub fn tick(&mut self, dt: f32, current_beat: f32);
-    pub fn handle_system_commands(&mut self, cmds: Vec<SystemCommand>);
+    pub fn new(settings: crate::settings::Settings) -> Self;
+    pub fn start(&self);
 }
 ```
 
-#### `Workspace`
-Holds uncommitted and active parameter layers.
+#### `LiveWorkspace`
 ```rust
-pub struct Workspace {
-    pub name: String,
-    pub values: HashMap<String, (f32, u64)>, // Param -> (Value, Timestamp)
-    pub active_cues: HashMap<String, ActiveCueTracking>,
+pub struct LiveWorkspace {
+    param_states: HashMap<usize, ParameterState>,
+}
+
+impl LiveWorkspace {
+    pub fn new() -> Self;
+    pub fn set_value(&mut self, param: &Arc<FloatParam>, origin: Origin, priority: u8, value: f32);
+    pub fn remove_origin(&mut self, origin: &Origin);
+    pub fn clear_all(&mut self);
+    pub fn clear_live(&mut self);
+}
+```
+
+#### `ProgrammerWorkspace`
+```rust
+pub struct ProgrammerWorkspace {
+    pub commands: Vec<crate::engine::command::Command>,
+    pub raw_commands: Vec<String>,
+}
+
+impl ProgrammerWorkspace {
+    pub fn new() -> Self;
+    pub fn remove_origin(&mut self, origin: &str);
+    pub fn clear(&mut self);
+}
+```
+
+#### `Origin`
+Indicates the source workspace or control layer of a parameter modification (used for priorities and LTP resolution).
+```rust
+pub enum Origin {
+    Playback(String),
+    Executor(String),
+    CueList(String),
+    Cue(String),
+}
+```
+
+#### `ParameterState`
+Tracks active control sources and priority tiers for a single parameter. Recalculates winning value on changes.
+```rust
+pub struct ParameterState {
+    param: Arc<FloatParam>,
+    active_sources: HashMap<Origin, SourceEntry>,
+}
+
+impl ParameterState {
+    pub fn new(param: Arc<FloatParam>) -> Self;
+    pub fn set_source(&mut self, origin: Origin, priority: u8, value: f32);
+    pub fn remove_source(&mut self, origin: &Origin);
+    pub fn clear(&mut self);
+    pub fn clear_live(&mut self);
 }
 ```
 
 #### `Fixture`
 ```rust
 pub struct Fixture {
-    pub id: usize,
     pub name: String,
-    pub start_channel: usize,
-    pub channels: Vec<FixtureChannel>,
-    pub params: HashMap<String, Arc<FloatParam>>,
+    pub address: u16,
+    pub universe: u16,
+    pub profile: Arc<OflProfile>,
+    pub mode_index: usize,
+    pub parameters: HashMap<String, Arc<FloatParam>>,
+    pub presets: crate::store::preset_store::PresetStore,
+}
+
+impl Fixture {
+    pub fn new(name: &str, address: u16, profile: Arc<OflProfile>, mode_index: usize) -> Self;
+    pub fn handle_command(&self, cmd: &Command, global_presets: &crate::store::preset_store::PresetStore) -> Vec<(Arc<FloatParam>, f32)>;
+    pub fn render(&self, dmx_buffer: &mut [u8], times_buffer: &mut [u64]);
 }
 ```
 
@@ -391,6 +544,58 @@ pub struct ParamRegistry {
     params: Vec<ParamEntry>,
     name_to_id: HashMap<String, ParamId>,
     next_id: u32,
+}
+```
+
+#### `EffectInstance`
+An active effect function bound to a specific parameter slot depth.
+```rust
+pub struct EffectInstance {
+    pub id: EffectId,
+    pub effect: EffectFn,
+    pub operation: MathOp,
+    pub phase_offset: f32,
+    pub origin: Origin,
+    pub state: EffectState,
+}
+
+impl EffectInstance {
+    pub fn evaluate(
+        &mut self,
+        input: f32,
+        ctx: &TickContext,
+        registry: &ParamRegistry,
+        history: &VecDeque<Vec<f32>>,
+    ) -> f32;
+}
+```
+
+#### `EffectState`
+Runtime, non-serialized execution state of an active effect.
+```rust
+pub struct EffectState {
+    pub start_time: Instant,
+    pub start_beat: f32,
+    pub current_phase: f32,
+    pub start_val: f32,
+    pub random_state: Option<RandomState>,
+    pub completed: bool,
+}
+
+impl EffectState {
+    pub fn new(start_beat: f32, start_val: f32) -> Self;
+}
+```
+
+#### `TickContext`
+Shared time-step and tempo context passed to slot evaluations.
+```rust
+pub struct TickContext {
+    pub dt: f32,
+    pub beat_delta: f32,
+    pub tempo_bpm: f32,
+    pub now: Instant,
+    pub current_beat: f32,
 }
 ```
 
