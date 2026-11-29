@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use crate::engine::command::Duration;
+use crate::engine::fx::EffectDuration;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExecutorType {
@@ -16,8 +16,8 @@ pub struct Executor {
     pub on_cmd: Option<String>, // what to do when pressed, whether momentarily (Button) or when activated (Toggle)
     pub off_cmd: Option<String>, // what to do when released. If none, then on_cmd is "undone"
 
-    pub fade_in: Option<Duration>, 
-    pub fade_out: Option<Duration>, 
+    pub fade_in: Option<EffectDuration>, 
+    pub fade_out: Option<EffectDuration>, 
 
     pub priority: usize,
 

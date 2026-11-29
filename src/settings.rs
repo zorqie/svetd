@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use config::{Config, ConfigError, Environment, File};
+use crate::engine::fx::Easing;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Settings {
@@ -38,6 +39,12 @@ pub struct EngineSettings {
     pub cue_lists_file: String,
     pub playbacks_file: String,
     pub executors_file: String,
+    #[serde(default = "default_easing")]
+    pub default_easing: Easing,
+}
+
+fn default_easing() -> Easing {
+    Easing::Linear
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -70,6 +77,7 @@ impl Settings {
             .set_default("engine.cue_lists_file", "config/cue_lists.json")?
             .set_default("engine.playbacks_file", "config/playbacks.json")?
             .set_default("engine.executors_file", "config/executors.json")?
+            .set_default("engine.default_easing", "Linear")?
             .set_default("artnet.target_ip", "2.0.0.1")?
             .set_default("artnet.universe", 0)?
             .set_default("midi.device_name", "MC-707")?

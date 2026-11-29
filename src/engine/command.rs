@@ -1,12 +1,101 @@
+use crate::engine::fx::{Easing, EffectDuration};
 use crate::store::cue_store::Cue;
 
 use super::target::Target;
 use serde::{Deserialize, Serialize};
 
+/// Hold duration for a command or cue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum Duration {
-    Time(f32),  // in seconds
-    Tempo(f32), // in beats
+pub enum Hold {
+    UntilRelease,
+    For(EffectDuration),
+}
+
+/// Optional timing specification parsed from CLI or persisted on Cues / CueListSteps.
+/// `None` means "unspecified" (eligible to be filled by outer layers);
+/// `Some(EffectDuration::zero())` means an explicit `0` (will NOT be filled by fallback).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TimingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<EffectDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "in", alias = "ease_in", alias = "fade_in")]
+    pub ease_in: Option<EffectDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "out", alias = "ease_out", alias = "fade_out")]
+    pub ease_out: Option<EffectDuration>,
+}
+
+impl TimingSpec {
+    pub fn is_empty(&self) -> bool {
+        self.delay.is_none()
+            && self.ease_in.is_none()
+            && self.hold.is_none()
+            && self.ease_out.is_none()
+    }
+
+    /// Fill `None` fields in `self` from `outer` (used when `override_times == false`).
+    pub fn fallback(&self, outer: &TimingSpec) -> TimingSpec {
+        TimingSpec {
+            delay: self.delay.clone().or_else(|| outer.delay.clone()),
+            ease_in: self.ease_in.clone().or_else(|| outer.ease_in.clone()),
+            hold: self.hold.clone().or_else(|| outer.hold.clone()),
+            ease_out: self.ease_out.clone().or_else(|| outer.ease_out.clone()),
+        }
+    }
+
+    /// Override `self` with any `Some` fields in `outer` (used when `override_times == true`
+    /// or when replacing a cue/step's persisted timing with a transient CLI timing).
+    pub fn overridden(&self, outer: &TimingSpec) -> TimingSpec {
+        TimingSpec {
+            delay: outer.delay.clone().or_else(|| self.delay.clone()),
+            ease_in: outer.ease_in.clone().or_else(|| self.ease_in.clone()),
+            hold: outer.hold.clone().or_else(|| self.hold.clone()),
+            ease_out: outer.ease_out.clone().or_else(|| self.ease_out.clone()),
+        }
+    }
+
+    /// Apply `outer` onto `self` according to `override_all`.
+    pub fn apply_outer(&self, outer: &TimingSpec, override_all: bool) -> TimingSpec {
+        if override_all {
+            self.overridden(outer)
+        } else {
+            self.fallback(outer)
+        }
+    }
+
+    /// Resolve any remaining `None`s to concrete defaults (`0s` for delay/in/out, `UntilRelease` for hold).
+    pub fn resolve(&self, default_easing: Easing) -> Envelope {
+        Envelope {
+            delay: self.delay.clone().unwrap_or_else(EffectDuration::zero),
+            ease_in: self.ease_in.clone().unwrap_or_else(EffectDuration::zero),
+            hold: self.hold.clone().unwrap_or(Hold::UntilRelease),
+            ease_out: self.ease_out.clone().unwrap_or_else(EffectDuration::zero),
+            easing: default_easing,
+        }
+    }
+}
+
+/// Fully resolved envelope for a parameter activation in `LiveWorkspace`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Envelope {
+    pub delay: EffectDuration,
+    pub ease_in: EffectDuration,
+    pub hold: Hold,
+    pub ease_out: EffectDuration,
+    pub easing: Easing,
+}
+
+impl Default for Envelope {
+    fn default() -> Self {
+        Self {
+            delay: EffectDuration::zero(),
+            ease_in: EffectDuration::zero(),
+            hold: Hold::UntilRelease,
+            ease_out: EffectDuration::zero(),
+            easing: Easing::Linear,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,15 +106,36 @@ pub enum Value {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
-    SetLevel { target: Target, value: Value, },
-    SetColor { target: Target, color: Value, },
-    SetPosition { target: Target, pos: Value, },
-    SetStrobe { target: Target, strobe: Value, },
-    SetTempo { bpm: f32, },
-    StartEffect { target: Target, spec: crate::engine::fx::EffectSpec, },
-    StopEffect { target: Target, },
-    IncludeCue { cue: String, },
-    ExcludeCue { cue: String, },
+    SetLevel { target: Target, value: Value },
+    SetColor { target: Target, color: Value },
+    SetPosition { target: Target, pos: Value },
+    SetStrobe { target: Target, strobe: Value },
+    SetTempo { bpm: f32 },
+    StartEffect { target: Target, spec: crate::engine::fx::EffectSpec },
+    StopEffect { target: Target },
+    IncludeCue { cue: String },
+    ExcludeCue { cue: String },
+}
+
+/// A `Command` paired with its parsed `TimingSpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedCommand {
+    pub cmd: Command,
+    #[serde(default)]
+    pub timing: TimingSpec,
+}
+
+impl TimedCommand {
+    pub fn new(cmd: Command, timing: TimingSpec) -> Self {
+        Self { cmd, timing }
+    }
+
+    pub fn untimed(cmd: Command) -> Self {
+        Self {
+            cmd,
+            timing: TimingSpec::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,11 +146,49 @@ pub enum CueOrId {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SystemCommand {
-    StartCueList { list: String, playback: Option<String> },
-    StopCueList { list: String, playback: Option<String> },
-    AddCue { workspace: String, cue: CueOrId, playback: Option<String> },
-    RemoveCue { workspace: String, cue: String },
-    ClearWorkspace { workspace: String },
-    SaveProgrammer { name: String, id: Option<String> },
+    StartCueList {
+        list: String,
+        playback: Option<String>,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    NextCueList {
+        list: String,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    PrevCueList {
+        list: String,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    StopCueList {
+        list: String,
+        playback: Option<String>,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    AddCue {
+        workspace: String,
+        cue: CueOrId,
+        playback: Option<String>,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    RemoveCue {
+        workspace: String,
+        cue: String,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    ClearWorkspace {
+        workspace: String,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
+    SaveProgrammer {
+        name: String,
+        id: Option<String>,
+    },
     SwapWorkspaces,
 }

@@ -31,16 +31,17 @@ impl MathOp {
     }
 }
 
-/// Easing function for oscillating effects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy)]
+/// Easing function for oscillating effects and one-shot transitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Default)]
 pub enum Easing {
+    #[default]
     Linear,
     Sine,
     Step,
 }
 
 impl Easing {
-    /// Map a raw phase [0..1) to an eased value [0..1].
+    /// Map a raw phase [0..1) to an eased value [0..1] for periodic oscillation.
     pub fn apply(&self, phase: f32) -> f32 {
         match self {
             Easing::Linear => {
@@ -60,6 +61,19 @@ impl Easing {
             Easing::Step => {
                 if phase < 0.5 { 0.0 } else { 1.0 }
             }
+        }
+    }
+
+    /// Map a one-way progress [0..=1] to an eased progress [0..=1].
+    /// Note: For `Step`, snaps immediately to 1.0 on start ("change state on start").
+    pub fn apply_one_way(&self, progress: f32) -> f32 {
+        let p = progress.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => p,
+            Easing::Sine => {
+                (std::f32::consts::PI * p - std::f32::consts::FRAC_PI_2).sin() * 0.5 + 0.5
+            }
+            Easing::Step => 1.0,
         }
     }
 }
@@ -131,13 +145,34 @@ impl ParamRef {
 }
 
 /// Duration expressed in seconds or beats.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EffectDuration {
     Seconds(ParamRef),
     Beats(ParamRef),
 }
 
 impl EffectDuration {
+    pub fn seconds(secs: f32) -> Self {
+        EffectDuration::Seconds(ParamRef::Literal(secs))
+    }
+
+    pub fn beats(beats: f32) -> Self {
+        EffectDuration::Beats(ParamRef::Literal(beats))
+    }
+
+    pub fn zero() -> Self {
+        EffectDuration::Seconds(ParamRef::Literal(0.0))
+    }
+
+    /// Returns true if this duration is a literal <= 0.0.
+    pub fn is_zero(&self) -> bool {
+        match self {
+            EffectDuration::Seconds(ParamRef::Literal(v))
+            | EffectDuration::Beats(ParamRef::Literal(v)) => *v <= 0.0,
+            _ => false,
+        }
+    }
+
     /// Resolve to seconds given current tempo.
     pub fn resolve_secs(&self, registry: &super::registry::ParamRegistry, tempo_bpm: f32) -> f32 {
         match self {
@@ -150,6 +185,106 @@ impl EffectDuration {
                     beats // fallback: treat beats as seconds
                 }
             }
+        }
+    }
+
+    /// Parse a simple literal duration string like "2s", "4b", "1/2b", "0", "1.5".
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(num_str) = s.strip_suffix('b').or_else(|| s.strip_suffix('B')) {
+            if num_str.contains('/') {
+                let parts: Vec<&str> = num_str.splitn(2, '/').collect();
+                if let (Ok(num), Ok(den)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
+                    if den != 0.0 && num >= 0.0 && den > 0.0 {
+                        return Some(EffectDuration::beats(num / den));
+                    }
+                }
+            } else if let Ok(val) = num_str.parse::<f32>() {
+                if val >= 0.0 {
+                    return Some(EffectDuration::beats(val));
+                }
+            }
+        } else if let Some(num_str) = s.strip_suffix('s').or_else(|| s.strip_suffix('S')) {
+            if let Ok(val) = num_str.parse::<f32>() {
+                if val >= 0.0 {
+                    return Some(EffectDuration::seconds(val));
+                }
+            }
+        } else if let Ok(val) = s.parse::<f32>() {
+            if val >= 0.0 {
+                return Some(EffectDuration::seconds(val));
+            }
+        }
+        None
+    }
+}
+
+impl Serialize for EffectDuration {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            EffectDuration::Seconds(ParamRef::Literal(s)) => {
+                serializer.serialize_str(&format!("{}s", s))
+            }
+            EffectDuration::Beats(ParamRef::Literal(b)) => {
+                serializer.serialize_str(&format!("{}b", b))
+            }
+            _ => {
+                #[derive(Serialize)]
+                enum Raw<'a> {
+                    Seconds(&'a ParamRef),
+                    Beats(&'a ParamRef),
+                }
+                match self {
+                    EffectDuration::Seconds(p) => Raw::Seconds(p).serialize(serializer),
+                    EffectDuration::Beats(p) => Raw::Beats(p).serialize(serializer),
+                }
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EffectDuration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Str(String),
+            Num(f32),
+            LegacyTime {
+                #[serde(alias = "Time")]
+                time: f32,
+            },
+            LegacyTempo {
+                #[serde(alias = "Tempo")]
+                tempo: f32,
+            },
+            FullSeconds {
+                #[serde(rename = "Seconds")]
+                seconds: ParamRef,
+            },
+            FullBeats {
+                #[serde(rename = "Beats")]
+                beats: ParamRef,
+            },
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Str(s) => EffectDuration::parse_str(&s)
+                .ok_or_else(|| serde::de::Error::custom(format!("invalid duration: {}", s))),
+            Helper::Num(n) => Ok(EffectDuration::seconds(n)),
+            Helper::LegacyTime { time } => Ok(EffectDuration::seconds(time)),
+            Helper::LegacyTempo { tempo } => Ok(EffectDuration::beats(tempo)),
+            Helper::FullSeconds { seconds } => Ok(EffectDuration::Seconds(seconds)),
+            Helper::FullBeats { beats } => Ok(EffectDuration::Beats(beats)),
         }
     }
 }

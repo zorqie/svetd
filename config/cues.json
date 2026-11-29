@@ -3,7 +3,7 @@
     "q102": {
       "name": "q33",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "f1.red@84",
         "f1@full",
         "f2@full",
@@ -23,7 +23,7 @@
     "q5": {
       "name": "Top Candy",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "1..48*3@50",
         "2..48*6@50"
       ]
@@ -31,7 +31,7 @@
     "q1": {
       "name": "Initial Test Cue",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "1..5,10,12..14@80/3",
         "gTop@fx(cycle,0,255,4b)"
       ]
@@ -39,7 +39,7 @@
     "q2": {
       "name": "manual test",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "1,4,7,10,13,16,19,22@255/3s",
         "26,29,32,35,38,41,44,47@255/5s"
       ]
@@ -47,7 +47,7 @@
     "q101": {
       "name": "test2",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "add q11",
         "add q12",
         "sub q11"
@@ -56,7 +56,7 @@
     "q4": {
       "name": "simple green",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "2..48*3@255",
         "1..48*3@0/1s"
       ]
@@ -64,14 +64,14 @@
     "q11": {
       "name": "Red1",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "1..48*6@50"
       ]
     },
     "q100": {
       "name": "Top Red",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "gTop@50",
         "gTop@Red"
       ]
@@ -79,14 +79,14 @@
     "q12": {
       "name": "Red2",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "4..48*6@50"
       ]
     },
     "q3": {
       "name": "simple red",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "f1..32@red",
         "f1..32@100/3s"
       ]
@@ -94,7 +94,7 @@
     "q99": {
       "name": "Test Cue",
       "priority": 50,
-      "raw_commands": [
+      "commands": [
         "1..48*3@50",
         "2..48*6@50",
         "add q4",

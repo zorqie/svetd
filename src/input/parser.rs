@@ -1,4 +1,4 @@
-use crate::engine::command::{Command, Duration, SystemCommand, Value};
+use crate::engine::command::{Command, Hold, SystemCommand, TimedCommand, TimingSpec, Value};
 use crate::engine::fx::{
     Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, SubEffectSpec,
 };
@@ -19,9 +19,115 @@ pub struct ParserState {
 pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
     LazyLock::new(|| Mutex::new(ParserState::default()));
 
-pub fn parse_command_line(
-    line: &str,
-) -> Result<Option<Vec<SystemCommand>>, String> {
+/// Split `s` by `/` only at parenthesis depth 0 (so `fx(cycle,0,255,1/2b)` is not split inside `fx(...)`).
+fn split_top_level_slashes(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '/' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Parse activation / command timing slots (1, 2, or 4 slots after the initial value/identifier).
+/// `slots` are the segments *after* the first `/` (so `slots.len()` is the slash count: 0, 1, 2, or 4).
+pub fn parse_activation_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> {
+    let parse_opt_dur = |s: &str| -> Result<Option<EffectDuration>, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            EffectDuration::parse_str(s).map(Some).ok_or_else(|| format!("Invalid duration: {}", s))
+        }
+    };
+
+    let parse_opt_hold = |s: &str| -> Result<Option<Hold>, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            // D1: Empty hold slot means UntilRelease (represented as None in TimingSpec so it resolves to UntilRelease)
+            Ok(None)
+        } else {
+            let dur = EffectDuration::parse_str(s)
+                .ok_or_else(|| format!("Invalid hold duration: {}", s))?;
+            Ok(Some(Hold::For(dur)))
+        }
+    };
+
+    match slots.len() {
+        0 => Ok(TimingSpec::default()),
+        1 => Ok(TimingSpec {
+            delay: None,
+            ease_in: parse_opt_dur(slots[0])?,
+            hold: None,
+            ease_out: None,
+        }),
+        2 => Ok(TimingSpec {
+            delay: parse_opt_dur(slots[0])?,
+            ease_in: parse_opt_dur(slots[1])?,
+            hold: None,
+            ease_out: None,
+        }),
+        4 => Ok(TimingSpec {
+            delay: parse_opt_dur(slots[0])?,
+            ease_in: parse_opt_dur(slots[1])?,
+            hold: parse_opt_hold(slots[2])?,
+            ease_out: parse_opt_dur(slots[3])?,
+        }),
+        _ => Err("Invalid number of timing slots (expected 1, 2, or 4)".to_string()),
+    }
+}
+
+/// Parse stop / clear timing slots (`stop q1/out` or `stop q1/hold/out`).
+pub fn parse_release_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> {
+    let parse_opt_dur = |s: &str| -> Result<Option<EffectDuration>, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            EffectDuration::parse_str(s).map(Some).ok_or_else(|| format!("Invalid duration: {}", s))
+        }
+    };
+
+    let parse_opt_hold = |s: &str| -> Result<Option<Hold>, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            let dur = EffectDuration::parse_str(s)
+                .ok_or_else(|| format!("Invalid hold duration: {}", s))?;
+            Ok(Some(Hold::For(dur)))
+        }
+    };
+
+    match slots.len() {
+        0 => Ok(TimingSpec::default()),
+        1 => Ok(TimingSpec {
+            delay: None,
+            ease_in: None,
+            hold: None,
+            ease_out: parse_opt_dur(slots[0])?,
+        }),
+        2 => Ok(TimingSpec {
+            delay: None,
+            ease_in: None,
+            hold: parse_opt_hold(slots[0])?,
+            ease_out: parse_opt_dur(slots[1])?,
+        }),
+        _ => Err("Invalid number of release timing slots (expected 1 or 2)".to_string()),
+    }
+}
+
+pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, String> {
     let mut state = PARSER_STATE.lock().unwrap();
     let cue_store = state.cue_store.clone();
     let group_store = state.group_store.clone();
@@ -41,29 +147,36 @@ pub fn parse_command_line(
         }
     };
     let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
     let lower_line = line.to_lowercase();
 
     if lower_line == "swap" {
         return Ok(Some(vec![SystemCommand::SwapWorkspaces]));
-    } else if lower_line == "clear" {
-        return Ok(Some(vec![SystemCommand::ClearWorkspace {
-            workspace: "pgm".to_string(),
-        }]));
-    } else if lower_line == "clear live" {
-        return Ok(Some(vec![SystemCommand::ClearWorkspace {
-            workspace: "live".to_string(),
-        }]));
-    } else if lower_line == "clear blind" {
-        return Ok(Some(vec![SystemCommand::ClearWorkspace {
-            workspace: "blind".to_string(),
-        }]));
-    } else if lower_line == "clear all" {
-        return Ok(Some(vec![SystemCommand::ClearWorkspace {
-            workspace: "all".to_string(),
-        }]));
-    } else if lower_line.starts_with("save ") {
+    }
+
+    if lower_line == "clear"
+        || lower_line.starts_with("clear ")
+        || lower_line.starts_with("clear/")
+    {
+        let rest = line[5..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let ws_part = slash_parts[0].trim().to_lowercase();
+        let workspace = match ws_part.as_str() {
+            "" | "pgm" => "pgm".to_string(),
+            "live" => "live".to_string(),
+            "blind" => "blind".to_string(),
+            "all" => "all".to_string(),
+            _ => return Err(format!("Unknown workspace for clear: {}", ws_part)),
+        };
+        let timing = parse_release_timing_slots(&slash_parts[1..])?;
+        return Ok(Some(vec![SystemCommand::ClearWorkspace { workspace, timing }]));
+    }
+
+    if lower_line.starts_with("save ") {
         let remainder = line[5..].trim();
-        if remainder.to_lowercase().starts_with("q") && remainder.contains("=") {
+        if remainder.to_lowercase().starts_with('q') && remainder.contains('=') {
             let parts: Vec<&str> = remainder.splitn(2, '=').collect();
             let q_id = parts[0].trim().to_lowercase();
             let q_name = parts[1].trim().to_string();
@@ -79,77 +192,125 @@ pub fn parse_command_line(
         }
     }
 
+    if lower_line == "go" || lower_line.starts_with("go/") {
+        let rest = line[2..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        if !slash_parts[0].trim().is_empty() {
+            return Err("Unexpected token after go".to_string());
+        }
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        return Ok(Some(vec![SystemCommand::AddCue {
+            workspace: "live".to_string(),
+            cue: crate::engine::command::CueOrId::Id("blind".to_string()),
+            playback: None,
+            timing,
+        }]));
+    }
+
     if lower_line.starts_with("go ") {
-        let arg = line[3..].trim().to_string();
-        let cmd = if arg.to_lowercase().starts_with("q") {
+        let rest = line[3..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let arg = slash_parts[0].trim().to_string();
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let cmd = if arg.to_lowercase().starts_with('q') {
+            let resolved_id = resolver("q", &arg[1..]);
             SystemCommand::AddCue {
                 workspace: "live".to_string(),
-                cue: crate::engine::command::CueOrId::Id(arg),
+                cue: crate::engine::command::CueOrId::Id(resolved_id),
                 playback: None,
+                timing,
             }
         } else {
-            SystemCommand::StartCueList { list: arg, playback: None }
+            SystemCommand::StartCueList {
+                list: arg,
+                playback: None,
+                timing,
+            }
         };
         return Ok(Some(vec![cmd]));
     }
 
+    if lower_line.starts_with("next ") {
+        let rest = line[5..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let list = slash_parts[0].trim().to_string();
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        return Ok(Some(vec![SystemCommand::NextCueList { list, timing }]));
+    }
+
+    if lower_line.starts_with("prev ") {
+        let rest = line[5..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let list = slash_parts[0].trim().to_string();
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        return Ok(Some(vec![SystemCommand::PrevCueList { list, timing }]));
+    }
+
     if lower_line.starts_with("stop ") {
-        let arg = line[5..].trim().to_string();
-        let cmd = if arg.to_lowercase().starts_with("q") {
+        let rest = line[5..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let arg = slash_parts[0].trim().to_string();
+        let timing = parse_release_timing_slots(&slash_parts[1..])?;
+        let cmd = if arg.to_lowercase().starts_with('q') {
+            let resolved_id = resolver("q", &arg[1..]);
             SystemCommand::RemoveCue {
                 workspace: "live".to_string(),
-                cue: arg,
+                cue: resolved_id,
+                timing,
             }
-        } else if arg.to_lowercase() == "blind" {
+        } else if arg.eq_ignore_ascii_case("blind") {
             SystemCommand::RemoveCue {
                 workspace: "live".to_string(),
                 cue: "blind".to_string(),
+                timing,
             }
         } else {
-            SystemCommand::StopCueList { list: arg, playback: None }
+            SystemCommand::StopCueList {
+                list: arg,
+                playback: None,
+                timing,
+            }
         };
         return Ok(Some(vec![cmd]));
     }
-    
+
     if lower_line == "top blind" {
         return Ok(Some(vec![SystemCommand::RemoveCue {
             workspace: "live".to_string(),
             cue: "blind".to_string(),
+            timing: TimingSpec::default(),
         }]));
     }
 
     if lower_line.starts_with("add q") {
         let is_blind = lower_line.ends_with('?');
-        let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
+        let rest = line[4..].trim_end_matches('?').trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let cue_arg = slash_parts[0].trim();
+        let cue_id = resolver("q", &cue_arg[1..]);
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
         let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::AddCue {
             workspace,
-            cue: crate::engine::command::CueOrId::Id(cue_name),
+            cue: crate::engine::command::CueOrId::Id(cue_id),
             playback: None,
+            timing,
         }]));
     }
 
     if lower_line.starts_with("sub q") {
         let is_blind = lower_line.ends_with('?');
-        let cue_name = lower_line[4..].trim_end_matches('?').trim().to_string();
+        let rest = line[4..].trim_end_matches('?').trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let cue_arg = slash_parts[0].trim();
+        let cue_id = resolver("q", &cue_arg[1..]);
+        let timing = parse_release_timing_slots(&slash_parts[1..])?;
         let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::RemoveCue {
             workspace,
-            cue: cue_name,
+            cue: cue_id,
+            timing,
         }]));
-    }
-
-    if line.is_empty() || line.eq_ignore_ascii_case("go") {
-        if line.eq_ignore_ascii_case("go") {
-            return Ok(Some(vec![SystemCommand::AddCue {
-                workspace: "live".to_string(),
-                cue: crate::engine::command::CueOrId::Id("blind".to_string()),
-                playback: None,
-            }]));
-        } else {
-            // Empty string without "go" does nothing now that pending_commands is gone
-            return Ok(None);
-        }
     }
 
     let is_delayed = line.ends_with('?');
@@ -159,15 +320,16 @@ pub fn parse_command_line(
         line
     };
 
-    if let Some(cmds) = parse_command(line_to_parse, &mut state, &mut resolver) {
+    if let Some(cmds) = parse_command(line_to_parse, &mut state, &mut resolver)? {
         let workspace = if is_delayed { "blind" } else { "pgm" }.to_string();
         let mut cue = Cue::new("CLI", cmds);
-        cue.raw_commands = vec![line.to_string()];
-        
+        cue.commands = vec![line.to_string()];
+
         Ok(Some(vec![SystemCommand::AddCue {
             workspace,
             cue: crate::engine::command::CueOrId::Cue(cue),
             playback: None,
+            timing: TimingSpec::default(),
         }]))
     } else {
         Err("Unrecognized command format.".to_string())
@@ -178,19 +340,39 @@ pub fn parse_command(
     line: &str,
     state: &mut ParserState,
     resolver: &mut dyn FnMut(&str, &str) -> String,
-) -> Option<Vec<Command>> {
+) -> Result<Option<Vec<TimedCommand>>, String> {
     let line = line.trim();
     if line.is_empty() {
-        return None;
+        return Ok(None);
+    }
+
+    let lower_line = line.to_lowercase();
+    if lower_line.starts_with("add q") {
+        let cue_arg = line[4..].trim_end_matches('?').trim();
+        let cue_id = resolver("q", &cue_arg[1..]);
+        return Ok(Some(vec![TimedCommand::untimed(Command::IncludeCue {
+            cue: cue_id,
+        })]));
+    }
+    if lower_line.starts_with("sub q") {
+        let cue_arg = line[4..].trim_end_matches('?').trim();
+        let cue_id = resolver("q", &cue_arg[1..]);
+        return Ok(Some(vec![TimedCommand::untimed(Command::ExcludeCue {
+            cue: cue_id,
+        })]));
     }
 
     let parts: Vec<&str> = line.splitn(2, '@').collect();
     let target_str = parts[0].trim();
 
     let target = if target_str.is_empty() {
-        state.last_target.clone()?
+        state
+            .last_target
+            .clone()
+            .ok_or_else(|| "No previous target".to_string())?
     } else {
-        let t = parse_target(target_str, resolver, state.last_target.as_ref())?;
+        let t = parse_target(target_str, resolver, state.last_target.as_ref())
+            .ok_or_else(|| format!("Invalid target: {}", target_str))?;
         match &t {
             Target::WithParameters(inner, _) => {
                 state.last_target = Some((**inner).clone());
@@ -203,100 +385,88 @@ pub fn parse_command(
     };
 
     if parts.len() < 2 {
-        return Some(vec![]);
+        return Ok(Some(vec![]));
     }
 
     let action_str = parts[1].trim();
     if action_str.is_empty() {
-        return Some(vec![]);
+        return Ok(Some(vec![]));
     }
 
-    let command = if action_str.starts_with("fx(") && action_str.ends_with(')') {
-        if let Some(spec) = parse_fx_spec(action_str) {
-            Command::StartEffect { target, spec }
-        } else {
-            return None;
+    let slash_parts = split_top_level_slashes(action_str);
+    let val_raw = slash_parts[0].trim();
+    let timing_slots = &slash_parts[1..];
+
+    if val_raw.starts_with("fx(") && val_raw.ends_with(')') {
+        // D7: Timing slots on @fx(...) are a parse error in Phase 1
+        if !timing_slots.is_empty() {
+            return Err("Effect envelopes (@fx(...)/...) are not supported in Phase 1".to_string());
         }
-    } else if let Some(saved_spec) = state.saved_effects.get(action_str) {
-        Command::StartEffect {
+        if let Some(spec) = parse_fx_spec(val_raw) {
+            return Ok(Some(vec![TimedCommand::untimed(Command::StartEffect {
+                target,
+                spec,
+            })]));
+        } else {
+            return Err("Invalid fx() specification".to_string());
+        }
+    }
+
+    if let Some(saved_spec) = state.saved_effects.get(val_raw) {
+        if !timing_slots.is_empty() {
+            return Err("Effect envelopes are not supported in Phase 1".to_string());
+        }
+        return Ok(Some(vec![TimedCommand::untimed(Command::StartEffect {
             target,
             spec: saved_spec.clone(),
-        }
-    } else if action_str.contains('/') {
-        let parts: Vec<&str> = action_str.splitn(2, '/').collect();
-        let val_str = parts[0].trim();
-        let dur_str = parts[1].trim();
+        })]));
+    }
 
-        let target_val = if val_str.eq_ignore_ascii_case("full") {
-            255.0
-        } else {
-            let num = val_str.replace("%", "").parse::<f32>().unwrap_or(0.0);
-            if val_str.contains("%") {
-                num * 2.55
-            } else {
-                num
-            }
-        };
-        let duration = parse_duration(dur_str).unwrap_or(Duration::Time(0.0));
+    let timing = parse_activation_timing_slots(timing_slots)?;
 
-        Command::StartEffect {
+    let mut val_str = if val_raw.ends_with('!') {
+        &val_raw[..val_raw.len() - 1]
+    } else {
+        val_raw
+    };
+
+    let mut multiplier = 1.0;
+    if val_str.ends_with('%') {
+        val_str = &val_str[..val_str.len() - 1];
+        multiplier = 2.55;
+    }
+
+    let command = if val_str.eq_ignore_ascii_case("full") {
+        Command::SetLevel {
             target,
-            spec: EffectSpec {
-                effect: EffectFn::Fade {
-                    from_val: None,
-                    to_val: target_val,
-                    duration: convert_duration(&duration),
-                },
-                op: MathOp::Replace,
-                sub_effects: vec![],
-                width: 100.0,
-            },
+            value: Value::Numeric(255.0),
+        }
+    } else if let Ok(num) = val_str.parse::<f32>() {
+        Command::SetLevel {
+            target,
+            value: Value::Numeric(num * multiplier),
         }
     } else {
-        let mut val_str = if action_str.ends_with('!') {
-            &action_str[..action_str.len() - 1]
-        } else {
-            action_str
-        };
-
-        let mut multiplier = 1.0;
-        if val_str.ends_with('%') {
-            val_str = &val_str[..val_str.len() - 1];
-            multiplier = 2.55;
-        }
-
-        if val_str.eq_ignore_ascii_case("full") {
-            Command::SetLevel {
+        let lower = val_str.to_lowercase();
+        if ["red", "green", "blue", "purple", "white"].contains(&lower.as_str()) {
+            Command::SetColor {
                 target,
-                value: Value::Numeric(255.0),
+                color: Value::Semantic(lower),
             }
-        } else if let Ok(num) = val_str.parse::<f32>() {
-            Command::SetLevel {
+        } else if ["center", "up", "down"].contains(&lower.as_str()) {
+            Command::SetPosition {
                 target,
-                value: Value::Numeric(num * multiplier),
+                pos: Value::Semantic(lower),
             }
         } else {
-            let lower = val_str.to_lowercase();
-            if ["red", "green", "blue", "purple", "white"].contains(&lower.as_str()) {
-                Command::SetColor {
-                    target,
-                    color: Value::Semantic(lower),
-                }
-            } else if ["center", "up", "down"].contains(&lower.as_str()) {
-                Command::SetPosition {
-                    target,
-                    pos: Value::Semantic(lower),
-                }
-            } else {
-                Command::SetLevel {
-                    target,
-                    value: Value::Semantic(lower),
-                }
+            Command::SetLevel {
+                target,
+                value: Value::Semantic(lower),
             }
         }
     };
 
-    Some(vec![command])
+    Ok(Some(vec![TimedCommand::new(command, timing)]))
 }
 
 fn parse_target(
@@ -313,7 +483,8 @@ fn parse_target(
             if !p.is_empty() {
                 let mut chars = p.chars();
                 if let Some(first) = chars.next() {
-                    let capitalized = format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
+                    let capitalized =
+                        format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
                     param_names.insert(0, capitalized);
                 }
             }
@@ -323,7 +494,8 @@ fn parse_target(
             if !p.is_empty() {
                 let mut chars = p.chars();
                 if let Some(first) = chars.next() {
-                    let capitalized = format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
+                    let capitalized =
+                        format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
                     param_names.insert(0, capitalized);
                 }
             }
@@ -340,72 +512,76 @@ fn parse_target(
 
     if !base_target_str.is_empty() {
         for part in base_target_str.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
 
-        let lower = part.to_lowercase();
-        if lower.starts_with('g') {
-            let id_str = &part[1..];
-            let resolved = if id_str
-                .chars()
-                .next()
-                .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
-            {
-                resolver("g", id_str)
-            } else {
-                format!("g{}", id_str)
-            };
-            groups.push(resolved);
-        } else if lower.starts_with('f') {
-            let f_part = &lower[1..];
-            if f_part.contains("..") {
-                let range: Vec<&str> = f_part.split("..").collect();
-                if range.len() == 2 {
-                    if let (Ok(start), Ok(end)) = (range[0].parse::<u16>(), range[1].parse::<u16>())
-                    {
-                        for i in start..=end {
-                            fixtures.push(format!("F{}", i));
-                        }
-                    }
-                }
-            } else if let Ok(num) = f_part.parse::<u16>() {
-                fixtures.push(format!("F{}", num));
-            } else {
-                let resolved = if f_part
+            let lower = part.to_lowercase();
+            if lower.starts_with('g') {
+                let id_str = &part[1..];
+                let resolved = if id_str
                     .chars()
                     .next()
                     .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
                 {
-                    resolver("f", f_part)
+                    resolver("g", id_str)
                 } else {
-                    format!("F{}", f_part)
+                    format!("g{}", id_str)
                 };
-                fixtures.push(resolved);
-            }
-        } else if lower.chars().next().map_or(false, |c| c.is_ascii_digit()) {
-            if lower.contains("..") {
-                let range_and_step: Vec<&str> = lower.split('*').collect();
-                let range: Vec<&str> = range_and_step[0].split("..").collect();
-                let step = if range_and_step.len() == 2 {
-                    range_and_step[1].parse::<usize>().unwrap_or(1)
-                } else {
-                    1
-                };
-
-                if range.len() == 2 {
-                    if let (Ok(start), Ok(end)) = (range[0].parse::<u16>(), range[1].parse::<u16>())
-                    {
-                        for ch in (start..=end).step_by(step) {
-                            channels.push(ch);
+                groups.push(resolved);
+            } else if lower.starts_with('f') {
+                let f_part = &lower[1..];
+                if f_part.contains("..") {
+                    let range: Vec<&str> = f_part.split("..").collect();
+                    if range.len() == 2 {
+                        if let (Ok(start), Ok(end)) =
+                            (range[0].parse::<u16>(), range[1].parse::<u16>())
+                        {
+                            for i in start..=end {
+                                fixtures.push(format!("F{}", i));
+                            }
                         }
                     }
+                } else if let Ok(num) = f_part.parse::<u16>() {
+                    fixtures.push(format!("F{}", num));
+                } else {
+                    let resolved = if f_part
+                        .chars()
+                        .next()
+                        .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+                    {
+                        resolver("f", f_part)
+                    } else {
+                        format!("F{}", f_part)
+                    };
+                    fixtures.push(resolved);
                 }
-            } else if let Ok(ch) = lower.parse::<u16>() {
-                channels.push(ch);
+            } else if lower.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+                if lower.contains("..") {
+                    let range_and_step: Vec<&str> = lower.split('*').collect();
+                    let range: Vec<&str> = range_and_step[0].split("..").collect();
+                    let step = if range_and_step.len() == 2 {
+                        range_and_step[1].parse::<usize>().unwrap_or(1)
+                    } else {
+                        1
+                    };
+
+                    if range.len() == 2 {
+                        if let (Ok(start), Ok(end)) =
+                            (range[0].parse::<u16>(), range[1].parse::<u16>())
+                        {
+                            for ch in (start..=end).step_by(step) {
+                                channels.push(ch);
+                            }
+                        }
+                    }
+                } else if let Ok(ch) = lower.parse::<u16>() {
+                    channels.push(ch);
+                }
+            } else {
+                return None;
             }
-        }
         }
     }
 
@@ -443,43 +619,25 @@ fn parse_target(
     }
 }
 
-fn parse_duration(s: &str) -> Option<Duration> {
-    if s.ends_with('b') {
-        let num_str = &s[..s.len() - 1];
-        if num_str.contains('/') {
-            let parts: Vec<&str> = num_str.splitn(2, '/').collect();
-            if let (Ok(num), Ok(den)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-                if den != 0.0 {
-                    return Some(Duration::Tempo(num / den));
-                }
-            }
-        } else if let Ok(val) = num_str.parse::<f32>() {
-            return Some(Duration::Tempo(val));
-        }
-    } else if s.ends_with('s') {
-        let num_str = &s[..s.len() - 1];
-        if let Ok(val) = num_str.parse::<f32>() {
-            return Some(Duration::Time(val));
-        }
-    } else if let Ok(val) = s.parse::<f32>() {
-        return Some(Duration::Time(val));
-    }
-    None
-}
-
 fn split_fx_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut depth = 0;
-    
+
     for c in input.chars() {
         match c {
-            '(' => { depth += 1; current.push(c); },
-            ')' => { depth -= 1; current.push(c); },
+            '(' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(c);
+            }
             ',' if depth == 0 => {
                 args.push(current.trim().to_string());
                 current.clear();
-            },
+            }
             _ => current.push(c),
         }
     }
@@ -496,17 +654,17 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
     }
     let inner = &input[3..input.len() - 1];
     let args = split_fx_args(inner);
-    if args.is_empty() { return None; }
+    if args.is_empty() {
+        return None;
+    }
 
     let effect_name = args[0].to_lowercase();
 
     let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
 
-    // Parse a value param, detecting nested fx() and linking via SubEffect index
     let parse_param = |val: &str, default: f32, subs: &mut Vec<SubEffectSpec>| -> ParamRef {
         if val.starts_with("fx(") {
             if let Some(nested) = parse_fx_spec(val) {
-                // Flatten: add nested sub_effects first, then the root as a new sub_effect
                 let offset = subs.len();
                 subs.extend(nested.sub_effects);
                 subs.push(SubEffectSpec {
@@ -516,25 +674,27 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
                 return ParamRef::SubEffect(offset + subs.len() - 1 - offset);
             }
         }
-        ParamRef::Literal(val.replace("%", "").parse::<f32>().unwrap_or(default))
+        ParamRef::Literal(val.replace('%', "").parse::<f32>().unwrap_or(default))
     };
 
-    let parse_duration_param = |val: &str, subs: &mut Vec<SubEffectSpec>| -> EffectDuration {
-        if val.starts_with("fx(") {
-            if let Some(nested) = parse_fx_spec(val) {
-                let offset = subs.len();
-                subs.extend(nested.sub_effects);
-                subs.push(SubEffectSpec {
-                    effect: nested.effect,
-                    op: nested.op,
-                });
-                return EffectDuration::Seconds(ParamRef::SubEffect(offset + subs.len() - 1 - offset));
+    let parse_duration_param =
+        |val: &str, subs: &mut Vec<SubEffectSpec>| -> EffectDuration {
+            if val.starts_with("fx(") {
+                if let Some(nested) = parse_fx_spec(val) {
+                    let offset = subs.len();
+                    subs.extend(nested.sub_effects);
+                    subs.push(SubEffectSpec {
+                        effect: nested.effect,
+                        op: nested.op,
+                    });
+                    return EffectDuration::Seconds(ParamRef::SubEffect(
+                        offset + subs.len() - 1 - offset,
+                    ));
+                }
             }
-        }
-        convert_duration(&parse_duration(val).unwrap_or(Duration::Tempo(1.0)))
-    };
+            EffectDuration::parse_str(val).unwrap_or_else(|| EffectDuration::beats(1.0))
+        };
 
-    // Dictionary for named parameters and positional tracking
     let mut named_args = HashMap::new();
     let mut positional = Vec::new();
 
@@ -547,22 +707,41 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
         }
     }
 
-    let min_str = named_args.get("min").cloned().unwrap_or_else(|| positional.get(0).cloned().unwrap_or("0".to_string()));
-    let max_str = named_args.get("max").cloned().unwrap_or_else(|| positional.get(1).cloned().unwrap_or("100".to_string()));
-    let dur_str = named_args.get("duration").or(named_args.get("speed")).or(named_args.get("rate")).cloned().unwrap_or_else(|| positional.get(2).cloned().unwrap_or("1b".to_string()));
+    let min_str = named_args
+        .get("min")
+        .cloned()
+        .unwrap_or_else(|| positional.first().cloned().unwrap_or_else(|| "0".to_string()));
+    let max_str = named_args
+        .get("max")
+        .cloned()
+        .unwrap_or_else(|| positional.get(1).cloned().unwrap_or_else(|| "100".to_string()));
+    let dur_str = named_args
+        .get("duration")
+        .or(named_args.get("speed"))
+        .or(named_args.get("rate"))
+        .cloned()
+        .unwrap_or_else(|| positional.get(2).cloned().unwrap_or_else(|| "1b".to_string()));
 
     let min_val = parse_param(&min_str, 0.0, &mut sub_effects);
     let max_val = parse_param(&max_str, 100.0, &mut sub_effects);
     let duration = parse_duration_param(&dur_str, &mut sub_effects);
 
-    let wave_str = named_args.get("wave").or(named_args.get("easing")).cloned().unwrap_or_else(|| positional.get(3).cloned().unwrap_or("linear".to_string()));
+    let wave_str = named_args
+        .get("wave")
+        .or(named_args.get("easing"))
+        .cloned()
+        .unwrap_or_else(|| positional.get(3).cloned().unwrap_or_else(|| "linear".to_string()));
     let easing = match wave_str.to_lowercase().as_str() {
         "sine" => Easing::Sine,
         "step" => Easing::Step,
         _ => Easing::Linear,
     };
 
-    let method_str = named_args.get("method").or(named_args.get("op")).cloned().unwrap_or_else(|| positional.get(4).cloned().unwrap_or("absolute".to_string()));
+    let method_str = named_args
+        .get("method")
+        .or(named_args.get("op"))
+        .cloned()
+        .unwrap_or_else(|| positional.get(4).cloned().unwrap_or_else(|| "absolute".to_string()));
     let operation = match method_str.to_lowercase().as_str() {
         "add" => MathOp::Add,
         "sub" | "subtract" => MathOp::Subtract,
@@ -570,15 +749,36 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
         _ => MathOp::Replace,
     };
 
-    let width_str = named_args.get("width").or(named_args.get("w")).cloned().unwrap_or("100".to_string());
-    let width = width_str.replace("%", "").parse::<f32>().unwrap_or(100.0);
+    let width_str = named_args
+        .get("width")
+        .or(named_args.get("w"))
+        .cloned()
+        .unwrap_or_else(|| "100".to_string());
+    let width = width_str.replace('%', "").parse::<f32>().unwrap_or(100.0);
 
     let effect = if effect_name == "rnd" {
-        EffectFn::Random { min: min_val, max: max_val, duration, easing, zero_return: false }
+        EffectFn::Random {
+            min: min_val,
+            max: max_val,
+            duration,
+            easing,
+            zero_return: false,
+        }
     } else if effect_name == "rnd0" {
-        EffectFn::Random { min: min_val, max: max_val, duration, easing, zero_return: true }
+        EffectFn::Random {
+            min: min_val,
+            max: max_val,
+            duration,
+            easing,
+            zero_return: true,
+        }
     } else {
-        EffectFn::Cycle { min: min_val, max: max_val, duration, easing }
+        EffectFn::Cycle {
+            min: min_val,
+            max: max_val,
+            duration,
+            easing,
+        }
     };
 
     Some(EffectSpec {
@@ -589,9 +789,126 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
     })
 }
 
-fn convert_duration(dur: &Duration) -> EffectDuration {
-    match dur {
-        Duration::Time(s) => EffectDuration::Seconds(ParamRef::Literal(*s)),
-        Duration::Tempo(b) => EffectDuration::Beats(ParamRef::Literal(*b)),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_one(s: &str) -> Result<TimedCommand, String> {
+        let mut state = ParserState::default();
+        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        let cmds = parse_command(s, &mut state, &mut resolver)?
+            .ok_or_else(|| "None".to_string())?;
+        cmds.into_iter().next().ok_or_else(|| "Empty".to_string())
+    }
+
+    #[test]
+    fn test_parser_timing_slots() {
+        // 1@100 -> all None
+        let tc = parse_one("1@100").unwrap();
+        assert_eq!(tc.timing, TimingSpec::default());
+
+        // 1@100/2s -> in=2s
+        let tc = parse_one("1@100/2s").unwrap();
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(tc.timing.delay, None);
+        assert_eq!(tc.timing.hold, None);
+        assert_eq!(tc.timing.ease_out, None);
+
+        // 1@100/1s/2s -> delay=1s, in=2s
+        let tc = parse_one("1@100/1s/2s").unwrap();
+        assert_eq!(tc.timing.delay, Some(EffectDuration::seconds(1.0)));
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+
+        // 1@100//2s//5s -> delay=None, in=2s, hold=None (until release), out=5s
+        let tc = parse_one("1@100//2s//5s").unwrap();
+        assert_eq!(tc.timing.delay, None);
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(tc.timing.hold, None);
+        assert_eq!(tc.timing.ease_out, Some(EffectDuration::seconds(5.0)));
+
+        // 1@100///1s/4s -> hold=For(1s), out=4s
+        let tc = parse_one("1@100///1s/4s").unwrap();
+        assert_eq!(tc.timing.delay, None);
+        assert_eq!(tc.timing.ease_in, None);
+        assert_eq!(tc.timing.hold, Some(Hold::For(EffectDuration::seconds(1.0))));
+        assert_eq!(tc.timing.ease_out, Some(EffectDuration::seconds(4.0)));
+
+        // 1@100/0 -> explicit Some(0), distinct from None
+        let tc = parse_one("1@100/0").unwrap();
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(0.0)));
+
+        // 3 slots and 5 slots -> error
+        assert!(parse_one("1@100/1s/2s/3s").is_err());
+        assert!(parse_one("1@100/1/1/1/1/1").is_err());
+    }
+
+    #[test]
+    fn test_parser_semantic_and_fx_with_slashes() {
+        // f1@red/2s -> SetColor(red) + in=2s
+        let tc = parse_one("f1@red/2s").unwrap();
+        assert!(matches!(tc.cmd, Command::SetColor { color: Value::Semantic(ref c), .. } if c == "red"));
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+
+        // f1@fx(cycle,0,255,1/2b) -> parses 0.5b inside fx()
+        let tc = parse_one("f1@fx(cycle,0,255,1/2b)").unwrap();
+        if let Command::StartEffect { spec, .. } = tc.cmd {
+            if let EffectFn::Cycle { duration, .. } = spec.effect {
+                assert_eq!(duration, EffectDuration::beats(0.5));
+            } else {
+                panic!("Expected Cycle");
+            }
+        } else {
+            panic!("Expected StartEffect");
+        }
+
+        // D7: f1@fx(cycle,0,255,1b)/2s -> error in Phase 1
+        assert!(parse_one("f1@fx(cycle,0,255,1b)/2s").is_err());
+    }
+
+    #[test]
+    fn test_system_commands_with_timings() {
+        let cmds = parse_command_line("go q1/5s").unwrap().unwrap();
+        assert!(matches!(
+            &cmds[0],
+            SystemCommand::AddCue {
+                timing,
+                ..
+            } if timing.ease_in == Some(EffectDuration::seconds(5.0))
+        ));
+
+        let cmds = parse_command_line("stop q1/3s").unwrap().unwrap();
+        assert!(matches!(
+            &cmds[0],
+            SystemCommand::RemoveCue {
+                cue,
+                timing,
+                ..
+            } if cue == "q1" && timing.ease_out == Some(EffectDuration::seconds(3.0))
+        ));
+
+        let cmds = parse_command_line("stop q1/1s/3s").unwrap().unwrap();
+        assert!(matches!(
+            &cmds[0],
+            SystemCommand::RemoveCue {
+                timing,
+                ..
+            } if timing.hold == Some(Hold::For(EffectDuration::seconds(1.0)))
+                && timing.ease_out == Some(EffectDuration::seconds(3.0))
+        ));
+
+        let cmds = parse_command_line("clear/2s").unwrap().unwrap();
+        assert!(matches!(
+            &cmds[0],
+            SystemCommand::ClearWorkspace {
+                workspace,
+                timing,
+            } if workspace == "pgm" && timing.ease_out == Some(EffectDuration::seconds(2.0))
+        ));
+
+        let cmds = parse_command_line("next s1").unwrap().unwrap();
+        assert!(matches!(&cmds[0], SystemCommand::NextCueList { list, .. } if list == "s1"));
+
+        let cmds = parse_command_line("prev s1").unwrap().unwrap();
+        assert!(matches!(&cmds[0], SystemCommand::PrevCueList { list, .. } if list == "s1"));
     }
 }

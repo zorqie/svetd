@@ -9,16 +9,19 @@ use serde::{Deserialize, Serialize};
 /// Extensible: add new variants for custom functions (e.g. Raindrop).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EffectFn {
-    /// Constant value. Typically used as a base or after Fade completion.
+    /// Constant value. Typically used as a base or after transition completion.
     Static { value: f32 },
 
-    /// Interpolate from `from_val` to `to_val` over `duration`.
+    /// Interpolate from `from_val` to `to_val` over `duration` using `easing`.
     /// If `from_val` is None, uses the current value at start time (captured in EffectState).
-    /// On completion, promotes `to_val` to base and removes itself.
-    Fade {
+    /// On completion, retires itself and leaves the underlying parameter's base_val intact.
+    #[serde(alias = "Fade")]
+    Ease {
         from_val: Option<f32>,
         to_val: f32,
         duration: EffectDuration,
+        #[serde(default)]
+        easing: Easing,
     },
 
     /// Oscillate between min and max with the given easing and period.
@@ -64,8 +67,12 @@ pub struct EffectState {
 
 impl EffectState {
     pub fn new(start_beat: f32, start_val: f32) -> Self {
+        Self::new_at(Instant::now(), start_beat, start_val)
+    }
+
+    pub fn new_at(now: Instant, start_beat: f32, start_val: f32) -> Self {
         Self {
-            start_time: Instant::now(),
+            start_time: now,
             start_beat,
             current_phase: 0.0,
             start_val,
@@ -100,7 +107,7 @@ impl EffectInstance {
     /// `input` is the output of the previous slot (or base value for slot 0).
     pub fn evaluate(
         &mut self,
-        input: f32,
+        _input: f32,
         ctx: &TickContext,
         registry: &super::registry::ParamRegistry,
         history: &std::collections::VecDeque<Vec<f32>>,
@@ -108,22 +115,27 @@ impl EffectInstance {
         match &self.effect {
             EffectFn::Static { value } => *value,
 
-            EffectFn::Fade { from_val, to_val, duration } => {
+            EffectFn::Ease {
+                from_val,
+                to_val,
+                duration,
+                easing,
+            } => {
                 let from = from_val.unwrap_or(self.state.start_val);
                 let secs = duration.resolve_secs(registry, ctx.tempo_bpm);
 
-                let progress = if secs > 0.0 {
-                    let elapsed = ctx.now.duration_since(self.state.start_time).as_secs_f32();
-                    (elapsed / secs).min(1.0)
+                if secs > 0.0 {
+                    self.state.current_phase = (self.state.current_phase + ctx.dt / secs).min(1.0);
                 } else {
-                    1.0
-                };
+                    self.state.current_phase = 1.0;
+                }
 
-                if progress >= 1.0 {
+                if self.state.current_phase >= 1.0 {
                     self.state.completed = true;
                 }
 
-                from + (to_val - from) * progress
+                let eased = easing.apply_one_way(self.state.current_phase);
+                from + (to_val - from) * eased
             }
 
             EffectFn::Cycle { min, max, duration, easing } => {

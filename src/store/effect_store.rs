@@ -32,9 +32,9 @@ impl EffectStore {
 
                         // TODO use parse_effect_spec instead of full parse_command
                         // TODO allow referencing effects by id or name, similar to cues and groups
-                        if let Some(cmds) = parse_command(&dummy_cmd, &mut state, &mut dummy_resolver) {
-                            for cmd in cmds {
-                                if let Command::StartEffect { spec, .. } = cmd {
+                        if let Ok(Some(cmds)) = parse_command(&dummy_cmd, &mut state, &mut dummy_resolver) {
+                            for timed in cmds {
+                                if let Command::StartEffect { spec, .. } = timed.cmd {
                                     effect.spec = Some(spec);
                                 }
                             }
