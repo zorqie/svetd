@@ -2,19 +2,45 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use crate::engine::command::{Command, CueOrId, SystemCommand, TimedCommand, TimingSpec, Value};
+use crate::engine::command::{
+    Command, CueOrId, Envelope, SystemCommand, TimedCommand, TimingSpec, Value,
+};
 use crate::engine::fixture::Fixture;
 use crate::engine::fx::{
     Easing, EffectDuration, EffectEngine, EffectFn, MathOp, ParamId, ParamRef,
 };
 use crate::engine::playback::{PlaybackManager, StepTrigger};
 use crate::engine::target::Target;
-use crate::engine::workspace::{LiveWorkspace, Origin, ProgrammerWorkspace, Transition};
+use crate::engine::workspace::{
+    CancelScheduled, Deadline, LiveWorkspace, Origin, ProgrammerWorkspace, Transition,
+    WorkspaceUpdate,
+};
+use crate::engine::command::Hold;
 use crate::param::FloatParam;
 use crate::store::cue_list_store::CueListStore;
 use crate::store::cue_store::{Cue, CueStore};
 use crate::store::group_store::GroupStore;
 use crate::store::preset_store::PresetStore;
+use crate::timing::Timer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimedEffectPhase {
+    Delayed,
+    Activating,
+    Active,
+    Releasing,
+}
+
+#[derive(Debug, Clone)]
+struct TimedEffectEntry {
+    origin: Origin,
+    params: Vec<(ParamId, Arc<FloatParam>)>,
+    spec: crate::engine::fx::EffectSpec,
+    env: Envelope,
+    phase: TimedEffectPhase,
+    deadline: Option<Deadline>,
+    seq: u64,
+}
 
 pub struct CommandProcessor {
     pub live_workspace: LiveWorkspace,
@@ -24,16 +50,17 @@ pub struct CommandProcessor {
     pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     pub ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
-    pub channel_to_fixture_param: Arc<HashMap<usize, Arc<FloatParam>>>,
+    raw_channel_pids: HashMap<ParamId, Arc<FloatParam>>,
+    timed_effects: Vec<TimedEffectEntry>,
+    next_effect_seq: u64,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub cue_store: Arc<RwLock<CueStore>>,
     pub cue_list_store: Arc<RwLock<CueListStore>>,
     pub preset_store: Arc<RwLock<PresetStore>>,
     pub group_store: Arc<RwLock<GroupStore>>,
+    pub timing: Option<Arc<RwLock<Timer>>>,
     pub cues_file: String,
     pub default_easing: Easing,
-    /// Tracks which ParamIds each included cue contributed to the programmer (for `sub qN`).
-    pgm_cue_params: HashMap<String, HashSet<ParamId>>,
 }
 
 /// Phase 1 easeability rules:
@@ -62,12 +89,12 @@ impl CommandProcessor {
         fixtures: Arc<HashMap<String, Arc<Fixture>>>,
         raw_channels: Arc<Vec<Arc<FloatParam>>>,
         ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
-        channel_to_fixture_param: Arc<HashMap<usize, Arc<FloatParam>>>,
         effect_engine: Arc<RwLock<EffectEngine>>,
         cue_store: Arc<RwLock<CueStore>>,
         cue_list_store: Arc<RwLock<CueListStore>>,
         preset_store: Arc<RwLock<PresetStore>>,
         group_store: Arc<RwLock<GroupStore>>,
+        timing: Option<Arc<RwLock<Timer>>>,
         cues_file: String,
         default_easing: Easing,
     ) -> Self {
@@ -86,10 +113,12 @@ impl CommandProcessor {
         }
 
         // Seed all raw DMX channels (easeable = true, default = 0.0)
+        let mut raw_channel_pids = HashMap::new();
         for rc in raw_channels.iter() {
             let p_addr = Arc::as_ptr(rc) as usize;
             if let Some(&pid) = ptr_to_param_id.get(&p_addr) {
                 live_workspace.register_param(pid, rc.clone(), true, 0.0);
+                raw_channel_pids.insert(pid, rc.clone());
             }
         }
 
@@ -103,43 +132,113 @@ impl CommandProcessor {
             fixtures,
             raw_channels,
             ptr_to_param_id,
-            channel_to_fixture_param,
+            raw_channel_pids,
+            timed_effects: Vec::new(),
+            next_effect_seq: 1,
             effect_engine,
             cue_store,
             cue_list_store,
             preset_store,
             group_store,
+            timing,
             cues_file,
             default_easing,
-            pgm_cue_params: HashMap::new(),
         }
     }
 
-    pub fn next_deadline(&self, bpm: f32) -> Option<Instant> {
-        match (
-            self.live_workspace.next_deadline(),
-            self.playback_manager.next_deadline(bpm),
-        ) {
+    pub fn next_deadline(&self, now: Instant, current_beat: f32, bpm: f32) -> (Option<Instant>, bool) {
+        let (w_dl, w_beat) = self.live_workspace.next_deadline(now, current_beat, bpm);
+        let (p_dl, p_beat) = self.playback_manager.next_deadline(now, current_beat, bpm);
+        let mut earliest = match (w_dl, p_dl) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+        let mut has_beat = w_beat || p_beat;
+
+        for te in &self.timed_effects {
+            if let Some(dl) = te.deadline {
+                has_beat |= dl.is_beat();
+                if let Some(inst) = dl.wake_instant(now, current_beat, bpm) {
+                    earliest = Some(match earliest {
+                        Some(e) => e.min(inst),
+                        None => inst,
+                    });
+                }
+            }
         }
+
+        (earliest, has_beat)
     }
 
-    /// Advance all due deadlines in `LiveWorkspace` and `PlaybackManager` at `(now, current_beat, bpm)`.
+    /// Advance all due deadlines in `LiveWorkspace`, `TimedEffectEntry`, and `PlaybackManager` at `(now, current_beat, bpm)`.
     pub fn advance(&mut self, now: Instant, current_beat: f32, bpm: f32) {
-        let transitions = {
-            let ee = self.effect_engine.read().unwrap();
-            self.live_workspace.advance(now, &ee.registry, bpm)
-        };
-        self.apply_transitions(transitions, now, current_beat);
+        {
+            let mut ee = self.effect_engine.write().unwrap();
+            while let Some((ev_now, ev_beat, update)) =
+                self.live_workspace.advance_next_due(now, current_beat, bpm)
+            {
+                Self::apply_workspace_updates_with_ee(
+                    &self.live_workspace,
+                    &self.fixtures,
+                    &self.raw_channel_pids,
+                    &mut self.timed_effects,
+                    &mut ee,
+                    update,
+                    ev_now,
+                    ev_beat,
+                    bpm,
+                );
+            }
+        }
+        self.advance_timed_effects(now, current_beat, bpm);
 
-        let due_list_cmds = self
-            .playback_manager
-            .collect_due_advances(now, current_beat, bpm);
-        if !due_list_cmds.is_empty() {
-            self.handle(due_list_cmds, now, current_beat, bpm);
+        let mut triggered_any = false;
+        for _ in 0..64 {
+            let due_pending = self
+                .playback_manager
+                .pop_due_pending(now, current_beat, bpm);
+            let due_adv = self
+                .playback_manager
+                .collect_due_advances(now, current_beat, bpm);
+            if due_pending.is_empty() && due_adv.is_empty() {
+                break;
+            }
+            for (sched_time, sched_beat, step_trig) in due_pending {
+                triggered_any = true;
+                self.execute_step_trigger(step_trig, sched_time, sched_beat, bpm);
+            }
+            for (list_name, sched_time, sched_beat) in due_adv {
+                if let Some(step_trig) =
+                    self.playback_manager
+                        .advance_scheduled(&list_name, sched_time, sched_beat)
+                {
+                    triggered_any = true;
+                    self.execute_step_trigger(step_trig, sched_time, sched_beat, bpm);
+                }
+            }
+        }
+        if triggered_any {
+            {
+                let mut ee = self.effect_engine.write().unwrap();
+                while let Some((ev_now, ev_beat, update)) =
+                    self.live_workspace.advance_next_due(now, current_beat, bpm)
+                {
+                    Self::apply_workspace_updates_with_ee(
+                        &self.live_workspace,
+                        &self.fixtures,
+                        &self.raw_channel_pids,
+                        &mut self.timed_effects,
+                        &mut ee,
+                        update,
+                        ev_now,
+                        ev_beat,
+                        bpm,
+                    );
+                }
+            }
+            self.advance_timed_effects(now, current_beat, bpm);
         }
     }
 
@@ -189,75 +288,119 @@ impl CommandProcessor {
                     timing,
                 } => {
                     let origins = self.playback_manager.stop_list(&list, playback);
-                    let mut transitions = Vec::new();
-                    {
-                        let mut ee = self.effect_engine.write().unwrap();
-                        for origin in &origins {
-                            ee.remove_origin(origin);
-                            transitions.extend(self.live_workspace.release_origin(
-                                origin,
-                                None,
-                                &timing,
-                                now,
-                                &ee.registry,
-                                bpm,
-                            ));
-                        }
-                    }
-                    self.apply_transitions(transitions, now, current_beat);
+                    let origins_set: HashSet<Origin> = origins.into_iter().collect();
+                    self.release_timed_effects_for_origins(
+                        |o| origins_set.contains(o),
+                        None,
+                        CancelScheduled::MatchingOrigins,
+                        &timing,
+                        now,
+                        current_beat,
+                        bpm,
+                    );
+                    let update = self.live_workspace.release_origins(
+                        &origins_set,
+                        None,
+                        CancelScheduled::MatchingOrigins,
+                        &timing,
+                        now,
+                        current_beat,
+                        bpm,
+                    );
+                    self.apply_workspace_updates(update, now, current_beat, bpm);
                 }
                 SystemCommand::ClearWorkspace { workspace, timing } => {
-                    let mut transitions = Vec::new();
-                    if workspace == "pgm" || workspace == "all" {
-                        self.programmer.clear();
-                        self.pgm_cue_params.clear();
-                        let mut ee = self.effect_engine.write().unwrap();
-                        let pgm_orig = Origin::Cue("pgm".to_string());
-                        ee.remove_origin(&pgm_orig);
-                        transitions.extend(self.live_workspace.release_origin(
-                            &pgm_orig,
-                            None,
-                            &timing,
-                            now,
-                            &ee.registry,
-                            bpm,
-                        ));
-                    }
-                    if workspace == "blind" || workspace == "all" {
-                        self.blind.clear();
-                        let mut ee = self.effect_engine.write().unwrap();
-                        let blind_orig = Origin::Cue("blind".to_string());
-                        ee.remove_origin(&blind_orig);
-                        transitions.extend(self.live_workspace.release_origin(
-                            &blind_orig,
-                            None,
-                            &timing,
-                            now,
-                            &ee.registry,
-                            bpm,
-                        ));
-                    }
-                    if workspace == "live" || workspace == "all" {
-                        self.playback_manager.stop_list("all", None);
-                        let mut ee = self.effect_engine.write().unwrap();
-                        ee.clear_live();
-                        if workspace == "live" {
-                            transitions.extend(self.live_workspace.release_live(
+                    let mut update = WorkspaceUpdate::default();
+                    match workspace.as_str() {
+                        "pgm" => {
+                            self.programmer.clear();
+                            let pgm_orig = Origin::Cue("pgm".to_string());
+                            self.release_timed_effects_for_origins(
+                                |o| o == &pgm_orig,
+                                None,
+                                CancelScheduled::MatchingOrigins,
                                 &timing,
                                 now,
-                                &ee.registry,
+                                current_beat,
                                 bpm,
-                            ));
-                        } else {
-                            transitions.extend(self.live_workspace.release_all(
+                            );
+                            update.extend(self.live_workspace.release_origin(
+                                &pgm_orig,
+                                None,
+                                CancelScheduled::MatchingOrigins,
                                 &timing,
                                 now,
-                                &ee.registry,
+                                current_beat,
                                 bpm,
                             ));
                         }
+                        "blind" => {
+                            self.blind.clear();
+                            let blind_orig = Origin::Cue("blind".to_string());
+                            self.release_timed_effects_for_origins(
+                                |o| o == &blind_orig,
+                                None,
+                                CancelScheduled::MatchingOrigins,
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            );
+                            update.extend(self.live_workspace.release_origin(
+                                &blind_orig,
+                                None,
+                                CancelScheduled::MatchingOrigins,
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            ));
+                        }
+                        "live" => {
+                            self.playback_manager.stop_list("all", None);
+                            self.release_timed_effects_for_origins(
+                                |o| match o {
+                                    Origin::Default => false,
+                                    Origin::Cue(id) => id != "pgm" && id != "blind",
+                                    _ => true,
+                                },
+                                None,
+                                CancelScheduled::All,
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            );
+                            update.extend(self.live_workspace.release_live(
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            ));
+                        }
+                        "all" => {
+                            self.programmer.clear();
+                            self.blind.clear();
+                            self.playback_manager.stop_list("all", None);
+                            self.release_timed_effects_for_origins(
+                                |o| *o != Origin::Default,
+                                None,
+                                CancelScheduled::All,
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            );
+                            update.extend(self.live_workspace.release_all(
+                                &timing,
+                                now,
+                                current_beat,
+                                bpm,
+                            ));
+                        }
+                        _ => {}
                     }
-                    self.apply_transitions(transitions, now, current_beat);
+                    self.apply_workspace_updates(update, now, current_beat, bpm);
                 }
                 SystemCommand::SaveProgrammer { name, id } => {
                     let mut store = self.cue_store.write().unwrap();
@@ -290,30 +433,39 @@ impl CommandProcessor {
                 SystemCommand::SwapWorkspaces => {
                     std::mem::swap(&mut self.programmer, &mut self.blind);
                     let pgm_orig = Origin::Cue("pgm".to_string());
-                    let mut transitions = {
-                        let mut ee = self.effect_engine.write().unwrap();
-                        ee.remove_origin(&pgm_orig);
-                        self.live_workspace.release_origin(
-                            &pgm_orig,
-                            None,
-                            &TimingSpec::default(),
-                            now,
-                            &ee.registry,
-                            bpm,
-                        )
-                    };
-                    let (act_tr, _) = self.activate_commands(
-                        &pgm_orig,
-                        255,
-                        &self.programmer.commands.clone(),
+                    self.release_timed_effects_for_origins(
+                        |o| o == &pgm_orig,
+                        None,
+                        CancelScheduled::MatchingOrigins,
                         &TimingSpec::default(),
-                        false,
                         now,
                         current_beat,
                         bpm,
                     );
-                    transitions.extend(act_tr);
-                    self.apply_transitions(transitions, now, current_beat);
+                    let mut update = self.live_workspace.release_origin(
+                        &pgm_orig,
+                        None,
+                        CancelScheduled::MatchingOrigins,
+                        &TimingSpec::default(),
+                        now,
+                        current_beat,
+                        bpm,
+                    );
+                    let flat = self.flatten_commands(
+                        &self.programmer.commands.clone(),
+                        &TimingSpec::default(),
+                        false,
+                    );
+                    let _ = self.activate_flat_commands_into(
+                        &pgm_orig,
+                        255,
+                        &flat,
+                        &mut update,
+                        now,
+                        current_beat,
+                        bpm,
+                    );
+                    self.apply_workspace_updates(update, now, current_beat, bpm);
                 }
                 SystemCommand::RemoveCue {
                     workspace,
@@ -322,47 +474,101 @@ impl CommandProcessor {
                 } => {
                     let resolved_id = self.resolve_cue_id(&cue_id);
                     if workspace == "pgm" {
-                        self.programmer.remove_origin(&resolved_id);
+                        {
+                            let store = self.cue_store.read().unwrap();
+                            self.programmer.remove_origin(&resolved_id, &store);
+                        }
                         let pgm_orig = Origin::Cue("pgm".to_string());
-                        let removed_params = self.pgm_cue_params.remove(&resolved_id);
-                        // Recompute which params are still provided by remaining programmer commands
-                        let still_covered = self.collect_covered_params(&self.programmer.commands);
-                        let to_release: HashSet<ParamId> = removed_params
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|pid| !still_covered.contains(pid))
-                            .collect();
-                        if !to_release.is_empty() {
-                            let transitions = {
-                                let ee = self.effect_engine.read().unwrap();
-                                self.live_workspace.release_origin(
-                                    &pgm_orig,
+                        let removed_params = self
+                            .programmer
+                            .cue_params
+                            .remove(&resolved_id)
+                            .unwrap_or_default();
+
+                        if !removed_params.is_empty() {
+                            let flat = self.flatten_commands(
+                                &self.programmer.commands,
+                                &TimingSpec::default(),
+                                false,
+                            );
+                            let (covered_values, covered_fx) = self.collect_covered_state(&flat);
+
+                            let to_release: HashSet<ParamId> = removed_params
+                                .iter()
+                                .copied()
+                                .filter(|pid| {
+                                    !covered_values.contains_key(pid) && !covered_fx.contains(pid)
+                                })
+                                .collect();
+
+                            let mut update = WorkspaceUpdate::default();
+                            if !to_release.is_empty() {
+                                self.release_timed_effects_for_origins(
+                                    |o| o == &pgm_orig,
                                     Some(&to_release),
+                                    CancelScheduled::None,
                                     &timing,
                                     now,
-                                    &ee.registry,
+                                    current_beat,
                                     bpm,
-                                )
-                            };
-                            self.apply_transitions(transitions, now, current_beat);
+                                );
+                                update.extend(self.live_workspace.release_origin(
+                                    &pgm_orig,
+                                    Some(&to_release),
+                                    CancelScheduled::None,
+                                    &timing,
+                                    now,
+                                    current_beat,
+                                    bpm,
+                                ));
+                            }
+
+                            // A10: Re-activate remaining programmer commands on params that `sub qN` left covered.
+                            for pid in removed_params {
+                                if let Some((param, val, env)) = covered_values.get(&pid) {
+                                    update.extend(self.live_workspace.activate(
+                                        pid,
+                                        param,
+                                        pgm_orig.clone(),
+                                        255,
+                                        *val,
+                                        env.clone(),
+                                        now,
+                                        current_beat,
+                                        bpm,
+                                    ));
+                                }
+                            }
+
+                            self.apply_workspace_updates(update, now, current_beat, bpm);
                         }
                     } else if workspace == "blind" {
-                        self.blind.remove_origin(&resolved_id);
+                        {
+                            let store = self.cue_store.read().unwrap();
+                            self.blind.remove_origin(&resolved_id, &store);
+                        }
+                        self.blind.cue_params.remove(&resolved_id);
                     } else {
                         let origin = Origin::Cue(resolved_id);
-                        let transitions = {
-                            let mut ee = self.effect_engine.write().unwrap();
-                            ee.remove_origin(&origin);
-                            self.live_workspace.release_origin(
-                                &origin,
-                                None,
-                                &timing,
-                                now,
-                                &ee.registry,
-                                bpm,
-                            )
-                        };
-                        self.apply_transitions(transitions, now, current_beat);
+                        self.release_timed_effects_for_origins(
+                            |o| o == &origin,
+                            None,
+                            CancelScheduled::MatchingOrigins,
+                            &timing,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        let update = self.live_workspace.release_origin(
+                            &origin,
+                            None,
+                            CancelScheduled::MatchingOrigins,
+                            &timing,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        self.apply_workspace_updates(update, now, current_beat, bpm);
                     }
                 }
                 SystemCommand::AddCue {
@@ -376,17 +582,16 @@ impl CommandProcessor {
                             let cmds = self.blind.commands.clone();
                             self.blind.clear();
                             let blind_orig = Origin::Cue("blind".to_string());
-                            let (transitions, _) = self.activate_commands(
+                            let flat = self.flatten_commands(&cmds, &cli_timing, false);
+                            let (update, _) = self.activate_flat_commands(
                                 &blind_orig,
                                 255,
-                                &cmds,
-                                &cli_timing,
-                                false,
+                                &flat,
                                 now,
                                 current_beat,
                                 bpm,
                             );
-                            self.apply_transitions(transitions, now, current_beat);
+                            self.apply_workspace_updates(update, now, current_beat, bpm);
                         }
                         CueOrId::Id(id) => {
                             let resolved_id = self.resolve_cue_id(&id);
@@ -399,37 +604,62 @@ impl CommandProcessor {
                                 .cloned();
                             if let Some(cue) = cue_opt {
                                 if workspace == "pgm" {
-                                    // Record `IncludeCue` in programmer and incrementally activate ONLY `cue`'s commands
-                                    let inc_cmd = TimedCommand::untimed(Command::IncludeCue {
-                                        cue: resolved_id.clone(),
-                                    });
-                                    self.programmer.commands.retain(|x| x != &inc_cmd);
+                                    let inc_cmd = TimedCommand::new(
+                                        Command::IncludeCue {
+                                            cue: resolved_id.clone(),
+                                        },
+                                        cli_timing.clone(),
+                                    );
+                                    {
+                                        let store = self.cue_store.read().unwrap();
+                                        self.programmer.remove_origin(&resolved_id, &store);
+                                    }
                                     self.programmer.commands.push(inc_cmd);
-                                    let raw_str = format!("add {}", resolved_id);
-                                    self.programmer.raw_commands.retain(|x| x != &raw_str);
+                                    let raw_str = format!(
+                                        "add {}{}",
+                                        resolved_id,
+                                        cli_timing.format_cli_suffix()
+                                    );
                                     self.programmer.raw_commands.push(raw_str);
 
                                     let effective_cue_timing =
                                         cue.timing_spec().overridden(&cli_timing);
                                     let pgm_orig = Origin::Cue("pgm".to_string());
-                                    let (transitions, touched) = self.activate_commands(
-                                        &pgm_orig,
-                                        255,
+                                    let flat = self.flatten_commands(
                                         &cue.parsed_commands,
                                         &effective_cue_timing,
                                         cue.override_times,
+                                    );
+                                    let (update, touched) = self.activate_flat_commands(
+                                        &pgm_orig,
+                                        255,
+                                        &flat,
                                         now,
                                         current_beat,
                                         bpm,
                                     );
-                                    self.pgm_cue_params.insert(resolved_id, touched);
-                                    self.apply_transitions(transitions, now, current_beat);
+                                    self.programmer.cue_params.insert(resolved_id, touched);
+                                    self.apply_workspace_updates(update, now, current_beat, bpm);
                                 } else if workspace == "blind" {
-                                    let inc_cmd = TimedCommand::untimed(Command::IncludeCue {
-                                        cue: resolved_id.clone(),
-                                    });
-                                    self.blind.commands.retain(|x| x != &inc_cmd);
+                                    let inc_cmd = TimedCommand::new(
+                                        Command::IncludeCue {
+                                            cue: resolved_id.clone(),
+                                        },
+                                        cli_timing.clone(),
+                                    );
+                                    {
+                                        let store = self.cue_store.read().unwrap();
+                                        self.blind.remove_origin(&resolved_id, &store);
+                                    }
+                                    let raw_str = format!(
+                                        "add {}{}",
+                                        resolved_id,
+                                        cli_timing.format_cli_suffix()
+                                    );
+                                    let covered = self.collect_covered_params(&[inc_cmd.clone()]);
                                     self.blind.commands.push(inc_cmd);
+                                    self.blind.raw_commands.push(raw_str);
+                                    self.blind.cue_params.insert(resolved_id, covered);
                                 } else {
                                     // Live activation: use Cue ID as Origin so `stop qN` always matches (#4)
                                     let origin = match &playback {
@@ -439,23 +669,25 @@ impl CommandProcessor {
                                     // D2: CLI timing overrides persisted cue timing for this run, then respects `cue.override_times`
                                     let effective_cue_timing =
                                         cue.timing_spec().overridden(&cli_timing);
-                                    let (transitions, _) = self.activate_commands(
-                                        &origin,
-                                        cue.priority,
+                                    let flat = self.flatten_commands(
                                         &cue.parsed_commands,
                                         &effective_cue_timing,
                                         cue.override_times,
+                                    );
+                                    let (update, _) = self.activate_flat_commands(
+                                        &origin,
+                                        cue.priority,
+                                        &flat,
                                         now,
                                         current_beat,
                                         bpm,
                                     );
-                                    self.apply_transitions(transitions, now, current_beat);
+                                    self.apply_workspace_updates(update, now, current_beat, bpm);
                                 }
                             }
                         }
                         CueOrId::Cue(cue) => {
                             if workspace == "pgm" {
-                                // Incremental Programmer activation: only activate the newly entered commands!
                                 for cmd in &cue.parsed_commands {
                                     self.programmer.commands.retain(|x| x != cmd);
                                     self.programmer.commands.push(cmd.clone());
@@ -466,17 +698,20 @@ impl CommandProcessor {
                                 }
                                 let pgm_orig = Origin::Cue("pgm".to_string());
                                 let effective_timing = cue.timing_spec().overridden(&cli_timing);
-                                let (transitions, _) = self.activate_commands(
-                                    &pgm_orig,
-                                    255,
+                                let flat = self.flatten_commands(
                                     &cue.parsed_commands,
                                     &effective_timing,
                                     cue.override_times,
+                                );
+                                let (update, _) = self.activate_flat_commands(
+                                    &pgm_orig,
+                                    255,
+                                    &flat,
                                     now,
                                     current_beat,
                                     bpm,
                                 );
-                                self.apply_transitions(transitions, now, current_beat);
+                                self.apply_workspace_updates(update, now, current_beat, bpm);
                             } else if workspace == "blind" {
                                 for cmd in &cue.parsed_commands {
                                     self.blind.commands.retain(|x| x != cmd);
@@ -492,17 +727,20 @@ impl CommandProcessor {
                                     None => Origin::Cue(cue.name.clone()),
                                 };
                                 let effective_timing = cue.timing_spec().overridden(&cli_timing);
-                                let (transitions, _) = self.activate_commands(
-                                    &origin,
-                                    cue.priority,
+                                let flat = self.flatten_commands(
                                     &cue.parsed_commands,
                                     &effective_timing,
                                     cue.override_times,
+                                );
+                                let (update, _) = self.activate_flat_commands(
+                                    &origin,
+                                    cue.priority,
+                                    &flat,
                                     now,
                                     current_beat,
                                     bpm,
                                 );
-                                self.apply_transitions(transitions, now, current_beat);
+                                self.apply_workspace_updates(update, now, current_beat, bpm);
                             }
                         }
                     }
@@ -530,25 +768,45 @@ impl CommandProcessor {
             return;
         };
 
-        // Combine Cue timing with Step timing according to `step_override_times`:
-        let combined_timing = cue
-            .timing_spec()
-            .apply_outer(&step_trig.step_timing, step_trig.step_override_times);
-        let combined_override = cue.override_times || step_trig.step_override_times;
+        // N5: If releasing on advance, cancel scheduled activations from previous steps of this list
+        if step_trig.release_on_advance {
+            self.live_workspace
+                .cancel_scheduled_for_origin(&step_trig.origin);
+            self.timed_effects
+                .retain(|te| !(te.origin == step_trig.origin && te.phase == TimedEffectPhase::Delayed));
+        }
 
-        let (mut transitions, new_params) = self.activate_commands(
+        // A6 (R2 two-layer timing):
+        // Layer 1: Cue overrides commands per `cue.override_times`.
+        // Layer 2: Step overrides the result per `step_trig.step_override_times`.
+        let cue_flat = self.flatten_commands(
+            &cue.parsed_commands,
+            &cue.timing_spec(),
+            cue.override_times,
+        );
+        let step_flat: Vec<(Command, TimingSpec)> = cue_flat
+            .into_iter()
+            .map(|(c, t)| {
+                (
+                    c,
+                    t.apply_outer(&step_trig.step_timing, step_trig.step_override_times),
+                )
+            })
+            .collect();
+
+        let (mut update, new_params) = self.activate_flat_commands(
             &step_trig.origin,
             cue.priority,
-            &cue.parsed_commands,
-            &combined_timing,
-            combined_override,
+            &step_flat,
             now,
             current_beat,
             bpm,
         );
 
         // If `release_on_advance` is enabled, release any parameters from the previous step
-        // that were NOT touched by the new step, using the previous step's `out` (or cue's `out`).
+        // that were NOT touched by the new step:
+        // - A4: release effects of this origin on untouched params (respecting step/cue out under R2)
+        // - A6: pass no ease_out override so each param uses its own resolved `out` under R2
         if step_trig.release_on_advance && !step_trig.prev_step_params.is_empty() {
             let untouched: HashSet<ParamId> = step_trig
                 .prev_step_params
@@ -556,19 +814,22 @@ impl CommandProcessor {
                 .copied()
                 .collect();
             if !untouched.is_empty() {
-                let rel_spec = TimingSpec {
-                    delay: None,
-                    ease_in: None,
-                    hold: None,
-                    ease_out: step_trig.prev_step_ease_out.clone(),
-                };
-                let ee = self.effect_engine.read().unwrap();
-                transitions.extend(self.live_workspace.release_origin(
+                self.release_timed_effects_for_origins(
+                    |o| o == &step_trig.origin,
+                    Some(&untouched),
+                    CancelScheduled::None,
+                    &TimingSpec::default(),
+                    now,
+                    current_beat,
+                    bpm,
+                );
+                update.extend(self.live_workspace.release_origin(
                     &step_trig.origin,
                     Some(&untouched),
-                    &rel_spec,
+                    CancelScheduled::None,
+                    &TimingSpec::default(),
                     now,
-                    &ee.registry,
+                    current_beat,
                     bpm,
                 ));
             }
@@ -586,7 +847,7 @@ impl CommandProcessor {
         self.playback_manager
             .record_step_params(&step_trig.list_name, tracked_params);
 
-        self.apply_transitions(transitions, now, current_beat);
+        self.apply_workspace_updates(update, now, current_beat, bpm);
     }
 
     fn resolve_cue_id(&self, name_or_id: &str) -> String {
@@ -660,50 +921,76 @@ impl CommandProcessor {
 
     fn collect_covered_params(&self, commands: &[TimedCommand]) -> HashSet<ParamId> {
         let flat = self.flatten_commands(commands, &TimingSpec::default(), false);
+        let (covered_values, covered_fx) = self.collect_covered_state(&flat);
+        covered_values
+            .into_keys()
+            .chain(covered_fx.into_iter())
+            .collect()
+    }
+
+    /// Return the latest resolved `(param, value, Envelope)` per ParamId for static value commands,
+    /// plus any ParamIds targeted by `StartEffect`.
+    fn collect_covered_state(
+        &self,
+        flat: &[(Command, TimingSpec)],
+    ) -> (
+        HashMap<ParamId, (Arc<FloatParam>, f32, Envelope)>,
+        HashSet<ParamId>,
+    ) {
         let presets = self.preset_store.read().unwrap();
-        let mut covered = HashSet::new();
-        for (cmd, _) in flat {
-            let (params, targeted_fixtures, raw_params_to_set) = self.resolve_cmd_targets(&cmd);
+        let mut covered_values = HashMap::new();
+        let mut covered_fx = HashSet::new();
+
+        for (cmd, timing_spec) in flat {
+            let env = timing_spec.resolve(self.default_easing);
+            let (params, targeted_fixtures, raw_params_to_set) = self.resolve_cmd_targets(cmd);
             match cmd {
-                Command::SetLevel { .. }
-                | Command::SetColor { .. }
-                | Command::SetPosition { .. }
-                | Command::SetStrobe { .. } => {
+                Command::SetLevel { value, .. } => {
+                    let level = match value {
+                        Value::Numeric(n) => *n,
+                        Value::Semantic(_) => 255.0,
+                    };
                     for fix in &targeted_fixtures {
-                        for (p, _) in fix.handle_command(&cmd, &presets) {
+                        for (p, v) in fix.handle_command(cmd, &presets) {
                             if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(&p) as usize))
                             {
-                                covered.insert(pid);
+                                covered_values.insert(pid, (p, v, env.clone()));
                             }
                         }
                     }
                     for p in &raw_params_to_set {
                         if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(p) as usize)) {
-                            covered.insert(pid);
+                            covered_values.insert(pid, (p.clone(), level, env.clone()));
+                        }
+                    }
+                }
+                Command::SetColor { .. } | Command::SetPosition { .. } | Command::SetStrobe { .. } => {
+                    for fix in &targeted_fixtures {
+                        for (p, v) in fix.handle_command(cmd, &presets) {
+                            if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(&p) as usize))
+                            {
+                                covered_values.insert(pid, (p, v, env.clone()));
+                            }
                         }
                     }
                 }
                 Command::StartEffect { .. } => {
                     for p in &params {
                         if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(p) as usize)) {
-                            covered.insert(pid);
+                            covered_fx.insert(pid);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        covered
+        (covered_values, covered_fx)
     }
 
     fn resolve_cmd_targets(
         &self,
         cmd: &Command,
-    ) -> (
-        Vec<Arc<FloatParam>>,
-        Vec<Arc<Fixture>>,
-        Vec<Arc<FloatParam>>,
-    ) {
+    ) -> (Vec<Arc<FloatParam>>, Vec<Arc<Fixture>>, Vec<Arc<FloatParam>>) {
         let mut params = Vec::new();
         let mut targeted_fixtures = Vec::new();
         let mut raw_params_to_set = Vec::new();
@@ -739,14 +1026,9 @@ impl CommandProcessor {
                 for ch in &chs.0 {
                     if *ch > 0 && *ch <= 512 {
                         let addr = (*ch - 1) as usize;
-                        if let Some(p) = self.channel_to_fixture_param.get(&addr) {
-                            raw_params_to_set.push(p.clone());
-                            params.push(p.clone());
-                        } else {
-                            let p = self.raw_channels[addr].clone();
-                            raw_params_to_set.push(p.clone());
-                            params.push(p.clone());
-                        }
+                        let p = self.raw_channels[addr].clone();
+                        raw_params_to_set.push(p.clone());
+                        params.push(p);
                     }
                 }
             }
@@ -816,86 +1098,83 @@ impl CommandProcessor {
                 }
                 for p in temp_raw_params {
                     raw_params_to_set.push(p.clone());
-                    params.push(p.clone());
+                    params.push(p);
                 }
             }
             _ => {}
         }
     }
 
-    fn is_dimmer_param(&self, p: &Arc<FloatParam>) -> bool {
-        self.fixtures.values().any(|fix| {
+    fn is_dimmer_param_in(
+        fixtures: &HashMap<String, Arc<Fixture>>,
+        p: &Arc<FloatParam>,
+    ) -> bool {
+        fixtures.values().any(|fix| {
             fix.parameters
                 .get("Dimmer")
                 .map_or(false, |dim_p| Arc::ptr_eq(dim_p, p))
         })
     }
 
-    fn activate_commands(
+    fn activate_flat_commands(
         &mut self,
         origin: &Origin,
         priority: u8,
-        commands: &[TimedCommand],
-        outer_timing: &TimingSpec,
-        outer_override: bool,
+        flat: &[(Command, TimingSpec)],
         now: Instant,
         current_beat: f32,
         bpm: f32,
-    ) -> (Vec<Transition>, HashSet<ParamId>) {
-        let flat = self.flatten_commands(commands, outer_timing, outer_override);
+    ) -> (WorkspaceUpdate, HashSet<ParamId>) {
+        let mut update = WorkspaceUpdate::default();
+        let touched = self.activate_flat_commands_into(
+            origin,
+            priority,
+            flat,
+            &mut update,
+            now,
+            current_beat,
+            bpm,
+        );
+        (update, touched)
+    }
+
+    fn activate_flat_commands_into(
+        &mut self,
+        origin: &Origin,
+        priority: u8,
+        flat: &[(Command, TimingSpec)],
+        update: &mut WorkspaceUpdate,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> HashSet<ParamId> {
         let presets = self.preset_store.read().unwrap().clone();
 
-        let mut transitions = Vec::new();
         let mut touched_params = HashSet::new();
 
         for (cmd, timing_spec) in flat {
             let env = timing_spec.resolve(self.default_easing);
-            let (params, targeted_fixtures, raw_params_to_set) = self.resolve_cmd_targets(&cmd);
+            let (params, targeted_fixtures, raw_params_to_set) = self.resolve_cmd_targets(cmd);
 
             match cmd {
-                Command::SetLevel { ref value, .. } => {
+                Command::SetLevel { value, .. } => {
                     let level = match value {
                         Value::Numeric(n) => *n,
                         Value::Semantic(_) => 255.0,
                     };
                     let mut param_values: Vec<(Arc<FloatParam>, f32)> = Vec::new();
                     for fix in &targeted_fixtures {
-                        param_values.extend(fix.handle_command(&cmd, &presets));
+                        param_values.extend(fix.handle_command(cmd, &presets));
                     }
                     for p in &raw_params_to_set {
                         param_values.push((p.clone(), level));
                     }
 
-                    let mut ee = self.effect_engine.write().unwrap();
                     for (p, val) in param_values {
                         let p_addr = Arc::as_ptr(&p) as usize;
                         if let Some(&pid) = self.ptr_to_param_id.get(&p_addr) {
-                            ee.clear_effects_for_origin(pid, origin);
-
-                            if self.is_dimmer_param(&p) {
-                                if let Origin::Playback(pb_name) = origin {
-                                    if let Some(source_pid) = ee.registry.lookup(pb_name) {
-                                        ee.add_effect_at(
-                                            pid,
-                                            EffectFn::Follow {
-                                                source: source_pid,
-                                                delay: EffectDuration::zero(),
-                                                offset: 0.0,
-                                                scale: Some(1.0 / 255.0),
-                                            },
-                                            MathOp::Multiply,
-                                            0.0,
-                                            origin.clone(),
-                                            current_beat,
-                                            false,
-                                            now,
-                                        );
-                                    }
-                                }
-                            }
-
                             touched_params.insert(pid);
-                            if let Some(tr) = self.live_workspace.activate(
+                            update.extend(self.live_workspace.activate(
                                 pid,
                                 &p,
                                 origin.clone(),
@@ -903,27 +1182,23 @@ impl CommandProcessor {
                                 val,
                                 env.clone(),
                                 now,
-                                &ee.registry,
+                                current_beat,
                                 bpm,
-                            ) {
-                                transitions.push(tr);
-                            }
+                            ));
                         }
                     }
                 }
                 Command::SetColor { .. } | Command::SetPosition { .. } | Command::SetStrobe { .. } => {
                     let mut param_values: Vec<(Arc<FloatParam>, f32)> = Vec::new();
                     for fix in &targeted_fixtures {
-                        param_values.extend(fix.handle_command(&cmd, &presets));
+                        param_values.extend(fix.handle_command(cmd, &presets));
                     }
 
-                    let mut ee = self.effect_engine.write().unwrap();
                     for (p, val) in param_values {
                         let p_addr = Arc::as_ptr(&p) as usize;
                         if let Some(&pid) = self.ptr_to_param_id.get(&p_addr) {
-                            ee.clear_effects_for_origin(pid, origin);
                             touched_params.insert(pid);
-                            if let Some(tr) = self.live_workspace.activate(
+                            update.extend(self.live_workspace.activate(
                                 pid,
                                 &p,
                                 origin.clone(),
@@ -931,118 +1206,689 @@ impl CommandProcessor {
                                 val,
                                 env.clone(),
                                 now,
-                                &ee.registry,
+                                current_beat,
                                 bpm,
-                            ) {
-                                transitions.push(tr);
-                            }
+                            ));
                         }
+                    }
+                }
+                Command::SetTempo { bpm: new_bpm } => {
+                    if let Some(ref timer) = self.timing {
+                        timer.write().unwrap().change_beats_per_minute = *new_bpm;
                     }
                 }
                 Command::StartEffect { spec, .. } => {
-                    let mut ee = self.effect_engine.write().unwrap();
-
-                    let mut sub_param_ids = Vec::new();
-                    for sub in &spec.sub_effects {
-                        let param_name = format!("_fx_sub_{}", sub_param_ids.len());
-                        let sub_param = Arc::new(FloatParam::new(0.0));
-                        let sub_pid = ee.registry.register(
-                            param_name,
-                            sub_param,
-                            crate::engine::fx::ParamCategory::Effect,
-                        );
-                        ee.add_effect_at(
-                            sub_pid,
-                            sub.effect.clone(),
-                            sub.op,
-                            0.0,
-                            origin.clone(),
-                            current_beat,
-                            true,
-                            now,
-                        );
-                        sub_param_ids.push(sub_pid);
-                    }
-
-                    let mut root_effect = spec.effect.clone();
-                    resolve_sub_effects(&mut root_effect, &sub_param_ids);
-
-                    let offset_step = if spec.width == 0.0 || (spec.width == 100.0 && params.len() <= 1) {
-                        0.0
-                    } else {
-                        let elements_per_cycle = (spec.width / 100.0) * params.len() as f32;
-                        if elements_per_cycle > 0.0 {
-                            1.0 / elements_per_cycle
-                        } else {
-                            0.0
-                        }
-                    };
-
-                    for (i, param) in params.iter().enumerate() {
+                    let mut fx_params = Vec::new();
+                    for param in &params {
                         let p_addr = Arc::as_ptr(param) as usize;
                         if let Some(&pid) = self.ptr_to_param_id.get(&p_addr) {
                             touched_params.insert(pid);
-                            let phase_offset = offset_step * i as f32;
-                            ee.add_effect_at(
-                                pid,
-                                root_effect.clone(),
-                                spec.op,
-                                phase_offset,
-                                origin.clone(),
-                                current_beat,
-                                true,
-                                now,
-                            );
+                            fx_params.push((pid, param.clone()));
                         }
+                    }
+                    if fx_params.is_empty() {
+                        continue;
+                    }
+
+                    let seq = self.next_effect_seq;
+                    self.next_effect_seq += 1;
+
+                    if let Some(fire_at) = Deadline::from_duration(&env.delay, now, current_beat) {
+                        // Delay > 0: keep as scheduled `Delayed` entry; do NOT bind or touch yet.
+                        self.timed_effects.push(TimedEffectEntry {
+                            origin: origin.clone(),
+                            params: fx_params,
+                            spec: spec.clone(),
+                            env,
+                            phase: TimedEffectPhase::Delayed,
+                            deadline: Some(fire_at),
+                            seq,
+                        });
+                    } else {
+                        // Flush prior value transitions BEFORE binding new effects
+                        // so same-cue `SetLevel` + `StartEffect` does not wipe its own effect.
+                        let pending = std::mem::take(update);
+                        self.apply_workspace_updates(pending, now, current_beat, bpm);
+
+                        let (phase, deadline) = if !env.ease_in.is_zero() {
+                            (
+                                TimedEffectPhase::Activating,
+                                Deadline::from_duration(&env.ease_in, now, current_beat),
+                            )
+                        } else {
+                            match &env.hold {
+                                Hold::UntilRelease => (TimedEffectPhase::Active, None),
+                                Hold::For(h) if !h.is_zero() => (
+                                    TimedEffectPhase::Active,
+                                    Deadline::from_duration(h, now, current_beat),
+                                ),
+                                Hold::For(_) => {
+                                    if !env.ease_out.is_zero() {
+                                        (
+                                            TimedEffectPhase::Releasing,
+                                            Deadline::from_duration(&env.ease_out, now, current_beat),
+                                        )
+                                    } else {
+                                        // Zero hold and zero ease_out: remove any prior non-master effect of origin
+                                        let mut ee = self.effect_engine.write().unwrap();
+                                        for &(pid, _) in &fx_params {
+                                            ee.clear_non_master_effects_for_origin(pid, origin, bpm);
+                                            Self::refresh_raw_timestamp(
+                                                &self.live_workspace,
+                                                &self.raw_channel_pids,
+                                                &ee,
+                                                pid,
+                                            );
+                                        }
+                                        Self::strip_live_timed_effect_params(
+                                            &mut self.timed_effects,
+                                            origin,
+                                            &fx_params,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+
+                        Self::strip_live_timed_effect_params(
+                            &mut self.timed_effects,
+                            origin,
+                            &fx_params,
+                        );
+                        self.bind_effect_now(origin, &fx_params, spec, now, current_beat, bpm);
+                        self.timed_effects.push(TimedEffectEntry {
+                            origin: origin.clone(),
+                            params: fx_params,
+                            spec: spec.clone(),
+                            env,
+                            phase,
+                            deadline,
+                            seq,
+                        });
                     }
                 }
                 Command::StopEffect { .. } => {
-                    self.effect_engine.write().unwrap().remove_origin(origin);
+                    let pending = std::mem::take(update);
+                    self.apply_workspace_updates(pending, now, current_beat, bpm);
+                    let target_pids: HashSet<ParamId> = params
+                        .iter()
+                        .filter_map(|p| self.ptr_to_param_id.get(&(Arc::as_ptr(p) as usize)).copied())
+                        .collect();
+                    let filter = if target_pids.is_empty() {
+                        None
+                    } else {
+                        Some(&target_pids)
+                    };
+                    self.release_timed_effects_for_origins(
+                        |o| o == origin,
+                        filter,
+                        CancelScheduled::MatchingOrigins,
+                        &TimingSpec::default(),
+                        now,
+                        current_beat,
+                        bpm,
+                    );
                 }
                 _ => {}
             }
         }
 
-        // Deduplicate transitions by `pid` (keeping the latest transition emitted for each parameter)
-        let mut dedup: Vec<Transition> = Vec::new();
-        for tr in transitions {
-            if let Some(existing) = dedup.iter_mut().find(|e| e.pid == tr.pid) {
-                let first_from = existing.from;
-                *existing = tr;
-                existing.from = first_from;
+        touched_params
+    }
+
+    fn strip_live_timed_effect_params(
+        timed_effects: &mut Vec<TimedEffectEntry>,
+        origin: &Origin,
+        params: &[(ParamId, Arc<FloatParam>)],
+    ) {
+        let pid_set: HashSet<ParamId> = params.iter().map(|(pid, _)| *pid).collect();
+        timed_effects.retain_mut(|te| {
+            if &te.origin == origin && te.phase != TimedEffectPhase::Delayed {
+                te.params.retain(|(pid, _)| !pid_set.contains(pid));
+                !te.params.is_empty()
             } else {
-                dedup.push(tr);
+                true
+            }
+        });
+    }
+
+    fn bind_effect_now(
+        &self,
+        origin: &Origin,
+        fx_params: &[(ParamId, Arc<FloatParam>)],
+        spec: &crate::engine::fx::EffectSpec,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) {
+        let mut ee = self.effect_engine.write().unwrap();
+
+        let mut sub_param_ids = Vec::new();
+        for sub in &spec.sub_effects {
+            let param_name = format!("_fx_sub_{}", sub_param_ids.len());
+            let sub_param = Arc::new(FloatParam::new(0.0));
+            let sub_pid = ee.registry.register(
+                param_name,
+                sub_param,
+                crate::engine::fx::ParamCategory::Effect,
+            );
+            ee.add_effect_at(
+                sub_pid,
+                sub.effect.clone(),
+                sub.op,
+                0.0,
+                origin.clone(),
+                current_beat,
+                true,
+                now,
+            );
+            sub_param_ids.push(sub_pid);
+        }
+
+        let mut root_effect = spec.effect.clone();
+        resolve_sub_effects(&mut root_effect, &sub_param_ids);
+
+        let offset_step = if spec.width == 0.0 || (spec.width == 100.0 && fx_params.len() <= 1) {
+            0.0
+        } else {
+            let elements_per_cycle = (spec.width / 100.0) * fx_params.len() as f32;
+            if elements_per_cycle > 0.0 {
+                1.0 / elements_per_cycle
+            } else {
+                0.0
+            }
+        };
+
+        for (i, (pid, param)) in fx_params.iter().enumerate() {
+            ee.clear_non_master_effects_for_origin(*pid, origin, bpm);
+            let phase_offset = offset_step * i as f32;
+            ee.add_effect_at(
+                *pid,
+                root_effect.clone(),
+                spec.op,
+                phase_offset,
+                origin.clone(),
+                current_beat,
+                false,
+                now,
+            );
+            // Bump monotonic update timestamp so the effect wins raw-vs-fixture merge over prior commands.
+            param.touch();
+        }
+    }
+
+    fn advance_timed_effects(&mut self, now: Instant, current_beat: f32, bpm: f32) {
+        loop {
+            let mut best_idx: Option<usize> = None;
+            let mut best_key: Option<(f64, u64)> = None;
+            for (idx, te) in self.timed_effects.iter().enumerate() {
+                if let Some(dl) = te.deadline {
+                    if dl.is_due(now, current_beat) {
+                        let k = dl.secs_from_now(now, current_beat, bpm);
+                        let better = match best_key {
+                            None => true,
+                            Some((bk, bs)) => match k.total_cmp(&bk) {
+                                std::cmp::Ordering::Less => true,
+                                std::cmp::Ordering::Equal => te.seq < bs,
+                                std::cmp::Ordering::Greater => false,
+                            },
+                        };
+                        if better {
+                            best_idx = Some(idx);
+                            best_key = Some((k, te.seq));
+                        }
+                    }
+                }
+            }
+
+            let Some(idx) = best_idx else {
+                break;
+            };
+
+            let mut entry = self.timed_effects.remove(idx);
+            let dl = entry.deadline.expect("due timed_effect has deadline");
+            let (ev_now, ev_beat) = dl.to_instant_and_beat(now, current_beat, bpm);
+
+            match entry.phase {
+                TimedEffectPhase::Delayed => {
+                    entry.seq = self.next_effect_seq;
+                    self.next_effect_seq += 1;
+                    Self::strip_live_timed_effect_params(
+                        &mut self.timed_effects,
+                        &entry.origin,
+                        &entry.params,
+                    );
+                    self.bind_effect_now(
+                        &entry.origin,
+                        &entry.params,
+                        &entry.spec,
+                        ev_now,
+                        ev_beat,
+                        bpm,
+                    );
+
+                    if !entry.env.ease_in.is_zero() {
+                        entry.phase = TimedEffectPhase::Activating;
+                        entry.deadline = Deadline::advance_from(
+                            Some(dl),
+                            &entry.env.ease_in,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        self.timed_effects.push(entry);
+                    } else {
+                        match &entry.env.hold {
+                            Hold::UntilRelease => {
+                                entry.phase = TimedEffectPhase::Active;
+                                entry.deadline = None;
+                                self.timed_effects.push(entry);
+                            }
+                            Hold::For(h) if !h.is_zero() => {
+                                entry.phase = TimedEffectPhase::Active;
+                                entry.deadline =
+                                    Deadline::advance_from(Some(dl), h, now, current_beat, bpm);
+                                self.timed_effects.push(entry);
+                            }
+                            Hold::For(_) => {
+                                if !entry.env.ease_out.is_zero() {
+                                    entry.phase = TimedEffectPhase::Releasing;
+                                    entry.deadline = Deadline::advance_from(
+                                        Some(dl),
+                                        &entry.env.ease_out,
+                                        now,
+                                        current_beat,
+                                        bpm,
+                                    );
+                                    self.timed_effects.push(entry);
+                                } else {
+                                    self.unbind_timed_effect(&entry.origin, &entry.params, bpm);
+                                }
+                            }
+                        }
+                    }
+                }
+                TimedEffectPhase::Activating => {
+                    match &entry.env.hold {
+                        Hold::UntilRelease => {
+                            entry.phase = TimedEffectPhase::Active;
+                            entry.deadline = None;
+                            self.timed_effects.push(entry);
+                        }
+                        Hold::For(h) => {
+                            entry.phase = TimedEffectPhase::Active;
+                            entry.deadline = if h.is_zero() {
+                                Some(dl)
+                            } else {
+                                Deadline::advance_from(Some(dl), h, now, current_beat, bpm)
+                            };
+                            self.timed_effects.push(entry);
+                        }
+                    }
+                }
+                TimedEffectPhase::Active => {
+                    if !entry.env.ease_out.is_zero() {
+                        entry.phase = TimedEffectPhase::Releasing;
+                        entry.deadline = Deadline::advance_from(
+                            Some(dl),
+                            &entry.env.ease_out,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        self.timed_effects.push(entry);
+                    } else {
+                        self.unbind_timed_effect(&entry.origin, &entry.params, bpm);
+                    }
+                }
+                TimedEffectPhase::Releasing => {
+                    self.unbind_timed_effect(&entry.origin, &entry.params, bpm);
+                }
+            }
+        }
+    }
+
+    fn unbind_timed_effect(
+        &self,
+        origin: &Origin,
+        params: &[(ParamId, Arc<FloatParam>)],
+        bpm: f32,
+    ) {
+        let mut ee = self.effect_engine.write().unwrap();
+        for &(pid, _) in params {
+            ee.clear_non_master_effects_for_origin(pid, origin, bpm);
+            Self::refresh_raw_timestamp(&self.live_workspace, &self.raw_channel_pids, &ee, pid);
+        }
+        let still_has_live = self
+            .timed_effects
+            .iter()
+            .any(|te| &te.origin == origin && te.phase != TimedEffectPhase::Delayed);
+        if !still_has_live {
+            ee.remove_origin(origin);
+        }
+    }
+
+    fn release_timed_effects_for_origins<F>(
+        &mut self,
+        match_origin: F,
+        only_params: Option<&HashSet<ParamId>>,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) where
+        F: Fn(&Origin) -> bool,
+    {
+        match cancel_scheduled {
+            CancelScheduled::None => {}
+            CancelScheduled::MatchingOrigins => {
+                self.timed_effects.retain_mut(|te| {
+                    if te.phase == TimedEffectPhase::Delayed && match_origin(&te.origin) {
+                        if let Some(filter) = only_params {
+                            te.params.retain(|(pid, _)| !filter.contains(pid));
+                            !te.params.is_empty()
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+            CancelScheduled::All => {
+                self.timed_effects
+                    .retain(|te| te.phase != TimedEffectPhase::Delayed);
             }
         }
 
-        (dedup, touched_params)
+        let hold_override = match &release_override.hold {
+            Some(Hold::For(d)) if !d.is_zero() => Some(d.clone()),
+            _ => None,
+        };
+
+        let existing = std::mem::take(&mut self.timed_effects);
+        let mut kept = Vec::with_capacity(existing.len());
+        let mut to_unbind: Vec<(Origin, Vec<(ParamId, Arc<FloatParam>)>)> = Vec::new();
+        let mut checked_origins: HashSet<Origin> = HashSet::new();
+
+        for mut entry in existing {
+            if entry.phase == TimedEffectPhase::Delayed || !match_origin(&entry.origin) {
+                kept.push(entry);
+                continue;
+            }
+            checked_origins.insert(entry.origin.clone());
+
+            let (affected, unaffected): (Vec<_>, Vec<_>) = entry
+                .params
+                .into_iter()
+                .partition(|(pid, _)| only_params.map_or(true, |f| f.contains(pid)));
+
+            if affected.is_empty() {
+                entry.params = unaffected;
+                kept.push(entry);
+                continue;
+            }
+
+            if let Some(ref hold_dur) = hold_override {
+                let dl = Deadline::from_duration(hold_dur, now, current_beat);
+                if matches!(
+                    entry.phase,
+                    TimedEffectPhase::Activating | TimedEffectPhase::Active
+                ) {
+                    let mut new_env = entry.env.clone();
+                    if let Some(ref out_ov) = release_override.ease_out {
+                        new_env.ease_out = out_ov.clone();
+                    }
+                    kept.push(TimedEffectEntry {
+                        origin: entry.origin.clone(),
+                        params: affected,
+                        spec: entry.spec.clone(),
+                        env: new_env,
+                        phase: TimedEffectPhase::Active,
+                        deadline: dl,
+                        seq: entry.seq,
+                    });
+                } else {
+                    kept.push(TimedEffectEntry {
+                        origin: entry.origin.clone(),
+                        params: affected,
+                        spec: entry.spec.clone(),
+                        env: entry.env.clone(),
+                        phase: entry.phase,
+                        deadline: entry.deadline,
+                        seq: entry.seq,
+                    });
+                }
+                if !unaffected.is_empty() {
+                    entry.params = unaffected;
+                    kept.push(entry);
+                }
+                continue;
+            }
+
+            let out_eff = release_override
+                .ease_out
+                .clone()
+                .unwrap_or_else(|| entry.env.ease_out.clone());
+            let immediate = release_override
+                .ease_out
+                .as_ref()
+                .map_or(true, |d| d.is_zero());
+
+            if entry.phase == TimedEffectPhase::Releasing {
+                if immediate {
+                    to_unbind.push((entry.origin.clone(), affected));
+                } else {
+                    let dl = Deadline::from_duration(&out_eff, now, current_beat);
+                    let mut new_env = entry.env.clone();
+                    new_env.ease_out = out_eff;
+                    kept.push(TimedEffectEntry {
+                        origin: entry.origin.clone(),
+                        params: affected,
+                        spec: entry.spec.clone(),
+                        env: new_env,
+                        phase: TimedEffectPhase::Releasing,
+                        deadline: dl,
+                        seq: entry.seq,
+                    });
+                }
+            } else if out_eff.is_zero() {
+                to_unbind.push((entry.origin.clone(), affected));
+            } else {
+                let dl = Deadline::from_duration(&out_eff, now, current_beat);
+                let mut new_env = entry.env.clone();
+                new_env.ease_out = out_eff;
+                kept.push(TimedEffectEntry {
+                    origin: entry.origin.clone(),
+                    params: affected,
+                    spec: entry.spec.clone(),
+                    env: new_env,
+                    phase: TimedEffectPhase::Releasing,
+                    deadline: dl,
+                    seq: entry.seq,
+                });
+            }
+
+            if !unaffected.is_empty() {
+                entry.params = unaffected;
+                kept.push(entry);
+            }
+        }
+
+        self.timed_effects = kept;
+
+        for (orig, params) in to_unbind {
+            self.unbind_timed_effect(&orig, &params, bpm);
+        }
+
+        // Clean any remaining sub-effects for matched origins that no longer have live entries
+        for orig in checked_origins {
+            let still_has_live = self
+                .timed_effects
+                .iter()
+                .any(|te| te.origin == orig && te.phase != TimedEffectPhase::Delayed);
+            if !still_has_live {
+                self.effect_engine.write().unwrap().remove_origin(&orig);
+            }
+        }
     }
 
-    fn apply_transitions(&mut self, transitions: Vec<Transition>, now: Instant, current_beat: f32) {
-        if transitions.is_empty() {
+    fn refresh_raw_timestamp(
+        live_workspace: &LiveWorkspace,
+        raw_channel_pids: &HashMap<ParamId, Arc<FloatParam>>,
+        ee: &EffectEngine,
+        pid: ParamId,
+    ) {
+        if let Some(param) = raw_channel_pids.get(&pid) {
+            if live_workspace.has_only_default(pid) && !ee.has_effects_on(pid) {
+                param.clear_timestamp();
+            }
+        }
+    }
+
+    fn apply_workspace_updates(
+        &mut self,
+        update: WorkspaceUpdate,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) {
+        if update.transitions.is_empty() && update.removed_sources.is_empty() {
             return;
         }
         let mut ee = self.effect_engine.write().unwrap();
-        for tr in transitions {
-            if tr.duration.is_zero() || tr.easing == Easing::Step {
-                ee.clear_eases_for(tr.pid);
-            } else {
-                ee.add_effect_at(
-                    tr.pid,
-                    EffectFn::Ease {
-                        from_val: Some(tr.from),
-                        to_val: tr.to,
-                        duration: tr.duration,
-                        easing: tr.easing,
-                    },
-                    MathOp::Replace,
-                    0.0,
-                    tr.owner,
-                    current_beat,
-                    false,
-                    now,
-                );
+        Self::apply_workspace_updates_with_ee(
+            &self.live_workspace,
+            &self.fixtures,
+            &self.raw_channel_pids,
+            &mut self.timed_effects,
+            &mut ee,
+            update,
+            now,
+            current_beat,
+            bpm,
+        );
+    }
+
+    fn apply_workspace_updates_with_ee(
+        live_workspace: &LiveWorkspace,
+        fixtures: &HashMap<String, Arc<Fixture>>,
+        raw_channel_pids: &HashMap<ParamId, Arc<FloatParam>>,
+        timed_effects: &mut Vec<TimedEffectEntry>,
+        ee: &mut EffectEngine,
+        update: WorkspaceUpdate,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) {
+        let mut release_check_pids: Vec<ParamId> = Vec::new();
+
+        // Apply base stores & Ease transitions BEFORE removing playback-master Follow
+        // so immediate stops never expose unscaled old base.
+        if !update.transitions.is_empty() {
+            // Deduplicate transitions by `pid` (keeping latest target/curve while remembering any activation)
+            let mut dedup: Vec<(Transition, bool)> = Vec::new();
+            for tr in update.transitions {
+                let act = !tr.is_release;
+                if let Some((existing, any_act)) = dedup.iter_mut().find(|(e, _)| e.pid == tr.pid) {
+                    *existing = tr;
+                    *any_act |= act;
+                } else {
+                    dedup.push((tr, act));
+                }
             }
+
+            for (tr, any_act) in dedup {
+                if any_act {
+                    // A2: Static level activation clears non-Ease effects across ALL origins,
+                    // and binds playback master Follow when an Origin::Playback wins a Dimmer.
+                    ee.clear_effects_for(tr.pid);
+                    timed_effects.retain_mut(|te| {
+                        if te.phase != TimedEffectPhase::Delayed {
+                            te.params.retain(|(pid, _)| *pid != tr.pid);
+                            !te.params.is_empty()
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(Origin::Playback(pb_name)) = live_workspace.winner_origin(tr.pid) {
+                        if Self::is_dimmer_param_in(fixtures, &tr.param) {
+                            if let Some(source_pid) = ee.registry.lookup(pb_name) {
+                                ee.add_effect_at(
+                                    tr.pid,
+                                    EffectFn::Follow {
+                                        source: source_pid,
+                                        delay: EffectDuration::zero(),
+                                        offset: 0.0,
+                                        scale: Some(1.0 / 255.0),
+                                    },
+                                    MathOp::Multiply,
+                                    0.0,
+                                    Origin::Playback(pb_name.clone()),
+                                    current_beat,
+                                    false,
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    release_check_pids.push(tr.pid);
+                }
+
+                let store_val = |param: &Arc<FloatParam>, val: f32| {
+                    if any_act {
+                        param.store(val);
+                    } else {
+                        param.store_without_timestamp(val);
+                    }
+                };
+
+                if tr.duration.is_zero() || tr.easing == Easing::Step {
+                    store_val(&tr.param, tr.to);
+                    ee.clear_eases_for(tr.pid);
+                    ee.recompute_param_fx(tr.pid, bpm);
+                } else {
+                    // A7 + A9: Capture slot-0 start value, install Ease + recompute modulators,
+                    // then store new base — all while holding `ee` write lock so no 1-frame flash can occur!
+                    let from = ee.current_slot0_val(tr.pid);
+                    ee.add_effect_at(
+                        tr.pid,
+                        EffectFn::Ease {
+                            from_val: Some(from),
+                            to_val: tr.to,
+                            duration: tr.duration,
+                            easing: tr.easing,
+                        },
+                        MathOp::Replace,
+                        0.0,
+                        tr.owner,
+                        current_beat,
+                        false,
+                        now,
+                    );
+                    ee.recompute_param_fx(tr.pid, bpm);
+                    store_val(&tr.param, tr.to);
+                }
+            }
+        }
+
+        // A3: Remove playback master Follow only when LiveWorkspace removes that source
+        for (pid, origin) in update.removed_sources {
+            release_check_pids.push(pid);
+            if matches!(origin, Origin::Playback(_))
+                && live_workspace.winner_origin(pid) != Some(&origin)
+            {
+                ee.remove_playback_master(pid, &origin, bpm);
+            }
+        }
+
+        // Reset raw channel timestamps once returned to Origin::Default with no active effects,
+        // so underlying fixtures show through again.
+        for pid in release_check_pids {
+            Self::refresh_raw_timestamp(live_workspace, raw_channel_pids, ee, pid);
         }
     }
 }
@@ -1090,7 +1936,12 @@ mod tests {
     use crate::engine::profile::{OflChannel, OflMode, OflProfile};
     use crate::input::parser::parse_command_line;
     use crate::store::cue_list_store::{CueList, CueListStep, CueListStepConfig};
+    use crate::store::group_store::Group;
+    use std::sync::Mutex;
     use std::time::Duration;
+
+    /// Serializes accesses to global `PARSER_STATE` across parallel unit test threads.
+    static TEST_PARSER_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestRig {
         proc: CommandProcessor,
@@ -1102,12 +1953,16 @@ mod tests {
 
     impl TestRig {
         fn new() -> Self {
+            Self::new_with_timing(None)
+        }
+
+        fn new_with_timing(timing: Option<Arc<RwLock<Timer>>>) -> Self {
             let t0 = Instant::now();
             let mut ee = EffectEngine::new_at(t0);
             let mut ptr_to_param_id = HashMap::new();
             let mut fixtures = HashMap::new();
 
-            // Create a virtual-dimmer RGB fixture F1 at address 1..=3
+            // Virtual-dimmer RGB fixture F1 at address 1..=3 and F2 at address 4..=6 (matching config/patch.json)
             let mut avail = HashMap::new();
             avail.insert(
                 "Red".to_string(),
@@ -1132,14 +1987,14 @@ mod tests {
             );
             let profile = Arc::new(OflProfile {
                 name: "TestRGB".to_string(),
-                available_channels: avail,
+                available_channels: avail.clone(),
                 modes: vec![OflMode {
                     name: "3ch".to_string(),
                     channels: vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()],
                 }],
             });
 
-            let f1 = Arc::new(Fixture::new("F1", 101, profile, 0));
+            let f1 = Arc::new(Fixture::new("F1", 1, profile.clone(), 0));
             for (p_name, param) in &f1.parameters {
                 let pid = ee.registry.register(
                     format!("F1.{}", p_name),
@@ -1149,6 +2004,50 @@ mod tests {
                 ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
             }
             fixtures.insert("F1".to_string(), f1);
+
+            let f2 = Arc::new(Fixture::new("F2", 4, profile, 0));
+            for (p_name, param) in &f2.parameters {
+                let pid = ee.registry.register(
+                    format!("F2.{}", p_name),
+                    param.clone(),
+                    ParamCategory::Fixture,
+                );
+                ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+            }
+            fixtures.insert("F2".to_string(), f2);
+
+            // Physical-dimmer RGB fixture F3 at address 104..=107
+            let mut avail3 = avail;
+            avail3.insert(
+                "Dimmer".to_string(),
+                OflChannel {
+                    channel_type: "Intensity".to_string(),
+                    color: None,
+                },
+            );
+            let profile3 = Arc::new(OflProfile {
+                name: "TestDimmerRGB".to_string(),
+                available_channels: avail3,
+                modes: vec![OflMode {
+                    name: "4ch".to_string(),
+                    channels: vec![
+                        "Dimmer".to_string(),
+                        "Red".to_string(),
+                        "Green".to_string(),
+                        "Blue".to_string(),
+                    ],
+                }],
+            });
+            let f3 = Arc::new(Fixture::new("F3", 104, profile3, 0));
+            for (p_name, param) in &f3.parameters {
+                let pid = ee.registry.register(
+                    format!("F3.{}", p_name),
+                    param.clone(),
+                    ParamCategory::Fixture,
+                );
+                ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+            }
+            fixtures.insert("F3".to_string(), f3);
 
             let mut raw_channels = Vec::with_capacity(512);
             for i in 0..512 {
@@ -1172,7 +2071,6 @@ mod tests {
             let fixtures = Arc::new(fixtures);
             let raw_channels = Arc::new(raw_channels);
             let ptr_to_param_id = Arc::new(ptr_to_param_id);
-            let channel_to_fixture_param = Arc::new(HashMap::new());
             let effect_engine = Arc::new(RwLock::new(ee));
             let cue_store = Arc::new(RwLock::new(CueStore::new()));
             let cue_list_store = Arc::new(RwLock::new(CueListStore::default()));
@@ -1183,12 +2081,12 @@ mod tests {
                 fixtures,
                 raw_channels,
                 ptr_to_param_id,
-                channel_to_fixture_param,
                 effect_engine,
                 cue_store,
                 cue_list_store,
                 preset_store,
                 group_store,
+                timing,
                 String::new(),
                 Easing::Linear,
             );
@@ -1203,22 +2101,29 @@ mod tests {
         }
 
         fn exec(&mut self, line: &str) {
-            {
-                let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                state.cue_store = Some(self.proc.cue_store.clone());
-                state.group_store = Some(self.proc.group_store.clone());
-            }
-            let cmds = parse_command_line(line)
-                .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
-                .unwrap_or_default();
+            let cmds = {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    state.cue_store = Some(self.proc.cue_store.clone());
+                    state.group_store = Some(self.proc.group_store.clone());
+                }
+                parse_command_line(line)
+                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                    .unwrap_or_default()
+            };
             self.proc.handle(cmds, self.now, self.beat, self.bpm);
         }
 
         /// Step simulation forward to `secs_from_t0` in 50ms increments so both `EffectEngine` and `CommandProcessor` advance smoothly.
         fn step_to(&mut self, secs_from_t0: f32) {
+            self.step_to_with_ms(secs_from_t0, 50);
+        }
+
+        fn step_to_with_ms(&mut self, secs_from_t0: f32, step_ms: u64) {
             let target = self.t0 + Duration::from_secs_f32(secs_from_t0);
             while self.now < target {
-                let next = (self.now + Duration::from_millis(50)).min(target);
+                let next = (self.now + Duration::from_millis(step_ms)).min(target);
                 let dt = next.duration_since(self.now).as_secs_f32();
                 self.now = next;
                 self.beat += dt * (self.bpm / 60.0);
@@ -1233,6 +2138,27 @@ mod tests {
             }
         }
 
+        /// Jump directly to `secs_from_t0` in one single tick/advance (tests delayed/late wake-up behaviour).
+        fn jump_to(&mut self, secs_from_t0: f32) {
+            let target = self.t0 + Duration::from_secs_f32(secs_from_t0);
+            if target <= self.now {
+                return;
+            }
+            let dt = target.duration_since(self.now).as_secs_f32();
+            self.now = target;
+            self.beat += dt * (self.bpm / 60.0);
+            self.proc
+                .effect_engine
+                .write()
+                .unwrap()
+                .tick_at(self.now, self.beat, self.bpm);
+            self.proc.advance(self.now, self.beat, self.bpm);
+        }
+
+        fn set_bpm(&mut self, new_bpm: f32) {
+            self.bpm = new_bpm;
+        }
+
         fn ch(&self, ch_1_based: usize) -> f32 {
             self.proc.raw_channels[ch_1_based - 1].load()
         }
@@ -1245,8 +2171,30 @@ mod tests {
             self.proc.fixtures["F1"].parameters[name].load()
         }
 
+        fn f2_param(&self, name: &str) -> f32 {
+            self.proc.fixtures["F2"].parameters[name].load()
+        }
+
+        fn f3_param(&self, name: &str) -> f32 {
+            self.proc.fixtures["F3"].parameters[name].load()
+        }
+
+        fn dmx(&self, addr_1_based: usize) -> u8 {
+            let mut out = [0u8; 512];
+            crate::engine::render_frame(&self.proc.fixtures, &self.proc.raw_channels, &mut out);
+            out[addr_1_based - 1]
+        }
+
         fn add_cue(&mut self, id: &str, mut cue: Cue) {
-            cue.parse_raw_commands();
+            {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    state.cue_store = Some(self.proc.cue_store.clone());
+                    state.group_store = Some(self.proc.group_store.clone());
+                }
+                cue.parse_raw_commands_with_id(id);
+            }
             self.proc
                 .cue_store
                 .write()
@@ -1407,7 +2355,8 @@ mod tests {
     fn test_l11_to_l14_non_easeable_defaults_and_incremental_pgm() {
         // L11: f1@red/2s/3s/4s/5s -> Green & Blue default to 255 on virtual-dimmer fixture.
         // Delay 2s -> stays 255 until t=2s. At t=2s snaps to Red (Green=0, Blue=0).
-        // Holds through ease_in (3s) + hold (4s) = until t=9s. At t=9s snaps back to default (255).
+        // Holds through ease_in (3s) + hold (4s) = t=9s, AND through release out (5s) = t=14s,
+        // snapping back to default (255) at the end of Releasing (revised K1).
         let mut rig = TestRig::new();
         assert!((rig.f1_param("Green") - 255.0).abs() < 1e-2);
         rig.exec("f1@red/2s/3s/4s/5s");
@@ -1417,8 +2366,10 @@ mod tests {
         assert!((rig.f1_param("Green") - 0.0).abs() < 1e-2, "Should snap to Red at t=2s");
         rig.step_to(8.5);
         assert!((rig.f1_param("Green") - 0.0).abs() < 1e-2, "Should hold through in(3s)+hold(4s)");
-        rig.step_to(9.1);
-        assert!((rig.f1_param("Green") - 255.0).abs() < 1e-2, "Should snap out at t=9s");
+        rig.step_to(13.5);
+        assert!((rig.f1_param("Green") - 0.0).abs() < 1e-2, "Should stay Red through Releasing out=5s");
+        rig.step_to(14.1);
+        assert!((rig.f1_param("Green") - 255.0).abs() < 1e-2, "Should snap out at end of Releasing (t=14s)");
 
         // L12: clear all restores defaults (including virtual-dimmer Red=255)
         let mut rig = TestRig::new();
@@ -1507,14 +2458,14 @@ mod tests {
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
-                        hold: None,
+                        length: None,
                         ease_out: Some(EffectDuration::seconds(2.0)),
                         override_times: false,
                         cue: "qx".to_string(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: Some(EffectDuration::seconds(1.0)),
-                        hold: None,
+                        length: None,
                         ease_out: Some(EffectDuration::seconds(2.0)),
                         override_times: false,
                         cue: "qy".to_string(),
@@ -1604,14 +2555,14 @@ mod tests {
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
-                        hold: Some(EffectDuration::beats(4.0)),
+                        length: Some(EffectDuration::beats(4.0)),
                         ease_out: None,
                         override_times: false,
                         cue: "q1".to_string(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
-                        hold: None,
+                        length: None,
                         ease_out: None,
                         override_times: false,
                         cue: "q2".to_string(),
@@ -1698,5 +2649,1405 @@ mod tests {
         assert_eq!(parsed.commands, vec!["1@100/2s".to_string()]);
         parsed.parse_raw_commands();
         assert_eq!(parsed.parsed_commands.len(), 1);
+    }
+
+    #[test]
+    fn test_t0_render_frame_and_dmx() {
+        let mut rig = TestRig::new();
+        rig.exec("1@100");
+        assert_eq!(rig.dmx(1), 100);
+    }
+
+    #[test]
+    fn test_a1_raw_channels_do_not_hide_fixtures() {
+        // (a) startup, then f1@fx(cycle,0,255,1s) -> F1's colour channels cycle in DMX buffer (addr 1..=3)
+        let mut rig = TestRig::new();
+        rig.exec("f1@fx(cycle,0,255,1s)");
+        let mut min_v = u8::MAX;
+        let mut max_v = 0u8;
+        for step in 1..=20 {
+            rig.step_to(step as f32 * 0.05);
+            let v = rig.dmx(1);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        assert!(min_v < 50 && max_v > 200, "A1(a) F1 DMX range {}..={}", min_v, max_v);
+
+        // (b) physical-dimmer fixture's (F3 at 104..=107) default colour value appears in DMX buffer with nothing commanded
+        let rig2 = TestRig::new();
+        let default_red = rig2.f3_param("Red").round() as u8;
+        assert_eq!(default_red, 255);
+        assert_eq!(rig2.dmx(105), 255);
+
+        // (c) raw channel on an address with no fixture outputs
+        let mut rig3 = TestRig::new();
+        rig3.exec("500@100");
+        assert_eq!(rig3.dmx(500), 100);
+
+        // (d) 1..100@255 overrides patched fixtures F1 (1..3), F2 (4..6) AND unpatched 97..100
+        let mut rig4 = TestRig::new();
+        rig4.exec("1..100@255");
+        for addr in 1..=100 {
+            assert_eq!(rig4.dmx(addr), 255, "1..100@255 must output 255 on ch {}", addr);
+        }
+
+        // (e) f1@fx(cycle,0,255,1s) in cue, then `2@100` in pgm -> ch 2 outputs 100 steady (NOT clamped cycle),
+        // ch 1 and 3 keep cycling; after `clear`, ch 2 resumes cycling!
+        let mut rig5 = TestRig::new();
+        let mut qfx = Cue::new("qfx", vec![]);
+        qfx.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        rig5.add_cue("qfx", qfx);
+        rig5.exec("go qfx");
+        rig5.step_to(0.1);
+        rig5.exec("2@100");
+        let mut min_1 = u8::MAX;
+        let mut max_1 = 0u8;
+        for step in 3..=22 {
+            rig5.step_to(step as f32 * 0.05);
+            assert_eq!(rig5.dmx(2), 100, "2@100 must override F1.Green cycle on ch 2");
+            let v1 = rig5.dmx(1);
+            min_1 = min_1.min(v1);
+            max_1 = max_1.max(v1);
+        }
+        assert!(min_1 < 50 && max_1 > 200, "ch 1 must still cycle");
+
+        rig5.exec("clear");
+        let mut min_2 = u8::MAX;
+        let mut max_2 = 0u8;
+        for step in 23..=42 {
+            rig5.step_to(step as f32 * 0.05);
+            let v2 = rig5.dmx(2);
+            min_2 = min_2.min(v2);
+            max_2 = max_2.max(v2);
+        }
+        assert!(min_2 < 50 && max_2 > 200, "clearing ch 2 must reveal F1 cycle again ({}..={})", min_2, max_2);
+
+        // (f) F1 new finding: effect on untouched unpatched raw channel 500 renders cleanly
+        let mut rig6 = TestRig::new();
+        rig6.exec("500@fx(cycle,0,255,1s)");
+        let mut min_500 = u8::MAX;
+        let mut max_500 = 0u8;
+        for step in 1..=20 {
+            rig6.step_to(step as f32 * 0.05);
+            let v = rig6.dmx(500);
+            min_500 = min_500.min(v);
+            max_500 = max_500.max(v);
+        }
+        assert!(min_500 < 50 && max_500 > 200, "500@fx must render on DMX ({}..={})", min_500, max_500);
+    }
+
+    #[test]
+    fn test_a2_static_level_clears_all_origins_effects() {
+        // Exact config/cues.json q1 repro: `1..5,10,12..14@80/3` followed by `gtop@fx(cycle,0,255,4b)`
+        let mut rig = TestRig::new();
+        rig.proc.group_store.write().unwrap().groups.insert(
+            "g1".to_string(),
+            Group {
+                name: "Top".to_string(),
+                heads: vec!["F1".to_string(), "F2".to_string()],
+            },
+        );
+        let mut q1 = Cue::new("Initial Test Cue", vec![]);
+        q1.commands = vec![
+            "1..5,10,12..14@80/3".into(),
+            "gtop@fx(cycle,0,255,4b)".into(),
+        ];
+        rig.add_cue("q1", q1);
+
+        rig.exec("go q1");
+        let mut min_v = u8::MAX;
+        let mut max_v = 0u8;
+        for step in 1..=40 {
+            rig.step_to(step as f32 * 0.05); // 4b at 120 BPM = 2s
+            let v = rig.dmx(1);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        assert!(min_v < 50 && max_v > 200, "q1 should cycle F1 ({}..={})", min_v, max_v);
+        rig.step_to(3.05);
+        assert_eq!(rig.dmx(13), 80);
+
+        // f1@50 -> F1 (ch 1..3) renders 50 (NOT 15!), while F2 (ch 4..6) keeps cycling
+        rig.exec("f1@50");
+        assert_eq!(rig.dmx(1), 50);
+        assert_eq!(rig.dmx(2), 50);
+        assert_eq!(rig.dmx(3), 50);
+        for step in 62..=100 {
+            rig.step_to(step as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 50);
+            assert_eq!(rig.dmx(2), 50);
+            assert_eq!(rig.dmx(3), 50);
+        }
+
+        // f1@full -> F1 renders 255 (NOT 80!)
+        rig.exec("f1@full");
+        assert_eq!(rig.dmx(1), 255);
+        assert_eq!(rig.dmx(2), 255);
+        assert_eq!(rig.dmx(3), 255);
+
+        // clear live -> stops q1, F1 stays 255 (no jump), ch 13 releases to 0
+        rig.exec("clear live");
+        assert_eq!(rig.dmx(1), 255);
+        assert_eq!(rig.dmx(2), 255);
+        assert_eq!(rig.dmx(3), 255);
+        assert_eq!(rig.dmx(13), 0);
+    }
+
+    #[test]
+    fn test_a3_playback_stop_and_clear_live_keep_fader_master_during_release() {
+        let set_pb1 = |rig: &TestRig, val: f32| {
+            let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+            rig.proc
+                .effect_engine
+                .read()
+                .unwrap()
+                .registry
+                .get_param(pid)
+                .unwrap()
+                .store(val);
+        };
+
+        let setup_list = |rig: &mut TestRig| {
+            let mut q = Cue::new("qa3", vec![]);
+            q.commands = vec!["f1@200//0//2s".into()];
+            rig.add_cue("qa3", q);
+            rig.proc.cue_list_store.write().unwrap().lists.insert(
+                "s_a3".to_string(),
+                CueList {
+                    name: "S_A3".to_string(),
+                    release_on_advance: true,
+                    loop_list: false,
+                    cues: vec![CueListStepConfig::Simple("qa3".to_string())],
+                },
+            );
+        };
+
+        // 1. PB1 at 50%, stop with out=2s -> monotonic 100 -> 0, never > 100; afterward f1@200 is unscaled (200)
+        let mut rig = TestRig::new();
+        setup_list(&mut rig);
+        set_pb1(&rig, 127.5);
+        rig.proc.handle(
+            vec![SystemCommand::StartCueList {
+                list: "s_a3".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        rig.step_to(0.05);
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.proc.handle(
+            vec![SystemCommand::StopCueList {
+                list: "s_a3".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec {
+                    ease_out: Some(EffectDuration::seconds(2.0)),
+                    ..Default::default()
+                },
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let mut prev = rig.dmx(1);
+        assert!(prev <= 100, "No upward flash on stop: got {}", prev);
+        for step in 2..=42 {
+            rig.step_to(step as f32 * 0.05);
+            let v = rig.dmx(1);
+            assert!(v <= prev, "Stop release must be non-increasing: {} -> {}", prev, v);
+            assert!(v <= 100);
+            if step == 21 {
+                assert!((v as i32 - 50).abs() <= 5, "At t=1.0s expected ~50, got {}", v);
+            }
+            prev = v;
+        }
+        assert_eq!(rig.dmx(1), 0);
+
+        // PB1 Follow must be gone now: a later cue/command on F1 at 50% PB1 is NOT scaled
+        rig.exec("f1@200");
+        assert_eq!(rig.dmx(1), 200);
+
+        // 2. PB1 at 0%, stop -> stays 0 throughout
+        let mut rig_zero = TestRig::new();
+        setup_list(&mut rig_zero);
+        set_pb1(&rig_zero, 0.0);
+        rig_zero.proc.handle(
+            vec![SystemCommand::StartCueList {
+                list: "s_a3".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig_zero.now,
+            rig_zero.beat,
+            rig_zero.bpm,
+        );
+        assert_eq!(rig_zero.dmx(1), 0);
+        rig_zero.proc.handle(
+            vec![SystemCommand::StopCueList {
+                list: "s_a3".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec {
+                    ease_out: Some(EffectDuration::seconds(2.0)),
+                    ..Default::default()
+                },
+            }],
+            rig_zero.now,
+            rig_zero.beat,
+            rig_zero.bpm,
+        );
+        for step in 1..=41 {
+            rig_zero.step_to(step as f32 * 0.05);
+            assert_eq!(rig_zero.dmx(1), 0);
+        }
+
+        // 3. PB1 at 50%, `clear live` -> eases 100 -> 0 with no flash above 100
+        let mut rig_cl = TestRig::new();
+        setup_list(&mut rig_cl);
+        set_pb1(&rig_cl, 127.5);
+        rig_cl.proc.handle(
+            vec![SystemCommand::StartCueList {
+                list: "s_a3".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig_cl.now,
+            rig_cl.beat,
+            rig_cl.bpm,
+        );
+        rig_cl.step_to(0.05);
+        assert_eq!(rig_cl.dmx(1), 100);
+        rig_cl.exec("clear live");
+        let mut prev_cl = rig_cl.dmx(1);
+        assert!(prev_cl <= 100);
+        for step in 2..=42 {
+            rig_cl.step_to(step as f32 * 0.05);
+            let v = rig_cl.dmx(1);
+            assert!(v <= prev_cl);
+            assert!(v <= 100);
+            prev_cl = v;
+        }
+        assert_eq!(rig_cl.dmx(1), 0);
+    }
+
+    #[test]
+    fn test_a4_cue_list_step_effects_released_or_tracked() {
+        let setup = |release_on_advance: bool| {
+            let mut rig = TestRig::new();
+            let mut q1 = Cue::new("q1", vec![]);
+            q1.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+            rig.add_cue("q1", q1);
+            let mut q2 = Cue::new("q2", vec![]);
+            q2.commands = vec!["f2@red".into(), "f2@full".into()];
+            rig.add_cue("q2", q2);
+            rig.proc.cue_list_store.write().unwrap().lists.insert(
+                "s4".to_string(),
+                CueList {
+                    name: "S4".to_string(),
+                    release_on_advance,
+                    loop_list: true,
+                    cues: vec![
+                        CueListStepConfig::Simple("q1".into()),
+                        CueListStepConfig::Detailed(CueListStep {
+                            ease_in: Some(EffectDuration::beats(1.0)),
+                            length: Some(EffectDuration::beats(4.0)),
+                            ease_out: Some(EffectDuration::beats(1.0)),
+                            override_times: false,
+                            cue: "q2".into(),
+                        }),
+                    ],
+                },
+            );
+            rig
+        };
+
+        // release_on_advance = true -> F1 stops cycling after next; q302 fades Red [255,0,0] -> [0,0,0] on out=1b!
+        let mut rig = setup(true);
+        rig.exec("go s4");
+        let mut min_v = u8::MAX;
+        let mut max_v = 0u8;
+        for s in 1..=20 {
+            rig.step_to(s as f32 * 0.05);
+            min_v = min_v.min(rig.dmx(1));
+            max_v = max_v.max(rig.dmx(1));
+        }
+        assert!(min_v < 50 && max_v > 200);
+        rig.exec("next s4"); // t=1.0s, step 2 in=1b (0.5s), length=4b (2.0s), out=1b (0.5s)
+        rig.step_to(1.55); // F2 dimmer eased to full, still Red
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
+        for s in 32..=59 {
+            rig.step_to(s as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 0, "F1 must stop cycling after advance");
+        }
+        // At t=3.0s auto-advances back to step 1 (q1); q2's Dimmer eases out 255 -> 0 over 1b (0.5s) while staying Red!
+        rig.step_to(3.25);
+        assert!(
+            (rig.dmx(4) as i32 - 127).abs() <= 20 && rig.dmx(5) == 0 && rig.dmx(6) == 0,
+            "q2 must fade Red [R,0,0] -> [0,0,0], never white: {:?}",
+            [rig.dmx(4), rig.dmx(5), rig.dmx(6)]
+        );
+        rig.step_to(3.55);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+        assert!((rig.f2_param("Green") - 255.0).abs() < 1e-2);
+
+        // release_on_advance = false (tracking) -> F1 keeps cycling after next
+        let mut rig_tr = setup(false);
+        rig_tr.exec("go s4");
+        rig_tr.step_to(0.5);
+        rig_tr.exec("next s4");
+        rig_tr.step_to(1.05);
+        assert_eq!([rig_tr.dmx(4), rig_tr.dmx(5), rig_tr.dmx(6)], [255, 0, 0]);
+        let mut min_tr = u8::MAX;
+        let mut max_tr = 0u8;
+        for s in 22..=41 {
+            rig_tr.step_to(s as f32 * 0.05);
+            min_tr = min_tr.min(rig_tr.dmx(1));
+            max_tr = max_tr.max(rig_tr.dmx(1));
+        }
+        assert!(min_tr < 50 && max_tr > 200, "Tracking must keep F1 cycling");
+    }
+
+    #[test]
+    fn test_a6_step_vs_cue_r2_layering() {
+        // Case 1: cue {in:3s, false}, step {in:5s, false}, cmds `1@100`, `2@100/1s` -> ch1=3s, ch2=1s
+        let mut rig1 = TestRig::new();
+        let mut qc = Cue::new("qc", vec![]);
+        qc.ease_in = Some(EffectDuration::seconds(3.0));
+        qc.override_times = false;
+        qc.commands = vec!["1@100".into(), "2@100/1s".into()];
+        rig1.add_cue("qc", qc);
+        rig1.proc.cue_list_store.write().unwrap().lists.insert(
+            "s_a6".into(),
+            CueList {
+                name: "s_a6".into(),
+                release_on_advance: true,
+                loop_list: false,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: Some(EffectDuration::seconds(5.0)),
+                    length: None,
+                    ease_out: None,
+                    override_times: false,
+                    cue: "qc".into(),
+                })],
+            },
+        );
+        rig1.exec("go s_a6");
+        rig1.step_to(0.5);
+        assert!((rig1.ch(2) - 50.0).abs() < 2.0);
+        rig1.step_to(1.5);
+        assert!((rig1.ch(1) - 50.0).abs() < 2.0);
+
+        // Case 2: same with step override_times=true -> both 5s
+        rig1.exec("stop s_a6");
+        rig1.step_to(2.0);
+        rig1.proc.cue_list_store.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
+            CueListStepConfig::Detailed(CueListStep {
+                ease_in: Some(EffectDuration::seconds(5.0)),
+                length: None,
+                ease_out: None,
+                override_times: true,
+                cue: "qc".into(),
+            }),
+        ];
+        rig1.exec("go s_a6");
+        rig1.step_to(4.5); // +2.5s
+        assert!((rig1.ch(1) - 50.0).abs() < 2.0);
+        assert!((rig1.ch(2) - 50.0).abs() < 2.0);
+
+        // Case 3: step {in:None, out:2s, true} over cue {in:3s, out:1s, false} with `1@100` -> in 3s, out 2s
+        let mut rig3 = TestRig::new();
+        let mut qc3 = Cue::new("qc3", vec![]);
+        qc3.ease_in = Some(EffectDuration::seconds(3.0));
+        qc3.ease_out = Some(EffectDuration::seconds(1.0));
+        qc3.override_times = false;
+        qc3.commands = vec!["1@100".into()];
+        rig3.add_cue("qc3", qc3);
+        rig3.proc.cue_list_store.write().unwrap().lists.insert(
+            "s3".into(),
+            CueList {
+                name: "s3".into(),
+                release_on_advance: true,
+                loop_list: false,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: None,
+                    length: None,
+                    ease_out: Some(EffectDuration::seconds(2.0)),
+                    override_times: true,
+                    cue: "qc3".into(),
+                })],
+            },
+        );
+        rig3.exec("go s3");
+        rig3.step_to(1.5);
+        assert!((rig3.ch(1) - 50.0).abs() < 2.0);
+        rig3.step_to(3.05);
+        assert_eq!(rig3.dmx(1), 100);
+        rig3.exec("stop s3");
+        rig3.step_to(4.05);
+        assert!((rig3.ch(1) - 50.0).abs() < 2.0, "out should be step's 2s, got {}", rig3.ch(1));
+        rig3.step_to(5.1);
+        assert_eq!(rig3.dmx(1), 0);
+
+        // Case 4: cue {in:3s, false}, step {None,None,None, true}, `1@100/1s` -> keeps 1s
+        let mut rig4 = TestRig::new();
+        let mut qc4 = Cue::new("qc4", vec![]);
+        qc4.ease_in = Some(EffectDuration::seconds(3.0));
+        qc4.override_times = false;
+        qc4.commands = vec!["1@100/1s".into()];
+        rig4.add_cue("qc4", qc4);
+        rig4.proc.cue_list_store.write().unwrap().lists.insert(
+            "s4".into(),
+            CueList {
+                name: "s4".into(),
+                release_on_advance: true,
+                loop_list: false,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: None,
+                    length: None,
+                    ease_out: None,
+                    override_times: true,
+                    cue: "qc4".into(),
+                })],
+            },
+        );
+        rig4.exec("go s4");
+        rig4.step_to(0.5);
+        assert!((rig4.ch(1) - 50.0).abs() < 2.0);
+
+        // Case 5: CLI time replaces step timing transiently per step's override_times without mutating step
+        let mut rig5 = TestRig::new();
+        let mut qc5 = Cue::new("qc5", vec![]);
+        qc5.ease_in = Some(EffectDuration::seconds(3.0));
+        qc5.override_times = false;
+        qc5.commands = vec!["1@100".into()];
+        rig5.add_cue("qc5", qc5);
+        rig5.proc.cue_list_store.write().unwrap().lists.insert(
+            "s5".into(),
+            CueList {
+                name: "s5".into(),
+                release_on_advance: true,
+                loop_list: false,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: Some(EffectDuration::seconds(1.0)),
+                    length: None,
+                    ease_out: None,
+                    override_times: true,
+                    cue: "qc5".into(),
+                })],
+            },
+        );
+        rig5.exec("go s5/5s");
+        rig5.step_to(2.5);
+        assert!((rig5.ch(1) - 50.0).abs() < 2.0);
+        let stored_step = &rig5.proc.cue_list_store.read().unwrap().lists["s5"].cues[0];
+        assert_eq!(stored_step.timing_spec().ease_in, Some(EffectDuration::seconds(1.0)));
+    }
+
+    #[test]
+    fn test_a7_ease_start_value_respects_modulators() {
+        let mut rig = TestRig::new();
+        let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+        rig.proc
+            .effect_engine
+            .read()
+            .unwrap()
+            .registry
+            .get_param(pid)
+            .unwrap()
+            .store(127.5);
+
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["f1@200".into()];
+        rig.add_cue("q1", q1);
+        let mut q2 = Cue::new("q2", vec![]);
+        q2.commands = vec!["f1@100".into()];
+        rig.add_cue("q2", q2);
+
+        rig.proc.cue_list_store.write().unwrap().lists.insert(
+            "s_a7".into(),
+            CueList {
+                name: "S_A7".into(),
+                release_on_advance: true,
+                loop_list: false,
+                cues: vec![
+                    CueListStepConfig::Simple("q1".into()),
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: Some(EffectDuration::seconds(2.0)),
+                        length: None,
+                        ease_out: None,
+                        override_times: true,
+                        cue: "q2".into(),
+                    }),
+                ],
+            },
+        );
+
+        rig.proc.handle(
+            vec![SystemCommand::StartCueList {
+                list: "s_a7".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        rig.step_to(0.1);
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.exec("next s_a7");
+        // Immediately after next (before any tick): must still render 100, NOT 200 or 50!
+        assert_eq!(rig.dmx(1), 100);
+
+        let mut prev = rig.dmx(1);
+        for s in 3..=42 {
+            rig.step_to(s as f32 * 0.05);
+            let v = rig.dmx(1);
+            assert!(v <= prev, "Must decrease smoothly without jump: {} -> {}", prev, v);
+            assert!(v <= 100 && v >= 50, "Expected 50..=100, got {}", v);
+            if s == 22 {
+                assert!((v as i32 - 75).abs() <= 4, "At +1s expected ~75, got {}", v);
+            }
+            prev = v;
+        }
+        assert_eq!(rig.dmx(1), 50);
+    }
+
+    #[test]
+    fn test_a8_batch_release_order_independent() {
+        for _ in 0..20 {
+            let mut rig = TestRig::new();
+            let mut qlive = Cue::new("qlive", vec![]);
+            qlive.commands = vec!["1@50//0//0".into()];
+            rig.add_cue("qlive", qlive);
+
+            rig.exec("go qlive");
+            assert_eq!(rig.dmx(1), 50);
+            rig.exec("1@100//0//2s");
+            assert_eq!(rig.dmx(1), 100);
+
+            rig.exec("clear all");
+            assert_eq!(rig.dmx(1), 100);
+            rig.step_to(1.0);
+            assert!((rig.dmx(1) as i32 - 50).abs() <= 1);
+            rig.step_to(2.0);
+            assert_eq!(rig.dmx(1), 0);
+        }
+    }
+
+    #[test]
+    fn test_a9_no_one_frame_flash_race() {
+        let mut rig = TestRig::new();
+        rig.exec("1@100/2s");
+        // Without ticking EffectEngine, rendered DMX must still be the old value (0)
+        assert_eq!(rig.dmx(1), 0);
+        assert!((rig.ch(1) - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_a10_sub_cue_in_pgm_and_blind() {
+        let mut rig = TestRig::new();
+        let mut qa = Cue::new("qa", vec![]);
+        qa.commands = vec!["1@100".into()];
+        rig.add_cue("qa", qa);
+
+        // Programmer
+        rig.exec("1@50");
+        rig.exec("add qa");
+        assert_eq!(rig.dmx(1), 100);
+        rig.exec("sub qa");
+        assert!((rig.ch(1) - 50.0).abs() < 1e-2);
+        assert_eq!(rig.dmx(1), 50);
+
+        rig.proc.handle(
+            vec![SystemCommand::SaveProgrammer {
+                name: "A10".into(),
+                id: Some("q_a10".into()),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let saved = rig.proc.cue_store.read().unwrap().cues["q_a10"].clone();
+        assert!(saved.commands.iter().any(|c| c == "1@50"));
+        assert!(!saved.commands.iter().any(|c| c.contains("qa")));
+
+        // Blind
+        rig.exec("1@50?");
+        rig.exec("add qa/2s?");
+        assert!(rig.proc.blind.raw_commands.iter().any(|c| c.contains("qa")));
+        rig.exec("sub qa?");
+        assert!(
+            !rig.proc
+                .blind
+                .commands
+                .iter()
+                .any(|tc| matches!(&tc.cmd, Command::IncludeCue { .. }))
+        );
+        assert!(!rig.proc.blind.raw_commands.iter().any(|c| c.contains("qa")));
+    }
+
+    #[test]
+    fn test_a11_stop_delayed_source_cancels_silently() {
+        let mut rig = TestRig::new();
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@100/5s/1s".into()];
+        rig.add_cue("q1", q1);
+
+        rig.exec("go q1");
+        rig.step_to(1.0);
+        assert_eq!(rig.dmx(1), 0);
+
+        rig.exec("stop q1/2s/1s");
+        for s in 21..=200 {
+            rig.step_to(s as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 0);
+            assert!((rig.ch(1) - 0.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_a12_advance_ordered_and_drops_superseded_releasing() {
+        let mut rig_seq = TestRig::new();
+        let mut rig_one = TestRig::new();
+        for rig in [&mut rig_seq, &mut rig_one] {
+            let mut qa = Cue::new("qa", vec![]);
+            qa.commands = vec!["1@100/0.01s/0".into()];
+            rig.add_cue("qa", qa);
+            let mut qb = Cue::new("qb", vec![]);
+            qb.commands = vec!["1@50/0.02s/0".into()];
+            rig.add_cue("qb", qb);
+            rig.exec("go qa");
+            rig.exec("go qb");
+        }
+
+        rig_seq.jump_to(0.015);
+        assert_eq!(rig_seq.dmx(1), 100);
+        rig_seq.jump_to(0.025);
+        assert_eq!(rig_seq.dmx(1), 50);
+
+        rig_one.jump_to(0.05);
+        assert_eq!(rig_one.dmx(1), rig_seq.dmx(1));
+
+        // Delayed activation drops superseded Releasing source in one jump_to
+        let mut rig_rel = TestRig::new();
+        let mut qrel = Cue::new("qrel", vec![]);
+        qrel.commands = vec!["1@100//0//2s".into()];
+        rig_rel.add_cue("qrel", qrel);
+        let mut qdel = Cue::new("qdel", vec![]);
+        qdel.commands = vec!["1@80/0.5s/0".into()];
+        rig_rel.add_cue("qdel", qdel);
+
+        rig_rel.exec("go qrel");
+        rig_rel.exec("stop qrel");
+        rig_rel.exec("go qdel");
+        rig_rel.jump_to(0.6);
+        assert_eq!(rig_rel.dmx(1), 80);
+    }
+
+    #[test]
+    fn test_a13_step_timers_no_drift_and_beat_only() {
+        // 1. 10 auto steps of length 1s with 30ms late wake-ups stay anchored at t0 + N*1s
+        let mut rig = TestRig::new();
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@100".into()];
+        rig.add_cue("q1", q1);
+        let mut q2 = Cue::new("q2", vec![]);
+        q2.commands = vec!["2@100".into()];
+        rig.add_cue("q2", q2);
+
+        rig.proc.cue_list_store.write().unwrap().lists.insert(
+            "s_sec".into(),
+            CueList {
+                name: "s_sec".into(),
+                release_on_advance: true,
+                loop_list: true,
+                cues: vec![
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: None,
+                        length: Some(EffectDuration::seconds(1.0)),
+                        ease_out: None,
+                        override_times: false,
+                        cue: "q1".into(),
+                    }),
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: None,
+                        length: Some(EffectDuration::seconds(1.0)),
+                        ease_out: None,
+                        override_times: false,
+                        cue: "q2".into(),
+                    }),
+                ],
+            },
+        );
+
+        rig.exec("go s_sec");
+        for step in 1..=10 {
+            rig.jump_to(step as f32 + 0.03);
+            assert_eq!(rig.proc.playback_manager.active_lists["s_sec"].step_index, step % 2);
+            let (dl, _) = rig.proc.next_deadline(rig.now, rig.beat, rig.bpm);
+            let expected_dl = rig.t0 + Duration::from_secs(step as u64 + 1);
+            let diff = dl.unwrap().duration_since(expected_dl);
+            assert!(diff <= Duration::from_millis(2), "Step {} drifted by {:?}", step, diff);
+        }
+
+        // 2. 8 auto steps of length 1b with tempo change halfway advance on whole beats only
+        let mut rig_b = TestRig::new();
+        let mut qa = Cue::new("qa", vec![]);
+        qa.commands = vec!["1@100".into()];
+        rig_b.add_cue("qa", qa);
+        let mut qb = Cue::new("qb", vec![]);
+        qb.commands = vec!["2@100".into()];
+        rig_b.add_cue("qb", qb);
+        rig_b.proc.cue_list_store.write().unwrap().lists.insert(
+            "s_beat".into(),
+            CueList {
+                name: "s_beat".into(),
+                release_on_advance: true,
+                loop_list: true,
+                cues: vec![
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: None,
+                        length: Some(EffectDuration::beats(1.0)),
+                        ease_out: None,
+                        override_times: false,
+                        cue: "qa".into(),
+                    }),
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: None,
+                        length: Some(EffectDuration::beats(1.0)),
+                        ease_out: None,
+                        override_times: false,
+                        cue: "qb".into(),
+                    }),
+                ],
+            },
+        );
+
+        rig_b.exec("go s_beat"); // beat 0 -> step 0
+        for (i, t) in [0.5f32, 1.0, 1.5, 2.0].iter().enumerate() {
+            rig_b.jump_to(*t); // beats 1, 2, 3, 4
+            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, (i + 1) % 2);
+        }
+
+        // Switch tempo from 120 BPM (0.5s/beat) to 60 BPM (1.0s/beat) at t=2.0 (beat 4)
+        rig_b.set_bpm(60.0);
+        rig_b.jump_to(2.5); // beat 4.5 -> must NOT advance on seconds fallback!
+        assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, 0);
+
+        for (beat_idx, t) in [(5usize, 3.0f32), (6, 4.0), (7, 5.0), (8, 6.0)] {
+            rig_b.jump_to(t - 0.1);
+            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, (beat_idx - 1) % 2);
+            rig_b.jump_to(t);
+            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, beat_idx % 2);
+        }
+    }
+
+    #[test]
+    fn test_n2_live_workspace_beat_deadlines_follow_tempo() {
+        let mut rig = TestRig::new();
+        rig.exec("1@100///4b/0");
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.step_to(1.0); // beat = 2.0
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.set_bpm(60.0);
+        rig.step_to(2.0); // beat = 3.0 -> must NOT release yet!
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.step_to(2.95); // beat = 3.95 -> still held
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.step_to(3.05); // beat = 4.05 -> released!
+        assert_eq!(rig.dmx(1), 0);
+    }
+
+    #[test]
+    fn test_n3_cue_list_step_length_serde_and_alias() {
+        let legacy_json = r#"{"cue":"q1","hold":"4b"}"#;
+        let step_cfg: CueListStepConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(step_cfg.length(), Some(EffectDuration::beats(4.0)));
+
+        let step = CueListStep {
+            ease_in: None,
+            length: Some(EffectDuration::beats(4.0)),
+            ease_out: None,
+            override_times: false,
+            cue: "q1".into(),
+        };
+        let encoded = serde_json::to_string(&step).unwrap();
+        assert!(encoded.contains("\"length\""));
+        assert!(!encoded.contains("\"hold\""));
+        let decoded: CueListStep = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.length, Some(EffectDuration::beats(4.0)));
+    }
+
+    #[test]
+    fn test_n4_delayed_ltp_seq_assigned_at_fire_time() {
+        let mut rig = TestRig::new();
+        let mut qa = Cue::new("qa", vec![]);
+        qa.commands = vec!["1@100/2s/0".into()];
+        rig.add_cue("qa", qa);
+        let mut qb = Cue::new("qb", vec![]);
+        qb.commands = vec!["1@50".into()];
+        rig.add_cue("qb", qb);
+
+        rig.exec("go qa");
+        rig.step_to(1.0);
+        rig.exec("go qb");
+        assert_eq!(rig.dmx(1), 50);
+
+        rig.step_to(2.05);
+        assert_eq!(rig.dmx(1), 100);
+    }
+
+    #[test]
+    fn test_n5_multiple_scheduled_and_cancel_rules() {
+        // Case 1: multiple scheduled activations for same cue coexist and do not overwrite
+        let mut rig1 = TestRig::new();
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@100".into()];
+        rig1.add_cue("q1", q1);
+        let mut q2 = Cue::new("q2", vec![]);
+        q2.commands = vec!["1@20".into()];
+        rig1.add_cue("q2", q2);
+
+        rig1.exec("go q1/10s///");
+        rig1.step_to(2.0);
+        rig1.exec("go q1/1s/1s"); // fires at t=3, eases in t=3..4
+        rig1.step_to(3.5);
+        assert!((rig1.ch(1) - 50.0).abs() < 3.0);
+        rig1.step_to(4.05);
+        assert_eq!(rig1.dmx(1), 100);
+        rig1.exec("go q2"); // overwrite with 20 at t=4.05
+        assert_eq!(rig1.dmx(1), 20);
+        rig1.step_to(10.05); // original 10s scheduled activation still fires!
+        assert_eq!(rig1.dmx(1), 100);
+
+        // Case 2: stop q1 cancels q1's scheduled entries
+        let mut rig2 = TestRig::new();
+        let mut q1b = Cue::new("q1", vec![]);
+        q1b.commands = vec!["1@100".into()];
+        rig2.add_cue("q1", q1b);
+        rig2.exec("go q1/10s///");
+        rig2.step_to(2.0);
+        rig2.exec("stop q1");
+        rig2.step_to(10.5);
+        assert_eq!(rig2.dmx(1), 0);
+
+        // Case 3: clear live cancels scheduled entries
+        let mut rig3 = TestRig::new();
+        let mut q1c = Cue::new("q1", vec![]);
+        q1c.commands = vec!["1@100".into()];
+        rig3.add_cue("q1", q1c);
+        rig3.exec("go q1/10s///");
+        rig3.step_to(2.0);
+        rig3.exec("clear live");
+        rig3.step_to(10.5);
+        assert_eq!(rig3.dmx(1), 0);
+
+        // Case 4: step length with release_on_advance=true cancels list's scheduled entries; tracking keeps them
+        let setup_n5_list = |release_on_advance: bool| {
+            let mut r = TestRig::new();
+            let mut s1c = Cue::new("s1c", vec![]);
+            s1c.commands = vec!["1@100/5s/0".into()];
+            r.add_cue("s1c", s1c);
+            let mut s2c = Cue::new("s2c", vec![]);
+            s2c.commands = vec!["2@50".into()];
+            r.add_cue("s2c", s2c);
+            r.proc.cue_list_store.write().unwrap().lists.insert(
+                "sn5".into(),
+                CueList {
+                    name: "sn5".into(),
+                    release_on_advance,
+                    loop_list: false,
+                    cues: vec![
+                        CueListStepConfig::Detailed(CueListStep {
+                            ease_in: None,
+                            length: Some(EffectDuration::seconds(2.0)),
+                            ease_out: None,
+                            override_times: false,
+                            cue: "s1c".into(),
+                        }),
+                        CueListStepConfig::Simple("s2c".into()),
+                    ],
+                },
+            );
+            r
+        };
+        let mut r_rel = setup_n5_list(true);
+        r_rel.exec("go sn5");
+        r_rel.step_to(6.0);
+        assert_eq!(r_rel.dmx(2), 50);
+        assert_eq!(r_rel.dmx(1), 0);
+
+        let mut r_trk = setup_n5_list(false);
+        r_trk.exec("go sn5");
+        r_trk.step_to(5.1);
+        assert_eq!(r_trk.dmx(2), 50);
+        assert_eq!(r_trk.dmx(1), 100);
+
+        // Case 5: clear cancels pgm scheduled; clear blind cancels blind scheduled
+        let mut rig5 = TestRig::new();
+        rig5.exec("1@100/5s/0");
+        rig5.step_to(2.0);
+        rig5.exec("clear");
+        rig5.step_to(5.5);
+        assert_eq!(rig5.dmx(1), 0);
+
+        rig5.exec("1@100/5s/0?");
+        rig5.exec("clear blind");
+        rig5.exec("swap");
+        rig5.step_to(12.0);
+        assert_eq!(rig5.dmx(1), 0);
+    }
+
+    #[test]
+    fn test_a14_swap_workspaces_swaps_cue_params() {
+        let mut rig = TestRig::new();
+        let mut qa = Cue::new("qa", vec![]);
+        qa.commands = vec!["1@100".into(), "2@100".into()];
+        rig.add_cue("qa", qa);
+
+        rig.exec("add qa?");
+        rig.exec("swap");
+        assert_eq!(rig.dmx(1), 100);
+        assert_eq!(rig.dmx(2), 100);
+
+        rig.exec("sub qa");
+        assert_eq!(rig.dmx(1), 0);
+        assert_eq!(rig.dmx(2), 0);
+    }
+
+    #[test]
+    fn test_a15_invalid_cue_command_keeps_valid_ones() {
+        let mut cue = Cue::new("qa15", vec![]);
+        cue.commands = vec![
+            "1@100".into(),
+            "not_a_valid_command_$$$".into(),
+            "2@50".into(),
+        ];
+        cue.parse_raw_commands_with_id("qa15");
+        assert_eq!(cue.parsed_commands.len(), 2);
+    }
+
+    #[test]
+    fn test_b4_raw_channel_on_fixture_addr_eases_fixture_cmd_snaps() {
+        let mut rig = TestRig::new();
+        rig.exec("f1@255");
+        rig.exec("f1@red/2s");
+        // Fixture colour param snaps immediately (does NOT ease)
+        assert_eq!(rig.dmx(3), 0);
+        assert!((rig.f1_param("Blue") - 0.0).abs() < 1e-2);
+
+        // Raw channel command on F1's Blue address (3) DOES ease, leaving F1.Blue untouched!
+        rig.exec("3@255/2s");
+        rig.step_to(1.0);
+        assert!((rig.dmx(3) as i32 - 127).abs() <= 4, "B4 F1 raw DMX got {}", rig.dmx(3));
+        rig.step_to(2.05);
+        assert_eq!(rig.dmx(3), 255);
+        assert!((rig.f1_param("Blue") - 0.0).abs() < 1e-2);
+
+        // Also raw channel command on physical-dimmer F3's Green address (106, 0 under f3@red) eases to 255
+        rig.exec("f3@red");
+        rig.exec("106@255/2s");
+        rig.step_to(3.05);
+        assert!((rig.dmx(106) as i32 - 127).abs() <= 4, "B4 F3 raw DMX got {}", rig.dmx(106));
+        rig.step_to(4.1);
+        assert_eq!(rig.dmx(106), 255);
+    }
+
+    #[test]
+    fn test_b5_add_cue_timing_in_file_and_cli_persistence() {
+        let mut rig = TestRig::new();
+        let mut qa = Cue::new("qa", vec![]);
+        qa.override_times = false;
+        qa.commands = vec!["1@100".into(), "2@100/1s".into()];
+        rig.add_cue("qa", qa);
+
+        let mut qouter = Cue::new("qouter", vec![]);
+        qouter.commands = vec!["add qa/5s".into()];
+        rig.add_cue("qouter", qouter);
+
+        rig.exec("go qouter");
+        rig.step_to(0.5);
+        assert!((rig.ch(2) - 50.0).abs() < 2.0);
+        assert!((rig.ch(1) - 10.0).abs() < 2.0);
+        rig.step_to(2.5);
+        assert!((rig.ch(1) - 50.0).abs() < 2.0);
+
+        // CLI add qA/2s/5s//2s + save preserves timing, and resolves qa dynamically
+        let mut rig2 = TestRig::new();
+        let mut qa2 = Cue::new("qa", vec![]);
+        qa2.override_times = false;
+        qa2.commands = vec!["1@100".into()];
+        rig2.add_cue("qa", qa2);
+
+        rig2.exec("add qa/2s/5s//2s");
+        rig2.proc.handle(
+            vec![SystemCommand::SaveProgrammer {
+                name: "B5".into(),
+                id: Some("q_b5".into()),
+            }],
+            rig2.now,
+            rig2.beat,
+            rig2.bpm,
+        );
+        let saved_b5 = rig2.proc.cue_store.read().unwrap().cues["q_b5"].clone();
+        assert!(saved_b5.commands.contains(&"add qa/2s/5s//2s".to_string()));
+
+        // Edit qa after saving q_b5; activating q_b5 uses qa's new contents
+        let mut qa_edited = Cue::new("qa", vec![]);
+        qa_edited.override_times = false;
+        qa_edited.commands = vec!["1@50".into()];
+        rig2.add_cue("qa", qa_edited);
+        rig2.exec("clear");
+        rig2.exec("go q_b5");
+        rig2.step_to(7.5);
+        assert_eq!(rig2.dmx(1), 50);
+    }
+
+    #[test]
+    fn test_l1_cue_parsing_uses_saved_effects() {
+        let mut init_state = crate::input::parser::ParserState::default();
+        let cmds = crate::input::parser::parse_command(
+            "1@fx(cycle,0,255,1b)",
+            &mut init_state,
+            &mut |p, n| format!("{}{}", p, n),
+        )
+        .unwrap()
+        .unwrap();
+        let spec = match cmds.into_iter().next().unwrap().cmd {
+            Command::StartEffect { spec, .. } => spec,
+            other => panic!("Expected StartEffect, got {:?}", other),
+        };
+        let fx_name = "_test_fx_l1";
+        let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = crate::input::parser::PARSER_STATE.lock().unwrap();
+            st.saved_effects.insert(fx_name.to_string(), spec);
+        }
+        let mut cue = Cue::new("ql1", vec![]);
+        cue.commands = vec![format!("f1@{}", fx_name)];
+        cue.parse_raw_commands_with_id("ql1");
+        {
+            let mut st = crate::input::parser::PARSER_STATE.lock().unwrap();
+            st.saved_effects.remove(fx_name);
+        }
+        assert_eq!(cue.parsed_commands.len(), 1);
+        assert!(matches!(cue.parsed_commands[0].cmd, Command::StartEffect { .. }));
+    }
+
+    #[test]
+    fn test_l2_set_tempo_updates_timer() {
+        let timer = Arc::new(RwLock::new(Timer::default()));
+        let mut rig = TestRig::new_with_timing(Some(timer.clone()));
+        let q_tempo = Cue::new_untimed("q_tempo", vec![Command::SetTempo { bpm: 142.0 }]);
+        rig.proc.cue_store.write().unwrap().cues.insert("q_tempo".into(), q_tempo);
+        rig.exec("go q_tempo");
+        assert!((timer.read().unwrap().change_beats_per_minute - 142.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_k1_to_k5_confirmed_behaviours() {
+        // K1 (revised): Non-easeable release snaps at END of Releasing (t=4s, not t=1s)
+        let mut rig1 = TestRig::new();
+        rig1.exec("f1@255");
+        rig1.exec("f1@red///1s/3s");
+        rig1.step_to(0.5);
+        assert_eq!(rig1.dmx(3), 0);
+        rig1.step_to(3.5);
+        assert_eq!(rig1.dmx(3), 0, "K1 must remain Red throughout Releasing out=3s");
+        rig1.step_to(4.05);
+        assert_eq!(rig1.dmx(3), 255, "K1 must snap to default at end of Releasing (t=4s)");
+
+        // K2: Release snaps immediately while same-or-higher-priority source is Active
+        let mut rig2 = TestRig::new();
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@100".into()];
+        rig2.add_cue("q1", q1);
+        let mut q2 = Cue::new("q2", vec![]);
+        q2.commands = vec!["1@20//0//2s".into()];
+        rig2.add_cue("q2", q2);
+        rig2.exec("go q1");
+        rig2.exec("go q2");
+        assert_eq!(rig2.dmx(1), 20);
+        rig2.exec("stop q2");
+        assert_eq!(rig2.dmx(1), 100);
+
+        // K3: PB Flash is instant
+        let pb = crate::param::playback::Playback::new(
+            "_test_pb_k3".into(),
+            None,
+            0.0,
+            255.0,
+            50,
+            Some(crate::param::playback::PlayCommand::Stop),
+            Some(crate::param::playback::PlayCommand::Go),
+            None,
+            None,
+        );
+        pb.set_level(80.0);
+        assert!((pb.level() - 80.0).abs() < 1e-3);
+        pb.handle_flash(true);
+        assert!((pb.level() - 255.0).abs() < 1e-3);
+        pb.handle_flash(false);
+        assert!((pb.level() - 80.0).abs() < 1e-3);
+
+        // K4: Step length cuts nested hold when release_on_advance=true; tracking keeps it
+        let setup_k4 = |release_on_advance: bool| {
+            let mut r = TestRig::new();
+            let mut a = Cue::new("ka", vec![]);
+            a.commands = vec!["1@100///10s/0".into()];
+            r.add_cue("ka", a);
+            let mut b = Cue::new("kb", vec![]);
+            b.commands = vec!["2@50".into()];
+            r.add_cue("kb", b);
+            r.proc.cue_list_store.write().unwrap().lists.insert(
+                "sk4".into(),
+                CueList {
+                    name: "sk4".into(),
+                    release_on_advance,
+                    loop_list: false,
+                    cues: vec![
+                        CueListStepConfig::Detailed(CueListStep {
+                            ease_in: None,
+                            length: Some(EffectDuration::seconds(2.0)),
+                            ease_out: None,
+                            override_times: false,
+                            cue: "ka".into(),
+                        }),
+                        CueListStepConfig::Simple("kb".into()),
+                    ],
+                },
+            );
+            r
+        };
+        let mut r_rel = setup_k4(true);
+        r_rel.exec("go sk4");
+        r_rel.step_to(1.5);
+        assert_eq!(r_rel.dmx(1), 100);
+        r_rel.step_to(2.05);
+        assert_eq!(r_rel.dmx(1), 0);
+        assert_eq!(r_rel.dmx(2), 50);
+
+        let mut r_trk = setup_k4(false);
+        r_trk.exec("go sk4");
+        r_trk.step_to(2.05);
+        assert_eq!(r_trk.dmx(1), 100);
+        assert_eq!(r_trk.dmx(2), 50);
+        r_trk.step_to(9.5);
+        assert_eq!(r_trk.dmx(1), 100);
+        r_trk.step_to(10.05);
+        assert_eq!(r_trk.dmx(1), 0);
+
+        // K5: Re-firing an active cue takes over by LTP with no dip
+        let mut rig5 = TestRig::new();
+        let mut qa5 = Cue::new("qa", vec![]);
+        qa5.commands = vec!["1@100///5s/0".into()];
+        rig5.add_cue("qa", qa5);
+        rig5.exec("go qa");
+        rig5.step_to(3.0);
+        assert_eq!(rig5.dmx(1), 100);
+        rig5.exec("go qa");
+        for s in 61..=158 {
+            rig5.step_to(s as f32 * 0.05);
+            assert_eq!(rig5.dmx(1), 100, "K5 must stay 100 without dip until t=8");
+        }
+        rig5.step_to(8.05);
+        assert_eq!(rig5.dmx(1), 0);
+    }
+
+    #[test]
+    fn test_b005_timed_effect_delay_hold_release() {
+        // 1. go q301/10s/2s/3s/4s -> delayed 0..10s, active during in(2s)+hold(3s)+out(4s) = 10..19s, stops at 19s
+        let mut rig = TestRig::new();
+        let mut q301 = Cue::new("List test step 1", vec![]);
+        q301.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        rig.add_cue("q301", q301);
+
+        rig.exec("go q301/10s/2s/3s/4s");
+        for s in 1..=198 {
+            rig.step_to(s as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 0, "B005 effect must stay dark during 10s delay");
+        }
+        let mut min_v = u8::MAX;
+        let mut max_v = 0u8;
+        for s in 202..=378 {
+            rig.step_to(s as f32 * 0.05);
+            let v = rig.dmx(1);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        assert!(min_v < 50 && max_v > 200, "B005 effect must cycle during 10..19s ({}..={})", min_v, max_v);
+        for s in 382..=410 {
+            rig.step_to(s as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 0, "B005 effect must stop after out completes at t=19s");
+        }
+
+        // 2. stop q301 while delayed cancels the scheduled effect
+        let mut rig2 = TestRig::new();
+        let mut q301b = Cue::new("q301", vec![]);
+        q301b.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        rig2.add_cue("q301", q301b);
+        rig2.exec("go q301/10s/2s/3s/4s");
+        rig2.step_to(5.0);
+        rig2.exec("stop q301");
+        for s in 101..=240 {
+            rig2.step_to(s as f32 * 0.05);
+            assert_eq!(rig2.dmx(1), 0);
+        }
+
+        // 3. overlapping scheduled go q301/10s/// + go q301/1s/0/1s/0 at t=2s
+        let mut rig3 = TestRig::new();
+        let mut q301c = Cue::new("q301", vec![]);
+        q301c.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        rig3.add_cue("q301", q301c);
+        rig3.exec("go q301/10s///");
+        rig3.step_to(2.0);
+        rig3.exec("go q301/1s/0/1s/0");
+        rig3.step_to(2.9);
+        assert_eq!(rig3.dmx(1), 0);
+        let mut min_mid = u8::MAX;
+        let mut max_mid = 0u8;
+        for s in 61..=79 {
+            rig3.step_to(s as f32 * 0.05);
+            min_mid = min_mid.min(rig3.dmx(1));
+            max_mid = max_mid.max(rig3.dmx(1));
+        }
+        assert!(min_mid < 50 && max_mid > 200);
+        rig3.step_to(4.1);
+        assert_eq!(rig3.dmx(1), 0);
+        rig3.step_to(9.9);
+        assert_eq!(rig3.dmx(1), 0);
+        let mut min_late = u8::MAX;
+        let mut max_late = 0u8;
+        for s in 201..=220 {
+            rig3.step_to(s as f32 * 0.05);
+            min_late = min_late.min(rig3.dmx(1));
+            max_late = max_late.max(rig3.dmx(1));
+        }
+        assert!(min_late < 50 && max_late > 200);
+
+        // 4. beat deadline go q301/4b/0/2b/0 with tempo change 120 -> 60 BPM at t=1s
+        // Runs at beat 4 (t=3s) .. beat 6 (t=5s)
+        let mut rig4 = TestRig::new();
+        let mut q301d = Cue::new("q301", vec![]);
+        q301d.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        rig4.add_cue("q301", q301d);
+        rig4.exec("go q301/4b/0/2b/0");
+        rig4.step_to(1.0); // beat 2
+        assert_eq!(rig4.dmx(1), 0);
+        rig4.set_bpm(60.0);
+        rig4.step_to(2.95); // beat 3.95 -> still dark
+        assert_eq!(rig4.dmx(1), 0);
+        let mut min_b = u8::MAX;
+        let mut max_b = 0u8;
+        for s in 61..=99 {
+            rig4.step_to(s as f32 * 0.05); // t=3.05..4.95 -> beats 4.05..5.95
+            min_b = min_b.min(rig4.dmx(1));
+            max_b = max_b.max(rig4.dmx(1));
+        }
+        assert!(min_b < 50 && max_b > 200);
+        rig4.step_to(5.05); // beat 6.05 -> stopped!
+        assert_eq!(rig4.dmx(1), 0);
+    }
+
+    #[test]
+    fn test_b006_go_list_delay_and_length() {
+        let make_s3 = |step1_len_beats: f32| {
+            let mut rig = TestRig::new();
+            let mut q301 = Cue::new("List test step 1", vec![]);
+            q301.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+            rig.add_cue("q301", q301);
+            let mut q302 = Cue::new("List test step 2", vec![]);
+            q302.commands = vec!["f2@red".into(), "f2@full".into()];
+            rig.add_cue("q302", q302);
+            rig.proc.cue_list_store.write().unwrap().lists.insert(
+                "s3".into(),
+                CueList {
+                    name: "Step test".into(),
+                    release_on_advance: true,
+                    loop_list: true,
+                    cues: vec![
+                        CueListStepConfig::Detailed(CueListStep {
+                            ease_in: Some(EffectDuration::beats(1.0)),
+                            length: Some(EffectDuration::beats(4.0)),
+                            ease_out: None,
+                            override_times: false,
+                            cue: "q301".into(),
+                        }),
+                        CueListStepConfig::Detailed(CueListStep {
+                            ease_in: Some(EffectDuration::beats(1.0)),
+                            length: Some(EffectDuration::beats(step1_len_beats)),
+                            ease_out: Some(EffectDuration::beats(1.0)),
+                            override_times: false,
+                            cue: "q302".into(),
+                        }),
+                    ],
+                },
+            );
+            rig
+        };
+
+        // 1. Exact s3 config (`go s3/5s/4s/3s/2s`): dark for 5s, step 0 runs t=5..8s (F1 cycling, F2 dark),
+        // auto-advances to step 1 at t=8s (F2 fades to Red), then loops back to step 0 at t=10s fading Red->0 over 1b.
+        let mut rig = make_s3(4.0);
+        rig.exec("go s3/5s/4s/3s/2s");
+        for s in 1..=99 {
+            rig.step_to(s as f32 * 0.05);
+            assert_eq!(rig.dmx(1), 0, "F1 must stay dark during 5s delay");
+            assert_eq!(rig.dmx(4), 0, "F2 must stay dark during 5s delay");
+        }
+        let mut min_f1 = u8::MAX;
+        let mut max_f1 = 0u8;
+        for s in 101..=159 {
+            rig.step_to(s as f32 * 0.05); // t = 5.05..7.95s
+            assert_eq!(rig.dmx(4), 0, "F2 must still be dark during step 0");
+            min_f1 = min_f1.min(rig.dmx(1));
+            max_f1 = max_f1.max(rig.dmx(1));
+        }
+        assert!(min_f1 < 50 && max_f1 > 200, "Step 0 (q301) should cycle at t=5..8s");
+        rig.step_to(8.55); // step 1 q302 eased in over 1b (0.5s)
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
+        rig.step_to(10.55); // looped back to step 0, q302 released
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+
+        // 2. With longer step 1 (`length: 6b` = 3s at 120 BPM), verify step 0's `out=2s` finishes at t=10s while step 1 holds!
+        let mut rig_out = make_s3(6.0);
+        rig_out.exec("go s3/5s/4s/3s/2s");
+        rig_out.step_to(9.9);
+        assert_eq!([rig_out.dmx(4), rig_out.dmx(5), rig_out.dmx(6)], [255, 0, 0]);
+        for s in 201..=218 {
+            rig_out.step_to(s as f32 * 0.05); // t = 10.05..10.90s
+            assert_eq!(rig_out.dmx(1), 0, "Step 0 release out=2s must end at t=10s");
+        }
+
+        // 3. `stop s3` during 5s delay cancels pending start
+        let mut rig_stop = make_s3(4.0);
+        rig_stop.exec("go s3/5s/4s/3s/2s");
+        rig_stop.step_to(2.0);
+        rig_stop.exec("stop s3");
+        for s in 41..=220 {
+            rig_stop.step_to(s as f32 * 0.05);
+            assert_eq!(rig_stop.dmx(1), 0);
+            assert_eq!(rig_stop.dmx(4), 0);
+        }
+
+        // 4. `next s3/5s` onto Step 1 (`q302`) eases F2 dimmer 0 -> 255 over 5s!
+        let mut rig_next = make_s3(20.0);
+        rig_next.exec("go s3");
+        rig_next.exec("next s3/5s");
+        rig_next.step_to(2.5);
+        assert!(
+            (rig_next.dmx(4) as i32 - 127).abs() <= 6 && rig_next.dmx(5) == 0 && rig_next.dmx(6) == 0,
+            "next s3/5s onto q302 should ease Red at t=2.5s, got {:?}",
+            [rig_next.dmx(4), rig_next.dmx(5), rig_next.dmx(6)]
+        );
+        rig_next.step_to(5.05);
+        assert_eq!([rig_next.dmx(4), rig_next.dmx(5), rig_next.dmx(6)], [255, 0, 0]);
     }
 }

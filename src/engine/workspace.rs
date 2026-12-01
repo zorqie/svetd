@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::command::{Envelope, Hold, TimedCommand, TimingSpec};
-use crate::engine::fx::{Easing, EffectDuration, ParamId, ParamRegistry};
+use crate::engine::fx::{Easing, EffectDuration, ParamId, ParamRef};
 use crate::param::FloatParam;
+use crate::store::cue_store::CueStore;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,10 +20,152 @@ pub enum Origin {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrcState {
-    Delayed,
     Activating,
     Active,
     Releasing,
+}
+
+/// Deadline in either wall-clock time (`Seconds`) or musical beat position (`Beats`).
+/// N2: Beat deadlines follow the live global tempo instead of being frozen in seconds at schedule time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Deadline {
+    AtTime(Instant),
+    AtBeat(f32),
+}
+
+impl Deadline {
+    pub fn from_duration(
+        dur: &EffectDuration,
+        now: Instant,
+        current_beat: f32,
+    ) -> Option<Deadline> {
+        match dur {
+            EffectDuration::Seconds(ParamRef::Literal(s)) if *s > 0.0 => {
+                Some(Deadline::AtTime(now + Duration::from_secs_f32(*s)))
+            }
+            EffectDuration::Beats(ParamRef::Literal(b)) if *b > 0.0 => {
+                Some(Deadline::AtBeat(current_beat + *b))
+            }
+            _ => None,
+        }
+    }
+
+    /// Chain a subsequent phase duration from a preceding scheduled deadline so there is zero drift
+    /// across phase transitions (`Delayed -> Activating -> Active -> Releasing`).
+    pub fn advance_from(
+        prev: Option<Deadline>,
+        dur: &EffectDuration,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> Option<Deadline> {
+        let Some(prev_dl) = prev else {
+            return Self::from_duration(dur, now, current_beat);
+        };
+        match (prev_dl, dur) {
+            (Deadline::AtTime(t), EffectDuration::Seconds(ParamRef::Literal(s))) if *s > 0.0 => {
+                Some(Deadline::AtTime(t + Duration::from_secs_f32(*s)))
+            }
+            (Deadline::AtBeat(b), EffectDuration::Beats(ParamRef::Literal(db))) if *db > 0.0 => {
+                Some(Deadline::AtBeat(b + *db))
+            }
+            (Deadline::AtBeat(b), EffectDuration::Seconds(ParamRef::Literal(s))) if *s > 0.0 => {
+                let overshoot_beats = (current_beat - b).max(0.0);
+                let overshoot_secs = if bpm > 0.0 {
+                    overshoot_beats * (60.0 / bpm)
+                } else {
+                    0.0
+                };
+                let ref_now = now
+                    .checked_sub(Duration::from_secs_f32(overshoot_secs))
+                    .unwrap_or(now);
+                Some(Deadline::AtTime(ref_now + Duration::from_secs_f32(*s)))
+            }
+            (Deadline::AtTime(t), EffectDuration::Beats(ParamRef::Literal(db))) if *db > 0.0 => {
+                let overshoot_secs = now
+                    .checked_duration_since(t)
+                    .unwrap_or_default()
+                    .as_secs_f32();
+                let ref_beat = current_beat - overshoot_secs * (bpm / 60.0);
+                Some(Deadline::AtBeat(ref_beat + *db))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_due(&self, now: Instant, current_beat: f32) -> bool {
+        match self {
+            Deadline::AtTime(t) => now >= *t,
+            Deadline::AtBeat(b) => current_beat >= *b - 1e-5,
+        }
+    }
+
+    pub fn is_beat(&self) -> bool {
+        matches!(self, Deadline::AtBeat(_))
+    }
+
+    /// Signed seconds relative to `(now, current_beat)` for deterministic ordering across past & future deadlines.
+    pub fn secs_from_now(&self, now: Instant, current_beat: f32, bpm: f32) -> f64 {
+        match self {
+            Deadline::AtTime(t) => {
+                if *t >= now {
+                    t.duration_since(now).as_secs_f64()
+                } else {
+                    -now.duration_since(*t).as_secs_f64()
+                }
+            }
+            Deadline::AtBeat(b) => {
+                if bpm > 0.0 {
+                    ((*b - current_beat) as f64) * 60.0 / (bpm as f64)
+                } else if *b <= current_beat + 1e-5 {
+                    0.0
+                } else {
+                    1e9
+                }
+            }
+        }
+    }
+
+    /// Convert to `(event_now, event_beat)` for timestamping a transition at the deadline's exact time.
+    pub fn to_instant_and_beat(&self, now: Instant, current_beat: f32, bpm: f32) -> (Instant, f32) {
+        match self {
+            Deadline::AtTime(t) => {
+                let event_t = (*t).min(now);
+                let dt = now
+                    .checked_duration_since(event_t)
+                    .unwrap_or_default()
+                    .as_secs_f32();
+                let event_beat = current_beat - dt * (bpm / 60.0);
+                (event_t, event_beat)
+            }
+            Deadline::AtBeat(b) => {
+                let overshoot_beats = (current_beat - *b).max(0.0);
+                let overshoot_secs = if bpm > 0.0 {
+                    overshoot_beats * (60.0 / bpm)
+                } else {
+                    0.0
+                };
+                let event_t = now
+                    .checked_sub(Duration::from_secs_f32(overshoot_secs))
+                    .unwrap_or(now);
+                (event_t, *b)
+            }
+        }
+    }
+
+    pub fn wake_instant(&self, now: Instant, current_beat: f32, bpm: f32) -> Option<Instant> {
+        match self {
+            Deadline::AtTime(t) => Some(*t),
+            Deadline::AtBeat(b) => {
+                if bpm > 0.0 {
+                    let rem = (*b - current_beat).max(0.0);
+                    Some(now + Duration::from_secs_f32(rem * 60.0 / bpm))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,18 +175,57 @@ pub struct SourceEntry {
     pub seq: u64,
     pub state: SrcState,
     pub env: Envelope,
-    pub deadline: Option<Instant>,
+    pub deadline: Option<Deadline>,
+}
+
+/// N5: A delayed activation waiting for its `fire_at` deadline. Treated as Inactive until fired.
+#[derive(Debug, Clone)]
+pub struct ScheduledEntry {
+    pub origin: Origin,
+    pub priority: u8,
+    pub value: f32,
+    pub env: Envelope,
+    pub fire_at: Deadline,
+    pub schedule_seq: u64,
 }
 
 /// Visual transition emitted by `LiveWorkspace` when the winning value on a parameter changes.
-#[derive(Debug, Clone, PartialEq)]
+/// A7 / A9: `from` is NOT stored here; `CommandProcessor` captures slot-0 `from` under the EffectEngine lock.
+#[derive(Debug, Clone)]
 pub struct Transition {
     pub pid: ParamId,
-    pub from: f32,
+    pub param: Arc<FloatParam>,
     pub to: f32,
     pub duration: EffectDuration,
     pub easing: Easing,
     pub owner: Origin,
+    pub is_release: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceUpdate {
+    pub transitions: Vec<Transition>,
+    pub removed_sources: Vec<(ParamId, Origin)>,
+}
+
+impl WorkspaceUpdate {
+    pub fn extend(&mut self, other: WorkspaceUpdate) {
+        self.transitions.extend(other.transitions);
+        self.removed_sources.extend(other.removed_sources);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelScheduled {
+    None,
+    MatchingOrigins,
+    All,
+}
+
+#[derive(Clone, Copy)]
+enum DueKind {
+    Scheduled(usize),
+    Live(SrcState),
 }
 
 pub struct ParameterState {
@@ -51,6 +233,7 @@ pub struct ParameterState {
     pub pid: ParamId,
     pub easeable: bool,
     pub active_sources: HashMap<Origin, SourceEntry>,
+    pub scheduled: Vec<ScheduledEntry>,
 }
 
 impl ParameterState {
@@ -72,12 +255,14 @@ impl ParameterState {
                 deadline: None,
             },
         );
-        param.store(default_val);
+        // A1: Do not stamp `last_updated` when seeding defaults so raw channels at 0 stay at timestamp 0.
+        param.store_without_timestamp(default_val);
         Self {
             param,
             pid,
             easeable,
             active_sources,
+            scheduled: Vec::new(),
         }
     }
 
@@ -91,19 +276,6 @@ impl ParameterState {
             .expect("Origin::Default is always present and Active")
     }
 
-    fn effective_easing(&self, requested: Easing) -> Easing {
-        if self.easeable {
-            requested
-        } else {
-            Easing::Step
-        }
-    }
-
-    fn duration_to_std(dur: &EffectDuration, registry: &ParamRegistry, bpm: f32) -> Duration {
-        let secs = dur.resolve_secs(registry, bpm).max(0.0);
-        Duration::from_secs_f32(secs)
-    }
-
     pub fn activate(
         &mut self,
         origin: Origin,
@@ -112,23 +284,65 @@ impl ParameterState {
         env: Envelope,
         seq: u64,
         now: Instant,
-        registry: &ParamRegistry,
+        current_beat: f32,
         bpm: f32,
-    ) -> Option<Transition> {
-        let prev_winner_val = self.current_winner().1.value;
-        let from_val = self.param.load();
+    ) -> WorkspaceUpdate {
+        if let Some(fire_at) = Deadline::from_duration(&env.delay, now, current_beat) {
+            // N5: Keep as Inactive scheduled entry; do not touch live `active_sources`.
+            self.scheduled.push(ScheduledEntry {
+                origin,
+                priority,
+                value,
+                env,
+                fire_at,
+                schedule_seq: seq,
+            });
+            return WorkspaceUpdate::default();
+        }
 
-        let delay_dur = Self::duration_to_std(&env.delay, registry, bpm);
-        let in_dur = Self::duration_to_std(&env.ease_in, registry, bpm);
+        self.activate_now(
+            origin,
+            priority,
+            value,
+            env,
+            seq,
+            None,
+            now,
+            current_beat,
+            bpm,
+        )
+    }
 
-        let (state, deadline) = if !delay_dur.is_zero() {
-            (SrcState::Delayed, Some(now + delay_dur))
-        } else if !in_dur.is_zero() {
-            (SrcState::Activating, Some(now + in_dur))
+    fn activate_now(
+        &mut self,
+        origin: Origin,
+        priority: u8,
+        value: f32,
+        env: Envelope,
+        seq: u64,
+        ref_dl: Option<Deadline>,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> WorkspaceUpdate {
+        let mut update = WorkspaceUpdate::default();
+        let prev_win_orig = self.current_winner().0.clone();
+
+        let (state, deadline) = if !env.ease_in.is_zero() {
+            (
+                SrcState::Activating,
+                Deadline::advance_from(ref_dl, &env.ease_in, now, current_beat, bpm),
+            )
         } else {
             let hold_deadline = match &env.hold {
                 Hold::UntilRelease => None,
-                Hold::For(h) => Some(now + Self::duration_to_std(h, registry, bpm)),
+                Hold::For(h) => {
+                    if h.is_zero() {
+                        Some(ref_dl.unwrap_or(Deadline::AtTime(now)))
+                    } else {
+                        Deadline::advance_from(ref_dl, h, now, current_beat, bpm)
+                    }
+                }
             };
             (SrcState::Active, hold_deadline)
         };
@@ -145,278 +359,368 @@ impl ParameterState {
             },
         );
 
-        // If any other source was Releasing and the new winner has priority >= its priority,
-        // discard that Releasing source (Case A).
+        // Find new winner after insertion
         let (win_origin, win_entry) = self.current_winner();
         let win_origin = win_origin.clone();
         let win_prio = win_entry.priority;
         let win_val = win_entry.value;
 
+        // Discard any other `Releasing` source whose priority is <= the new winner's priority (Case A)
+        let mut dropped = Vec::new();
         self.active_sources.retain(|orig, src| {
             if src.state == SrcState::Releasing && orig != &origin && win_prio >= src.priority {
+                dropped.push(orig.clone());
                 false
             } else {
                 true
             }
         });
-
-        if state == SrcState::Delayed {
-            return None;
+        for orig in dropped {
+            update.removed_sources.push((self.pid, orig));
         }
 
-        // Did `origin` become the winner?
+        // Emit transition if `origin` is the winner (or if we replaced a previous winner of another origin).
+        // O1(b): Always schedule the Transition when `win_origin == origin`, even if target equals current output.
         if win_origin == origin {
-            if !self.easeable && !in_dur.is_zero() {
-                // Non-easeable param snaps to target immediately on start of Activating
-                self.param.store(win_val);
-                return Some(Transition {
-                    pid: self.pid,
-                    from: win_val,
-                    to: win_val,
-                    duration: EffectDuration::zero(),
-                    easing: Easing::Step,
-                    owner: origin,
-                });
-            }
-
-            self.param.store(win_val);
-            let dur = if in_dur.is_zero() {
-                EffectDuration::zero()
+            let (dur, easing) = if !self.easeable || env.ease_in.is_zero() {
+                (EffectDuration::zero(), Easing::Step)
             } else {
-                env.ease_in
+                (env.ease_in, env.easing)
             };
-            Some(Transition {
+            update.transitions.push(Transition {
                 pid: self.pid,
-                from: from_val,
+                param: self.param.clone(),
                 to: win_val,
                 duration: dur,
-                easing: self.effective_easing(env.easing),
+                easing,
                 owner: origin,
-            })
-        } else if (win_val - prev_winner_val).abs() > f32::EPSILON {
-            self.param.store(win_val);
-            None
-        } else {
-            None
-        }
-    }
-
-    pub fn release(
-        &mut self,
-        origin: &Origin,
-        release_override: &TimingSpec,
-        now: Instant,
-        registry: &ParamRegistry,
-        bpm: f32,
-    ) -> Option<Transition> {
-        if origin == &Origin::Default {
-            return None;
-        }
-        if !self.active_sources.contains_key(origin) {
-            return None;
-        }
-
-        // If `release_override.hold` is Some(Hold::For(d)), delay the release by setting
-        // the source to Active with deadline = now + d (and applying any ease_out override).
-        if let Some(Hold::For(ref hold_dur)) = release_override.hold {
-            let hold_std = Self::duration_to_std(hold_dur, registry, bpm);
-            if !hold_std.is_zero() {
-                if let Some(src) = self.active_sources.get_mut(origin) {
-                    if let Some(ref out_ov) = release_override.ease_out {
-                        src.env.ease_out = out_ov.clone();
-                    }
-                    src.state = SrcState::Active;
-                    src.deadline = Some(now + hold_std);
-                }
-                return None;
-            }
-        }
-
-        self.begin_release(origin, release_override.ease_out.clone(), now, registry, bpm)
-    }
-
-    fn begin_release(
-        &mut self,
-        origin: &Origin,
-        out_override: Option<EffectDuration>,
-        now: Instant,
-        registry: &ParamRegistry,
-        bpm: f32,
-    ) -> Option<Transition> {
-        let was_winner = self.current_winner().0 == origin;
-        let from_val = self.param.load();
-
-        let src = self.active_sources.get(origin)?.clone();
-
-        // If it was still Delayed and never even activated, just remove it
-        if src.state == SrcState::Delayed {
-            self.active_sources.remove(origin);
-            return None;
-        }
-
-        let out_eff = out_override.unwrap_or_else(|| src.env.ease_out.clone());
-        let out_std = Self::duration_to_std(&out_eff, registry, bpm);
-
-        // Remove or mark Releasing so we can inspect the remaining winner
-        self.active_sources.remove(origin);
-        let (_, next_winner) = self.current_winner();
-        let next_prio = next_winner.priority;
-        let next_val = next_winner.value;
-
-        // Case A: another active source has priority >= ours (or we weren't the winner) -> silent release
-        if !was_winner || next_prio >= src.priority || out_std.is_zero() {
-            self.param.store(next_val);
-            return if was_winner {
-                Some(Transition {
-                    pid: self.pid,
-                    from: next_val,
-                    to: next_val,
-                    duration: EffectDuration::zero(),
-                    easing: Easing::Step,
-                    owner: origin.clone(),
-                })
-            } else {
-                None
-            };
-        }
-
-        if !self.easeable {
-            // Non-easeable parameter with ease_out > 0:
-            // Snap out of the value (wait or snap immediately per Step easing).
-            // "If we have f1@red/2s/3s/4s/5s it should snap to red after 2s, hold for ease_in + hold, snap out of red after"
-            self.param.store(next_val);
-            return Some(Transition {
+                is_release: false,
+            });
+        } else if prev_win_orig == origin {
+            // Rare case: `origin` used to be winning, and a re-activation lowered its priority below someone else.
+            update.transitions.push(Transition {
                 pid: self.pid,
-                from: next_val,
-                to: next_val,
+                param: self.param.clone(),
+                to: win_val,
                 duration: EffectDuration::zero(),
                 easing: Easing::Step,
-                owner: origin.clone(),
+                owner: win_origin,
+                is_release: false,
             });
         }
 
-        // Case B / C: ease out from current output toward `next_val` over `out_eff`
-        self.param.store(next_val);
-        self.active_sources.insert(
-            origin.clone(),
-            SourceEntry {
-                priority: src.priority,
-                value: src.value,
-                seq: src.seq,
-                state: SrcState::Releasing,
-                env: Envelope {
-                    ease_out: out_eff.clone(),
-                    ..src.env
-                },
-                deadline: Some(now + out_std),
-            },
-        );
-
-        Some(Transition {
-            pid: self.pid,
-            from: from_val,
-            to: next_val,
-            duration: out_eff,
-            easing: self.effective_easing(src.env.easing),
-            owner: origin.clone(),
-        })
+        update
     }
 
-    pub fn advance(
+    pub fn release_origins(
         &mut self,
+        origins: &HashSet<Origin>,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
         now: Instant,
-        registry: &ParamRegistry,
-        bpm: f32,
-    ) -> Vec<Transition> {
-        let mut transitions = Vec::new();
+        current_beat: f32,
+        _bpm: f32,
+    ) -> WorkspaceUpdate {
+        let mut update = WorkspaceUpdate::default();
 
-        // Loop until no deadline on this parameter is <= now (handles 0s chained state transitions)
-        loop {
-            let due_origin = self
-                .active_sources
-                .iter()
-                .find_map(|(orig, src)| match src.deadline {
-                    Some(dl) if dl <= now => Some((orig.clone(), src.state, dl)),
-                    _ => None,
-                });
-
-            let Some((orig, state, dl)) = due_origin else {
-                break;
-            };
-
-            match state {
-                SrcState::Delayed => {
-                    let from_val = self.param.load();
-                    let src = self.active_sources.get(&orig).unwrap().clone();
-                    let in_dur = Self::duration_to_std(&src.env.ease_in, registry, bpm);
-
-                    let (new_state, new_dl) = if !in_dur.is_zero() {
-                        (SrcState::Activating, Some(dl + in_dur))
-                    } else {
-                        let hold_dl = match &src.env.hold {
-                            Hold::UntilRelease => None,
-                            Hold::For(h) => Some(dl + Self::duration_to_std(h, registry, bpm)),
-                        };
-                        (SrcState::Active, hold_dl)
-                    };
-
-                    if let Some(entry) = self.active_sources.get_mut(&orig) {
-                        entry.state = new_state;
-                        entry.deadline = new_dl;
-                    }
-
-                    let (win_orig, win_entry) = self.current_winner();
-                    let win_orig = win_orig.clone();
-                    let win_val = win_entry.value;
-
-                    if win_orig == orig {
-                        self.param.store(win_val);
-                        let dur = if in_dur.is_zero() || !self.easeable {
-                            EffectDuration::zero()
-                        } else {
-                            src.env.ease_in.clone()
-                        };
-                        transitions.push(Transition {
-                            pid: self.pid,
-                            from: from_val,
-                            to: win_val,
-                            duration: dur,
-                            easing: self.effective_easing(src.env.easing),
-                            owner: orig,
-                        });
-                    }
-                }
-                SrcState::Activating => {
-                    let src = self.active_sources.get(&orig).unwrap().clone();
-                    let hold_dl = match &src.env.hold {
-                        Hold::UntilRelease => None,
-                        Hold::For(h) => Some(dl + Self::duration_to_std(h, registry, bpm)),
-                    };
-                    if let Some(entry) = self.active_sources.get_mut(&orig) {
-                        entry.state = SrcState::Active;
-                        entry.deadline = hold_dl;
-                    }
-                }
-                SrcState::Active => {
-                    // Hold expired -> transition to Releasing
-                    if let Some(tr) = self.begin_release(&orig, None, dl, registry, bpm) {
-                        transitions.push(tr);
-                    }
-                }
-                SrcState::Releasing => {
-                    self.active_sources.remove(&orig);
-                }
+        match cancel_scheduled {
+            CancelScheduled::None => {}
+            CancelScheduled::MatchingOrigins => {
+                self.scheduled.retain(|s| !origins.contains(&s.origin));
+            }
+            CancelScheduled::All => {
+                self.scheduled.clear();
             }
         }
 
-        transitions
+        let matching: Vec<Origin> = self
+            .active_sources
+            .keys()
+            .filter(|o| *o != &Origin::Default && origins.contains(*o))
+            .cloned()
+            .collect();
+
+        if matching.is_empty() {
+            return update;
+        }
+
+        // If `release_override.hold` is `Some(Hold::For(d))` (> 0), delay the release of active/activating entries.
+        if let Some(Hold::For(ref hold_dur)) = release_override.hold {
+            if !hold_dur.is_zero() {
+                let dl = Deadline::from_duration(hold_dur, now, current_beat);
+                for orig in &matching {
+                    if let Some(src) = self.active_sources.get_mut(orig) {
+                        if matches!(src.state, SrcState::Activating | SrcState::Active) {
+                            if let Some(ref out_ov) = release_override.ease_out {
+                                src.env.ease_out = out_ov.clone();
+                            }
+                            src.state = SrcState::Active;
+                            src.deadline = dl;
+                        }
+                    }
+                }
+                return update;
+            }
+        }
+
+        let max_removed_releasing_prio = matching
+            .iter()
+            .filter_map(|o| self.active_sources.get(o))
+            .filter(|s| s.state == SrcState::Releasing)
+            .map(|s| s.priority)
+            .max();
+
+        // A8: Snapshot pre-batch winner BEFORE removing anything.
+        let (pre_win_orig, pre_win) = {
+            let (o, s) = self.current_winner();
+            (o.clone(), s.clone())
+        };
+        let pre_win_released = origins.contains(&pre_win_orig);
+
+        for orig in &matching {
+            self.active_sources.remove(orig);
+            if !pre_win_released || orig != &pre_win_orig {
+                update.removed_sources.push((self.pid, orig.clone()));
+            }
+        }
+
+        if !pre_win_released {
+            if let Some(removed_prio) = max_removed_releasing_prio {
+                let immediate = release_override
+                    .ease_out
+                    .as_ref()
+                    .map_or(true, |d| d.is_zero());
+                if immediate
+                    && !self
+                        .active_sources
+                        .values()
+                        .any(|s| s.state == SrcState::Releasing && s.priority >= removed_prio)
+                {
+                    let (win_orig, post_win) = self.current_winner();
+                    update.transitions.push(Transition {
+                        pid: self.pid,
+                        param: self.param.clone(),
+                        to: post_win.value,
+                        duration: EffectDuration::zero(),
+                        easing: Easing::Step,
+                        owner: win_orig.clone(),
+                        is_release: true,
+                    });
+                }
+            }
+            return update;
+        }
+
+        let (_, post_win) = self.current_winner();
+        let post_prio = post_win.priority;
+        let post_val = post_win.value;
+
+        let out_eff = release_override
+            .ease_out
+            .clone()
+            .unwrap_or_else(|| pre_win.env.ease_out.clone());
+
+        // K2 (same or higher priority remaining snaps silently) or immediate release (`out == 0`)
+        if post_prio >= pre_win.priority || out_eff.is_zero() {
+            update.removed_sources.push((self.pid, pre_win_orig.clone()));
+            update.transitions.push(Transition {
+                pid: self.pid,
+                param: self.param.clone(),
+                to: post_val,
+                duration: EffectDuration::zero(),
+                easing: Easing::Step,
+                owner: pre_win_orig,
+                is_release: true,
+            });
+        } else {
+            let dl = Deadline::from_duration(&out_eff, now, current_beat);
+            self.active_sources.insert(
+                pre_win_orig.clone(),
+                SourceEntry {
+                    priority: pre_win.priority,
+                    value: pre_win.value,
+                    seq: pre_win.seq,
+                    state: SrcState::Releasing,
+                    env: Envelope {
+                        ease_out: out_eff.clone(),
+                        ..pre_win.env
+                    },
+                    deadline: dl,
+                },
+            );
+            // Revised K1: Easeable params ease out immediately; non-easeable params hold their value
+            // throughout `Releasing` and snap at the END of `Releasing` (step_due_candidate).
+            if self.easeable {
+                update.transitions.push(Transition {
+                    pid: self.pid,
+                    param: self.param.clone(),
+                    to: post_val,
+                    duration: out_eff,
+                    easing: pre_win.env.easing,
+                    owner: pre_win_orig,
+                    is_release: true,
+                });
+            }
+        }
+
+        update
     }
 
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.active_sources
-            .values()
-            .filter_map(|s| s.deadline)
-            .min()
+    /// Find the earliest due deadline on this parameter (across both `scheduled` and `active_sources`).
+    fn next_due_candidate(
+        &self,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> Option<(Deadline, f64, u64, Origin, DueKind)> {
+        let mut best: Option<(Deadline, f64, u64, Origin, DueKind)> = None;
+
+        let mut consider = |dl: Deadline, seq: u64, orig: Origin, kind: DueKind| {
+            if !dl.is_due(now, current_beat) {
+                return;
+            }
+            let key = dl.secs_from_now(now, current_beat, bpm);
+            let is_better = match &best {
+                None => true,
+                Some((_, best_key, best_seq, _, _)) => {
+                    match key.total_cmp(best_key) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => seq < *best_seq,
+                        std::cmp::Ordering::Greater => false,
+                    }
+                }
+            };
+            if is_better {
+                best = Some((dl, key, seq, orig, kind));
+            }
+        };
+
+        for (idx, s) in self.scheduled.iter().enumerate() {
+            consider(s.fire_at, s.schedule_seq, s.origin.clone(), DueKind::Scheduled(idx));
+        }
+
+        for (orig, src) in &self.active_sources {
+            if let Some(dl) = src.deadline {
+                consider(dl, src.seq, orig.clone(), DueKind::Live(src.state));
+            }
+        }
+
+        best
+    }
+
+    fn step_due_candidate(
+        &mut self,
+        dl: Deadline,
+        orig: Origin,
+        kind: DueKind,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+        next_seq: &mut u64,
+    ) -> WorkspaceUpdate {
+        match kind {
+            DueKind::Scheduled(idx) => {
+                let entry = self.scheduled.remove(idx);
+                let seq = *next_seq;
+                *next_seq += 1;
+                // N4: LTP `seq` is assigned at delayed fire time, not schedule time.
+                self.activate_now(
+                    entry.origin,
+                    entry.priority,
+                    entry.value,
+                    entry.env,
+                    seq,
+                    Some(dl),
+                    now,
+                    current_beat,
+                    bpm,
+                )
+            }
+            DueKind::Live(SrcState::Activating) => {
+                if let Some(entry) = self.active_sources.get_mut(&orig) {
+                    let hold_dl = match &entry.env.hold {
+                        Hold::UntilRelease => None,
+                        Hold::For(h) => {
+                            if h.is_zero() {
+                                Some(dl)
+                            } else {
+                                Deadline::advance_from(Some(dl), h, now, current_beat, bpm)
+                            }
+                        }
+                    };
+                    entry.state = SrcState::Active;
+                    entry.deadline = hold_dl;
+                }
+                WorkspaceUpdate::default()
+            }
+            DueKind::Live(SrcState::Active) => {
+                // Command hold expired -> release ONLY the live entry (do not cancel future scheduled activations of same origin)
+                let (ev_now, ev_beat) = dl.to_instant_and_beat(now, current_beat, bpm);
+                let mut set = HashSet::new();
+                set.insert(orig);
+                self.release_origins(
+                    &set,
+                    CancelScheduled::None,
+                    &TimingSpec::default(),
+                    ev_now,
+                    ev_beat,
+                    bpm,
+                )
+            }
+            DueKind::Live(SrcState::Releasing) => {
+                let removed_prio = self
+                    .active_sources
+                    .remove(&orig)
+                    .map(|s| s.priority)
+                    .unwrap_or(0);
+                let mut update = WorkspaceUpdate {
+                    transitions: Vec::new(),
+                    removed_sources: vec![(self.pid, orig.clone())],
+                };
+                if !self.easeable
+                    && !self
+                        .active_sources
+                        .values()
+                        .any(|s| s.state == SrcState::Releasing && s.priority >= removed_prio)
+                {
+                    let win_val = self.current_winner().1.value;
+                    update.transitions.push(Transition {
+                        pid: self.pid,
+                        param: self.param.clone(),
+                        to: win_val,
+                        duration: EffectDuration::zero(),
+                        easing: Easing::Step,
+                        owner: orig,
+                        is_release: true,
+                    });
+                }
+                update
+            }
+        }
+    }
+
+    pub fn next_deadline(&self, now: Instant, current_beat: f32, bpm: f32) -> (Option<Instant>, bool) {
+        let mut earliest: Option<Instant> = None;
+        let mut has_beat = false;
+
+        for dl in self
+            .scheduled
+            .iter()
+            .map(|s| s.fire_at)
+            .chain(self.active_sources.values().filter_map(|s| s.deadline))
+        {
+            if dl.is_beat() {
+                has_beat = true;
+            }
+            if let Some(inst) = dl.wake_instant(now, current_beat, bpm) {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(inst),
+                    None => inst,
+                });
+            }
+        }
+
+        (earliest, has_beat)
     }
 }
 
@@ -445,6 +749,18 @@ impl LiveWorkspace {
             .insert(pid, ParameterState::new(param, pid, easeable, default_val));
     }
 
+    pub fn winner_origin(&self, pid: ParamId) -> Option<&Origin> {
+        self.param_states
+            .get(&pid)
+            .map(|s| s.current_winner().0)
+    }
+
+    pub fn has_only_default(&self, pid: ParamId) -> bool {
+        self.param_states.get(&pid).map_or(true, |s| {
+            s.active_sources.keys().all(|o| *o == Origin::Default)
+        })
+    }
+
     pub fn activate(
         &mut self,
         pid: ParamId,
@@ -454,16 +770,53 @@ impl LiveWorkspace {
         value: f32,
         env: Envelope,
         now: Instant,
-        registry: &ParamRegistry,
+        current_beat: f32,
         bpm: f32,
-    ) -> Option<Transition> {
+    ) -> WorkspaceUpdate {
         let seq = self.next_seq;
         self.next_seq += 1;
         let state = self
             .param_states
             .entry(pid)
             .or_insert_with(|| ParameterState::new(param.clone(), pid, true, 0.0));
-        state.activate(origin, priority, value, env, seq, now, registry, bpm)
+        state.activate(origin, priority, value, env, seq, now, current_beat, bpm)
+    }
+
+    pub fn cancel_scheduled_for_origin(&mut self, origin: &Origin) {
+        for state in self.param_states.values_mut() {
+            state.scheduled.retain(|s| &s.origin != origin);
+        }
+    }
+
+    /// Release a set of `origins` atomically across either a specific set of `ParamId`s (`Some(pids)`)
+    /// or all parameters (`None`).
+    pub fn release_origins(
+        &mut self,
+        origins: &HashSet<Origin>,
+        only_params: Option<&HashSet<ParamId>>,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> WorkspaceUpdate {
+        let mut total = WorkspaceUpdate::default();
+        for (pid, state) in &mut self.param_states {
+            if let Some(filter) = only_params {
+                if !filter.contains(pid) {
+                    continue;
+                }
+            }
+            total.extend(state.release_origins(
+                origins,
+                cancel_scheduled,
+                release_override,
+                now,
+                current_beat,
+                bpm,
+            ));
+        }
+        total
     }
 
     /// Release `origin` across either a specific set of `ParamId`s (`Some(pids)`) or all parameters (`None`).
@@ -471,102 +824,152 @@ impl LiveWorkspace {
         &mut self,
         origin: &Origin,
         only_params: Option<&HashSet<ParamId>>,
+        cancel_scheduled: CancelScheduled,
         release_override: &TimingSpec,
         now: Instant,
-        registry: &ParamRegistry,
+        current_beat: f32,
         bpm: f32,
-    ) -> Vec<Transition> {
-        let mut transitions = Vec::new();
-        for (pid, state) in &mut self.param_states {
-            if let Some(filter) = only_params {
-                if !filter.contains(pid) {
-                    continue;
-                }
-            }
-            if let Some(tr) = state.release(origin, release_override, now, registry, bpm) {
-                transitions.push(tr);
-            }
-        }
-        transitions
+    ) -> WorkspaceUpdate {
+        let mut origins = HashSet::new();
+        origins.insert(origin.clone());
+        self.release_origins(
+            &origins,
+            only_params,
+            cancel_scheduled,
+            release_override,
+            now,
+            current_beat,
+            bpm,
+        )
     }
 
-    /// Release all live origins (everything except `Default`, `Cue("pgm")`, `Cue("blind")`).
+    /// Release all live origins (everything except `Default`, `Cue("pgm")`, `Cue("blind")`),
+    /// and cancel all scheduled entries of every origin (N5).
     pub fn release_live(
         &mut self,
         release_override: &TimingSpec,
         now: Instant,
-        registry: &ParamRegistry,
+        current_beat: f32,
         bpm: f32,
-    ) -> Vec<Transition> {
-        let mut origins = HashSet::new();
-        for state in self.param_states.values() {
-            for orig in state.active_sources.keys() {
-                let keep = match orig {
-                    Origin::Default => true,
-                    Origin::Cue(id) => id == "pgm" || id == "blind",
-                    _ => false,
-                };
-                if !keep {
-                    origins.insert(orig.clone());
-                }
-            }
+    ) -> WorkspaceUpdate {
+        let mut total = WorkspaceUpdate::default();
+        for state in self.param_states.values_mut() {
+            let live_origins: HashSet<Origin> = state
+                .active_sources
+                .keys()
+                .filter(|orig| match orig {
+                    Origin::Default => false,
+                    Origin::Cue(id) => id != "pgm" && id != "blind",
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            total.extend(state.release_origins(
+                &live_origins,
+                CancelScheduled::All,
+                release_override,
+                now,
+                current_beat,
+                bpm,
+            ));
         }
-        let mut transitions = Vec::new();
-        for orig in origins {
-            transitions.extend(self.release_origin(&orig, None, release_override, now, registry, bpm));
-        }
-        transitions
+        total
     }
 
-    /// Release everything except `Origin::Default`.
+    /// Release everything except `Origin::Default`, cancelling all scheduled entries of every origin.
     pub fn release_all(
         &mut self,
         release_override: &TimingSpec,
         now: Instant,
-        registry: &ParamRegistry,
+        current_beat: f32,
         bpm: f32,
-    ) -> Vec<Transition> {
-        let mut origins = HashSet::new();
-        for state in self.param_states.values() {
-            for orig in state.active_sources.keys() {
-                if orig != &Origin::Default {
-                    origins.insert(orig.clone());
+    ) -> WorkspaceUpdate {
+        let mut total = WorkspaceUpdate::default();
+        for state in self.param_states.values_mut() {
+            let all_origins: HashSet<Origin> = state
+                .active_sources
+                .keys()
+                .filter(|orig| *orig != &Origin::Default)
+                .cloned()
+                .collect();
+            total.extend(state.release_origins(
+                &all_origins,
+                CancelScheduled::All,
+                release_override,
+                now,
+                current_beat,
+                bpm,
+            ));
+        }
+        total
+    }
+
+    /// Pop and advance the single earliest due deadline across all parameters so A12 ordering
+    /// and sequential slot-0 transition capture hold when multiple deadlines pass in one call.
+    pub fn advance_next_due(
+        &mut self,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> Option<(Instant, f32, WorkspaceUpdate)> {
+        let mut best_pid: Option<ParamId> = None;
+        let mut best_dl: Option<(Deadline, f64, u64, Origin, DueKind)> = None;
+
+        for (&pid, state) in &self.param_states {
+            if let Some(cand) = state.next_due_candidate(now, current_beat, bpm) {
+                let is_better = match &best_dl {
+                    None => true,
+                    Some((_, best_key, best_seq, _, _)) => match cand.1.total_cmp(best_key) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => cand.2 < *best_seq,
+                        std::cmp::Ordering::Greater => false,
+                    },
+                };
+                if is_better {
+                    best_pid = Some(pid);
+                    best_dl = Some(cand);
                 }
             }
         }
-        let mut transitions = Vec::new();
-        for orig in origins {
-            transitions.extend(self.release_origin(&orig, None, release_override, now, registry, bpm));
-        }
-        transitions
+
+        let pid = best_pid?;
+        let (dl, _, _, orig, kind) = best_dl?;
+        let (ev_now, ev_beat) = dl.to_instant_and_beat(now, current_beat, bpm);
+        let state = self.param_states.get_mut(&pid)?;
+        let update = state.step_due_candidate(
+            dl,
+            orig,
+            kind,
+            now,
+            current_beat,
+            bpm,
+            &mut self.next_seq,
+        );
+        Some((ev_now, ev_beat, update))
     }
 
-    /// Advance all due deadlines across all parameters at `now`.
-    pub fn advance(
-        &mut self,
-        now: Instant,
-        registry: &ParamRegistry,
-        bpm: f32,
-    ) -> Vec<Transition> {
-        let mut transitions = Vec::new();
-        for state in self.param_states.values_mut() {
-            transitions.extend(state.advance(now, registry, bpm));
+    /// Earliest upcoming deadline across all parameters, plus whether any beat deadline is pending.
+    pub fn next_deadline(&self, now: Instant, current_beat: f32, bpm: f32) -> (Option<Instant>, bool) {
+        let mut earliest: Option<Instant> = None;
+        let mut has_beat = false;
+        for state in self.param_states.values() {
+            let (dl, beat) = state.next_deadline(now, current_beat, bpm);
+            has_beat |= beat;
+            if let Some(inst) = dl {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(inst),
+                    None => inst,
+                });
+            }
         }
-        transitions
-    }
-
-    /// Earliest upcoming deadline across all parameters.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.param_states
-            .values()
-            .filter_map(|s| s.next_deadline())
-            .min()
+        (earliest, has_beat)
     }
 }
 
 pub struct ProgrammerWorkspace {
     pub commands: Vec<TimedCommand>,
     pub raw_commands: Vec<String>,
+    pub cue_params: HashMap<String, HashSet<ParamId>>,
 }
 
 impl ProgrammerWorkspace {
@@ -574,14 +977,36 @@ impl ProgrammerWorkspace {
         Self {
             commands: Vec::new(),
             raw_commands: Vec::new(),
+            cue_params: HashMap::new(),
         }
     }
 
-    pub fn remove_origin(&mut self, origin: &str) {
-        let origin_string = origin.to_string();
+    /// A10 / Z1: Remove `IncludeCue { cue }` from `commands` and its matching `add <cue>[/...]`
+    /// entry from `raw_commands`.
+    pub fn remove_origin(&mut self, resolved_id: &str, cue_store: &CueStore) {
         self.commands.retain(|tc| {
             if let crate::engine::command::Command::IncludeCue { cue } = &tc.cmd {
-                !cue.eq_ignore_ascii_case(&origin_string)
+                let target_id = cue_store
+                    .resolve_id_by_name(cue)
+                    .unwrap_or_else(|| cue.clone());
+                !target_id.eq_ignore_ascii_case(resolved_id)
+            } else {
+                true
+            }
+        });
+
+        self.raw_commands.retain(|raw| {
+            let trimmed = raw.trim().trim_end_matches('?').trim();
+            let lower = trimmed.to_lowercase();
+            if lower.starts_with("add q") || lower.starts_with("add ") {
+                let rest = trimmed[4..].trim();
+                let arg = rest.split('/').next().unwrap_or("").trim();
+                let stripped = arg.strip_prefix('q').or_else(|| arg.strip_prefix('Q')).unwrap_or(arg);
+                let target_id = cue_store
+                    .resolve_id_by_name(arg)
+                    .or_else(|| cue_store.resolve_id_by_name(stripped))
+                    .unwrap_or_else(|| arg.to_string());
+                !target_id.eq_ignore_ascii_case(resolved_id)
             } else {
                 true
             }
@@ -591,5 +1016,6 @@ impl ProgrammerWorkspace {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.raw_commands.clear();
+        self.cue_params.clear();
     }
 }

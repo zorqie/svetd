@@ -8,8 +8,8 @@ use std::fs;
 pub struct CueListStep {
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "in", alias = "ease_in", alias = "fade_in")]
     pub ease_in: Option<EffectDuration>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hold: Option<EffectDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hold")]
+    pub length: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "out", alias = "ease_out", alias = "fade_out")]
     pub ease_out: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -26,7 +26,7 @@ impl CueListStep {
         TimingSpec {
             delay: None,
             ease_in: self.ease_in.clone(),
-            hold: None, // Step `hold` controls step auto-advance, not per-command hold
+            hold: None, // Step `length` controls step auto-advance, not per-command hold
             ease_out: self.ease_out.clone(),
         }
     }
@@ -47,10 +47,10 @@ impl CueListStepConfig {
         }
     }
 
-    pub fn hold_duration(&self) -> Option<EffectDuration> {
+    pub fn length(&self) -> Option<EffectDuration> {
         match self {
             CueListStepConfig::Simple(_) => None, // D3: simple steps wait for `next`
-            CueListStepConfig::Detailed(d) => d.hold.clone(),
+            CueListStepConfig::Detailed(d) => d.length.clone(),
         }
     }
 
@@ -65,13 +65,6 @@ impl CueListStepConfig {
         match self {
             CueListStepConfig::Simple(_) => false,
             CueListStepConfig::Detailed(d) => d.override_times,
-        }
-    }
-
-    pub fn ease_out(&self) -> Option<EffectDuration> {
-        match self {
-            CueListStepConfig::Simple(_) => None,
-            CueListStepConfig::Detailed(d) => d.ease_out.clone(),
         }
     }
 }

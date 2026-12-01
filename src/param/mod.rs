@@ -55,6 +55,8 @@ pub static PARAM_MAP: LazyLock<Mutex<Params>> = LazyLock::new(|| Mutex::new(Para
 //     m
 // });
 
+static NEXT_UPDATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct FloatParam {
     base_val: AtomicU32,
@@ -65,7 +67,7 @@ pub struct FloatParam {
 
 impl FloatParam {
     pub fn new(value: f32) -> Self {
-        Self::new_with_time(value, Self::now_micros())
+        Self::new_with_time(value, Self::next_seq())
     }
 
     pub fn new_with_time(value: f32, time: u64) -> Self {
@@ -78,18 +80,28 @@ impl FloatParam {
         }
     }
 
-    fn now_micros() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64
+    fn next_seq() -> u64 {
+        NEXT_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn store(&self, value: f32) {
         let as_u32 = value.to_bits();
         self.base_val.store(as_u32, Ordering::SeqCst);
         self.last_updated
-            .store(Self::now_micros(), Ordering::SeqCst);
+            .store(Self::next_seq(), Ordering::SeqCst);
+    }
+
+    pub fn store_without_timestamp(&self, value: f32) {
+        self.base_val.store(value.to_bits(), Ordering::SeqCst);
+    }
+
+    pub fn touch(&self) {
+        self.last_updated
+            .store(Self::next_seq(), Ordering::SeqCst);
+    }
+
+    pub fn clear_timestamp(&self) {
+        self.last_updated.store(0, Ordering::SeqCst);
     }
 
     pub fn set_fx(&self, fx_value: f32, method: u8) {

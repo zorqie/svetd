@@ -146,6 +146,9 @@ pub fn start_web_server(
                     cues.push(json!({
                         "id": id,
                         "name": cue.name,
+                        "priority": cue.priority,
+                        "commands": cue.commands,
+                        "parsed_commands": cue.parsed_commands
                     }));
                 }
 

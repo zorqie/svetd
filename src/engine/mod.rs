@@ -26,6 +26,28 @@ use crate::{
     timing::Timer,
 };
 
+pub fn render_frame(
+    fixtures: &HashMap<String, Arc<Fixture>>,
+    raw_channels: &[Arc<FloatParam>],
+    out: &mut [u8],
+) {
+    let mut fixture_data = [0u8; 512];
+    let mut fixture_times = [0u64; 512];
+
+    for f in fixtures.values() {
+        f.render(&mut fixture_data, &mut fixture_times);
+    }
+
+    for i in 0..512.min(out.len()).min(raw_channels.len()) {
+        let raw_time = raw_channels[i].last_updated();
+        if raw_time > fixture_times[i] {
+            out[i] = raw_channels[i].load() as u8;
+        } else {
+            out[i] = fixture_data[i];
+        }
+    }
+}
+
 pub struct Engine {
     pub timing: Arc<RwLock<Timer>>,
     pub params: Params,
@@ -225,19 +247,6 @@ impl Engine {
 
         let (sys_tx, sys_rx) = crossbeam_channel::unbounded::<Vec<SystemCommand>>();
 
-        let mut channel_to_fixture_param = std::collections::HashMap::new();
-        for fix in self.fixtures.values() {
-            if let Some(mode) = fix.profile.modes.get(fix.mode_index) {
-                for (i, ch_name) in mode.channels.iter().enumerate() {
-                    let addr = (fix.address - 1 + i as u16) as usize;
-                    if let Some(p) = fix.parameters.get(ch_name) {
-                        channel_to_fixture_param.insert(addr, p.clone());
-                    }
-                }
-            }
-        }
-        let channel_to_fixture_param = Arc::new(channel_to_fixture_param);
-
         // Render thread (~50 Hz)
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(1));
@@ -248,28 +257,15 @@ impl Engine {
                     (t.beat_progression(), t.beats_per_minute())
                 };
 
-                effect_engine_render
-                    .write()
-                    .unwrap()
-                    .tick(beat_progression, tempo);
-
+                let mut local_buf = [0u8; 512];
+                {
+                    let mut ee = effect_engine_render.write().unwrap();
+                    ee.tick(beat_progression, tempo);
+                    render_frame(&fixtures, &raw_channels, &mut local_buf);
+                }
                 {
                     let mut writable_data = data_clone.write().unwrap();
-                    let mut fixture_data = [0u8; 512];
-                    let mut fixture_times = [0u64; 512];
-
-                    for f in fixtures.values() {
-                        f.render(&mut fixture_data, &mut fixture_times);
-                    }
-
-                    for i in 0..512 {
-                        let raw_time = raw_channels[i].last_updated();
-                        if raw_time > fixture_times[i] {
-                            writable_data[i] = raw_channels[i].load() as u8;
-                        } else {
-                            writable_data[i] = fixture_data[i];
-                        }
-                    }
+                    writable_data.copy_from_slice(&local_buf);
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -383,12 +379,12 @@ impl Engine {
             self.fixtures.clone(),
             self.raw_channels.clone(),
             self.ptr_to_param_id.clone(),
-            channel_to_fixture_param,
             self.effect_engine.clone(),
             self.cue_store.clone(),
             self.cue_list_store.clone(),
             self.preset_store.clone(),
             self.group_store.clone(),
+            Some(self.timing.clone()),
             self.settings.engine.cues_file.clone(),
             self.settings.engine.default_easing,
         );
@@ -405,9 +401,15 @@ impl Engine {
                 let now = Instant::now();
                 processor.advance(now, beat, bpm);
 
-                let recv_res = if let Some(dl) = processor.next_deadline(bpm) {
-                    let timeout = dl.saturating_duration_since(Instant::now());
+                let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
+                let recv_res = if let Some(dl) = dl_opt {
+                    let mut timeout = dl.saturating_duration_since(Instant::now());
+                    if has_beat {
+                        timeout = timeout.min(Duration::from_millis(20));
+                    }
                     sys_rx.recv_timeout(timeout).map(Some)
+                } else if has_beat {
+                    sys_rx.recv_timeout(Duration::from_millis(20)).map(Some)
                 } else {
                     sys_rx
                         .recv()

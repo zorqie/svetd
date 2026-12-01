@@ -1,10 +1,19 @@
-use crate::engine::command::{SystemCommand, TimingSpec};
+use crate::engine::command::TimingSpec;
 use crate::engine::fx::{EffectDuration, ParamId, ParamRef};
-use crate::engine::workspace::Origin;
+use crate::engine::workspace::{Deadline, Origin};
 use crate::store::cue_list_store::CueListStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct PendingStepTrigger {
+    list_name: String,
+    step_index: usize,
+    playback_name: Option<String>,
+    timing: TimingSpec,
+    fire_at: Deadline,
+}
 
 #[derive(Debug, Clone)]
 pub struct ActiveCueList {
@@ -12,10 +21,9 @@ pub struct ActiveCueList {
     pub step_index: usize,
     pub start_time: Instant,
     pub start_beat: f32,
-    pub hold_duration: Option<EffectDuration>,
+    pub length: Option<EffectDuration>,
     pub playback_name: Option<String>,
     pub step_params: HashSet<ParamId>,
-    pub step_ease_out: Option<EffectDuration>,
 }
 
 impl ActiveCueList {
@@ -37,12 +45,12 @@ pub struct StepTrigger {
     pub step_timing: TimingSpec,
     pub step_override_times: bool,
     pub prev_step_params: HashSet<ParamId>,
-    pub prev_step_ease_out: Option<EffectDuration>,
     pub release_on_advance: bool,
 }
 
 pub struct PlaybackManager {
     pub active_lists: HashMap<String, ActiveCueList>,
+    pending_triggers: Vec<PendingStepTrigger>,
     cue_list_store: Arc<RwLock<CueListStore>>,
 }
 
@@ -50,6 +58,7 @@ impl PlaybackManager {
     pub fn new(cue_list_store: Arc<RwLock<CueListStore>>) -> Self {
         Self {
             active_lists: HashMap::new(),
+            pending_triggers: Vec::new(),
             cue_list_store,
         }
     }
@@ -108,6 +117,16 @@ impl PlaybackManager {
         )
     }
 
+    /// A13: Advance an auto-advancing step anchored to its exact scheduled time/beat (zero drift).
+    pub fn advance_scheduled(
+        &mut self,
+        list_name: &str,
+        sched_time: Instant,
+        sched_beat: f32,
+    ) -> Option<StepTrigger> {
+        self.next_step(list_name, sched_time, sched_beat, &TimingSpec::default())
+    }
+
     pub fn prev_step(
         &mut self,
         list_name: &str,
@@ -146,15 +165,19 @@ impl PlaybackManager {
     /// Stop `list_name` (or `"all"`) and return the origins that should be released.
     pub fn stop_list(&mut self, list_name: &str, playback_override: Option<String>) -> Vec<Origin> {
         if list_name == "all" {
+            self.pending_triggers.clear();
             let origins = self.active_lists.values().map(|a| a.origin()).collect();
             self.active_lists.clear();
             origins
-        } else if let Some(active) = self.active_lists.remove(list_name) {
-            vec![active.origin()]
         } else {
-            match playback_override {
-                Some(pb) => vec![Origin::Playback(pb)],
-                None => vec![Origin::CueList(list_name.to_string())],
+            self.pending_triggers.retain(|p| p.list_name != list_name);
+            if let Some(active) = self.active_lists.remove(list_name) {
+                vec![active.origin()]
+            } else {
+                match playback_override {
+                    Some(pb) => vec![Origin::Playback(pb)],
+                    None => vec![Origin::CueList(list_name.to_string())],
+                }
             }
         }
     }
@@ -163,6 +186,49 @@ impl PlaybackManager {
         if let Some(active) = self.active_lists.get_mut(list_name) {
             active.step_params = params;
         }
+    }
+
+    /// Pop and activate any delayed cue-list step triggers whose `delay` deadline has arrived.
+    pub fn pop_due_pending(
+        &mut self,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> Vec<(Instant, f32, StepTrigger)> {
+        let mut due = Vec::new();
+        let mut remaining = Vec::with_capacity(self.pending_triggers.len());
+        for p in self.pending_triggers.drain(..) {
+            if p.fire_at.is_due(now, current_beat) {
+                due.push(p);
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.pending_triggers = remaining;
+        if due.is_empty() {
+            return Vec::new();
+        }
+        due.sort_by(|a, b| {
+            a.fire_at
+                .secs_from_now(now, current_beat, bpm)
+                .total_cmp(&b.fire_at.secs_from_now(now, current_beat, bpm))
+        });
+
+        let mut out = Vec::with_capacity(due.len());
+        for p in due {
+            let (sched_time, sched_beat) = p.fire_at.to_instant_and_beat(now, current_beat, bpm);
+            if let Some(trig) = self.trigger_step(
+                &p.list_name,
+                p.step_index,
+                sched_time,
+                sched_beat,
+                p.playback_name,
+                &p.timing,
+            ) {
+                out.push((sched_time, sched_beat, trig));
+            }
+        }
+        out
     }
 
     fn trigger_step(
@@ -174,6 +240,21 @@ impl PlaybackManager {
         playback_name: Option<String>,
         cli_timing: &TimingSpec,
     ) -> Option<StepTrigger> {
+        if let Some(ref d) = cli_timing.delay {
+            if let Some(fire_at) = Deadline::from_duration(d, now, current_beat) {
+                let mut delayed_timing = cli_timing.clone();
+                delayed_timing.delay = None;
+                self.pending_triggers.push(PendingStepTrigger {
+                    list_name: list_name.to_string(),
+                    step_index,
+                    playback_name,
+                    timing: delayed_timing,
+                    fire_at,
+                });
+                return None;
+            }
+        }
+
         let store = self.cue_list_store.read().unwrap();
         let list = store.lists.get(list_name)?;
         if step_index >= list.cues.len() {
@@ -183,27 +264,25 @@ impl PlaybackManager {
         let step = &list.cues[step_index];
         let cue_id = step.cue_id().to_string();
         let mut step_timing = step.timing_spec().overridden(cli_timing);
-        let hold_duration = match &cli_timing.hold {
+        let length = match &cli_timing.hold {
             Some(crate::engine::command::Hold::For(d)) => Some(d.clone()),
-            _ => step.hold_duration(),
+            _ => step.length(),
         };
-        // Step hold is for advancing the list, not per-command self-release
+        // Step length controls advancing the list, not per-command hold
         step_timing.hold = None;
 
         let step_override_times = step.override_times();
         let release_on_advance = list.release_on_advance;
-        let new_step_ease_out = step_timing.ease_out.clone();
         drop(store);
 
-        let (prev_step_params, prev_step_ease_out, eff_playback) =
+        let (prev_step_params, eff_playback) =
             if let Some(prev) = self.active_lists.get(list_name) {
                 (
                     prev.step_params.clone(),
-                    prev.step_ease_out.clone(),
                     playback_name.or_else(|| prev.playback_name.clone()),
                 )
             } else {
-                (HashSet::new(), None, playback_name)
+                (HashSet::new(), playback_name)
             };
 
         let origin = match &eff_playback {
@@ -218,10 +297,9 @@ impl PlaybackManager {
                 step_index,
                 start_time: now,
                 start_beat: current_beat,
-                hold_duration,
+                length,
                 playback_name: eff_playback,
                 step_params: HashSet::new(),
-                step_ease_out: new_step_ease_out,
             },
         );
 
@@ -233,74 +311,98 @@ impl PlaybackManager {
             step_timing,
             step_override_times,
             prev_step_params,
-            prev_step_ease_out,
             release_on_advance,
         })
     }
 
-    /// Check if any active cue lists have completed their step `hold_duration` at `(now, current_beat, bpm)`.
+    /// A13: Collect active cue lists whose `length` is due at `(now, current_beat, bpm)`,
+    /// returning `(list_name, scheduled_time, scheduled_beat)` for drift-free chaining.
     pub fn collect_due_advances(
         &self,
         now: Instant,
         current_beat: f32,
         bpm: f32,
-    ) -> Vec<SystemCommand> {
-        let mut cmds = Vec::new();
+    ) -> Vec<(String, Instant, f32)> {
+        let mut due = Vec::new();
         for (name, active) in &self.active_lists {
-            if let Some(dur) = &active.hold_duration {
-                let is_done = match dur {
-                    EffectDuration::Seconds(ParamRef::Literal(secs)) => {
-                        now.checked_duration_since(active.start_time)
-                            .unwrap_or_default()
-                            .as_secs_f32()
-                            >= *secs
-                    }
-                    EffectDuration::Beats(ParamRef::Literal(beats)) => {
-                        let beat_elapsed = current_beat - active.start_beat;
-                        if beat_elapsed >= *beats {
-                            true
-                        } else if bpm > 0.0 {
-                            let secs = *beats * (60.0 / bpm);
-                            now.checked_duration_since(active.start_time)
-                                .unwrap_or_default()
-                                .as_secs_f32()
-                                >= secs
-                        } else {
-                            false
+            if let Some(dur) = &active.length {
+                match dur {
+                    EffectDuration::Seconds(ParamRef::Literal(secs)) if *secs > 0.0 => {
+                        let sched_time = active.start_time + Duration::from_secs_f32(*secs);
+                        if now >= sched_time {
+                            let overshoot = now.duration_since(sched_time).as_secs_f32();
+                            let sched_beat = (current_beat - overshoot * (bpm / 60.0))
+                                .max(active.start_beat);
+                            due.push((name.clone(), sched_time, sched_beat));
                         }
                     }
-                    _ => false,
-                };
-                if is_done {
-                    cmds.push(SystemCommand::NextCueList {
-                        list: name.clone(),
-                        timing: TimingSpec::default(),
-                    });
+                    EffectDuration::Beats(ParamRef::Literal(beats)) if *beats > 0.0 => {
+                        let sched_beat = active.start_beat + *beats;
+                        // Beat lengths advance on beat position only (never seconds fallback)
+                        if current_beat >= sched_beat - 1e-5 {
+                            let overshoot_beats = (current_beat - sched_beat).max(0.0);
+                            let overshoot_secs = if bpm > 0.0 {
+                                overshoot_beats * (60.0 / bpm)
+                            } else {
+                                0.0
+                            };
+                            let sched_time = now
+                                .checked_sub(Duration::from_secs_f32(overshoot_secs))
+                                .unwrap_or(now);
+                            due.push((name.clone(), sched_time, sched_beat));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        cmds
+        due
     }
 
-    /// Earliest wall-clock deadline for any active step hold.
-    pub fn next_deadline(&self, bpm: f32) -> Option<Instant> {
-        self.active_lists
-            .values()
-            .filter_map(|active| {
-                let dur = active.hold_duration.as_ref()?;
-                let secs = match dur {
-                    EffectDuration::Seconds(ParamRef::Literal(s)) => *s,
-                    EffectDuration::Beats(ParamRef::Literal(b)) => {
-                        if bpm > 0.0 {
-                            *b * (60.0 / bpm)
-                        } else {
-                            *b
-                        }
+    /// Earliest wall-clock wake-up deadline for any active step length, plus whether any beat step is pending.
+    pub fn next_deadline(
+        &self,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> (Option<Instant>, bool) {
+        let mut earliest: Option<Instant> = None;
+        let mut has_beat = false;
+        for active in self.active_lists.values() {
+            let Some(dur) = &active.length else {
+                continue;
+            };
+            let inst = match dur {
+                EffectDuration::Seconds(ParamRef::Literal(s)) if *s > 0.0 => {
+                    Some(active.start_time + Duration::from_secs_f32(*s))
+                }
+                EffectDuration::Beats(ParamRef::Literal(b)) if *b > 0.0 => {
+                    has_beat = true;
+                    if bpm > 0.0 {
+                        let rem = ((active.start_beat + *b) - current_beat).max(0.0);
+                        Some(now + Duration::from_secs_f32(rem * 60.0 / bpm))
+                    } else {
+                        None
                     }
-                    _ => return None,
-                };
-                Some(active.start_time + Duration::from_secs_f32(secs.max(0.0)))
-            })
-            .min()
+                }
+                _ => None,
+            };
+            if let Some(dl) = inst {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(dl),
+                    None => dl,
+                });
+            }
+        }
+        for p in &self.pending_triggers {
+            has_beat |= p.fire_at.is_beat();
+            if let Some(dl) = p.fire_at.wake_instant(now, current_beat, bpm) {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(dl),
+                    None => dl,
+                });
+            }
+        }
+        (earliest, has_beat)
     }
 }

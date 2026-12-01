@@ -194,15 +194,70 @@ impl EffectEngine {
 
         self.rebuild_param_slots(param_id);
 
-        // If we just bound a one-shot Ease, set `fx_val = start_val` immediately so that
-        // `FloatParam::load()` returns `start_val` before the next 50Hz render tick runs!
+        // A7: Recompute full slot pipeline into fx_val so slot 1+ modulators (e.g. Playback Follow)
+        // are never bypassed before the next 50Hz render tick runs.
         if is_ease {
-            if let Some(param) = self.registry.get_param(param_id) {
-                param.set_fx(start_val, operation.to_u8());
-            }
+            self.recompute_param_fx(param_id, 120.0);
         }
 
         effect_id
+    }
+
+    /// Return the current slot-0 value for `param_id`:
+    /// if an `Ease` transition is running in slot 0, returns its current eased value;
+    /// otherwise returns `base_val`.
+    pub fn current_slot0_val(&self, param_id: ParamId) -> f32 {
+        if let Some(slot0) = self.slots.first() {
+            if let Some(entry) = slot0
+                .iter()
+                .find(|e| e.param_id == param_id && matches!(e.instance.effect, EffectFn::Ease { .. }))
+            {
+                return entry
+                    .instance
+                    .peek_value(&self.registry, &self.history, 120.0);
+            }
+        }
+        self.registry.load(param_id)
+    }
+
+    /// Fold all active effect slots for `param_id` using their current values without advancing time,
+    /// and update `FloatParam::set_fx` / `clear_fx`.
+    pub fn recompute_param_fx(&self, param_id: ParamId, tempo_bpm: f32) {
+        let Some(depths) = self.param_slots.get(&param_id) else {
+            if let Some(param) = self.registry.get_param(param_id) {
+                param.clear_fx();
+            }
+            return;
+        };
+        if depths.is_empty() {
+            if let Some(param) = self.registry.get_param(param_id) {
+                param.clear_fx();
+            }
+            return;
+        }
+        let mut val = self.registry.load(param_id);
+        let mut last_op = 0u8;
+        for &slot_idx in depths {
+            if let Some(slot) = self.slots.get(slot_idx) {
+                for entry in slot {
+                    if entry.param_id == param_id {
+                        let out =
+                            entry
+                                .instance
+                                .peek_value(&self.registry, &self.history, tempo_bpm);
+                        val = entry.instance.operation.apply(val, out);
+                        last_op = entry.instance.operation.to_u8();
+                    }
+                }
+            }
+        }
+        if let Some(param) = self.registry.get_param(param_id) {
+            if last_op != 0 {
+                param.set_fx(val, last_op);
+            } else {
+                param.clear_fx();
+            }
+        }
     }
 
     /// Remove any active Ease transition on a specific parameter.
@@ -213,11 +268,7 @@ impl EffectEngine {
             });
         }
         self.rebuild_param_slots(param_id);
-        if !self.param_slots.contains_key(&param_id) {
-            if let Some(param) = self.registry.get_param(param_id) {
-                param.clear_fx();
-            }
-        }
+        self.recompute_param_fx(param_id, 120.0);
     }
 
     /// Remove non-Ease effects for a specific parameter owned by a specific origin.
@@ -230,30 +281,58 @@ impl EffectEngine {
             });
         }
         self.rebuild_param_slots(param_id);
-        if !self.param_slots.contains_key(&param_id) {
-            if let Some(param) = self.registry.get_param(param_id) {
-                param.clear_fx();
-            }
-        }
+        self.recompute_param_fx(param_id, 120.0);
     }
 
-    /// Remove all effects for a specific parameter.
+    /// A4: Remove non-master, non-Ease effects for a specific parameter owned by a specific origin.
+    pub fn clear_non_master_effects_for_origin(
+        &mut self,
+        param_id: ParamId,
+        origin: &Origin,
+        tempo_bpm: f32,
+    ) {
+        for slot in &mut self.slots {
+            slot.retain(|e| {
+                !(e.param_id == param_id
+                    && &e.instance.origin == origin
+                    && !matches!(e.instance.effect, EffectFn::Ease { .. })
+                    && !e.instance.is_playback_master())
+            });
+        }
+        self.rebuild_param_slots(param_id);
+        self.recompute_param_fx(param_id, tempo_bpm);
+    }
+
+    /// A2: Remove all non-Ease effects across ALL origins for a specific parameter.
     pub fn clear_effects_for(&mut self, param_id: ParamId) {
-        if let Some(depths) = self.param_slots.remove(&param_id) {
-            for depth in depths {
-                if let Some(slot) = self.slots.get_mut(depth) {
-                    slot.retain(|e| e.param_id != param_id);
-                }
-            }
+        for slot in &mut self.slots {
+            slot.retain(|e| {
+                !(e.param_id == param_id && !matches!(e.instance.effect, EffectFn::Ease { .. }))
+            });
         }
-        // Clear fx on the underlying FloatParam
-        if let Some(param) = self.registry.get_param(param_id) {
-            param.clear_fx();
-        }
+        self.rebuild_param_slots(param_id);
+        self.recompute_param_fx(param_id, 120.0);
     }
 
-    /// Remove all effects with the given origin (except active one-shot Ease transitions,
-    /// which are owned and replaced by LiveWorkspace transitions).
+    /// A3: Remove the playback-master Follow effect for `(param_id, origin)`.
+    pub fn remove_playback_master(
+        &mut self,
+        param_id: ParamId,
+        origin: &Origin,
+        tempo_bpm: f32,
+    ) {
+        for slot in &mut self.slots {
+            slot.retain(|e| {
+                !(e.param_id == param_id
+                    && &e.instance.origin == origin
+                    && e.instance.is_playback_master())
+            });
+        }
+        self.rebuild_param_slots(param_id);
+        self.recompute_param_fx(param_id, tempo_bpm);
+    }
+
+    /// Remove all non-Ease, non-playback-master effects with the given origin.
     pub fn remove_origin(&mut self, origin: &Origin) {
         let mut affected_params = HashSet::new();
 
@@ -261,6 +340,7 @@ impl EffectEngine {
             slot.retain(|entry| {
                 if entry.instance.origin == *origin
                     && !matches!(entry.instance.effect, EffectFn::Ease { .. })
+                    && !entry.instance.is_playback_master()
                 {
                     affected_params.insert(entry.param_id);
                     false
@@ -270,47 +350,13 @@ impl EffectEngine {
             });
         }
 
-        // Rebuild param_slots for affected params
         for param_id in &affected_params {
             self.rebuild_param_slots(*param_id);
-            // If no more effects, clear fx
-            if !self.param_slots.contains_key(param_id) {
-                if let Some(param) = self.registry.get_param(*param_id) {
-                    param.clear_fx();
-                }
-            }
+            self.recompute_param_fx(*param_id, 120.0);
         }
 
         // GC effect-owned params
         self.gc_effect_params(origin);
-    }
-
-    /// Remove all effects except programmer, blind, and active one-shot Ease transitions.
-    pub fn clear_live(&mut self) {
-        let mut affected_params = HashSet::new();
-
-        for slot in &mut self.slots {
-            slot.retain(|entry| {
-                let keep = matches!(entry.instance.effect, EffectFn::Ease { .. })
-                    || match &entry.instance.origin {
-                        Origin::Cue(id) => id == "pgm" || id == "blind",
-                        _ => false,
-                    };
-                if !keep {
-                    affected_params.insert(entry.param_id);
-                }
-                keep
-            });
-        }
-
-        for param_id in &affected_params {
-            self.rebuild_param_slots(*param_id);
-            if !self.param_slots.contains_key(param_id) {
-                if let Some(param) = self.registry.get_param(*param_id) {
-                    param.clear_fx();
-                }
-            }
-        }
     }
 
     /// Rebuild param_slots index for a single param by scanning all slots.
@@ -520,6 +566,11 @@ impl EffectEngine {
         }
     }
 
+    /// Check if any effects are active on a specific parameter.
+    pub fn has_effects_on(&self, param_id: ParamId) -> bool {
+        self.param_slots.contains_key(&param_id)
+    }
+
     /// Check if any effects are active.
     pub fn has_active_effects(&self) -> bool {
         self.slots.iter().any(|s| !s.is_empty())
@@ -678,5 +729,34 @@ mod tests {
         // At t=1s, Ease is at 50.0, Follow multiplies by 0.5 -> output should be ~25.0
         ee.tick_at(t0 + Duration::from_secs(1), 2.0, 120.0);
         assert!((p.load() - 25.0).abs() < 1e-2, "Expected ~25.0, got {}", p.load());
+    }
+
+    #[test]
+    fn test_n1_ease_first_tick_uses_add_time_not_prev_tick() {
+        let t0 = Instant::now();
+        let mut ee = EffectEngine::new_at(t0);
+        let p = Arc::new(FloatParam::new(100.0));
+        let pid = ee.registry.register("ch.1".into(), p.clone(), super::super::registry::ParamCategory::Channel);
+
+        // Add Ease 15ms AFTER previous tick (t0)
+        ee.add_effect_at(
+            pid,
+            EffectFn::Ease {
+                from_val: Some(0.0),
+                to_val: 100.0,
+                duration: EffectDuration::seconds(1.0),
+                easing: Easing::Linear,
+            },
+            MathOp::Replace,
+            0.0,
+            Origin::Cue("q1".into()),
+            0.0,
+            false,
+            t0 + Duration::from_millis(15),
+        );
+
+        // Next tick happens 5ms after Ease was added (at t0 + 20ms) -> progress should be 5ms/1000ms = 0.5
+        ee.tick_at(t0 + Duration::from_millis(20), 0.04, 120.0);
+        assert!((p.load() - 0.5).abs() < 1e-3, "Expected 0.5 (5ms), got {}", p.load());
     }
 }

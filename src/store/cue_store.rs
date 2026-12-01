@@ -84,13 +84,29 @@ impl Cue {
 
     /// Re-parse `self.commands` into `self.parsed_commands`.
     pub fn parse_raw_commands(&mut self) {
+        let id = self.name.clone();
+        self.parse_raw_commands_with_id(&id);
+    }
+
+    pub fn parse_raw_commands_with_id(&mut self, cue_id: &str) {
         if !self.commands.is_empty() {
             self.parsed_commands.clear();
             let mut state = ParserState::default();
+            state.saved_effects = {
+                crate::input::parser::PARSER_STATE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .saved_effects
+                    .clone()
+            };
             for raw in &self.commands {
                 let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
-                if let Ok(Some(cmds)) = parse_command(raw, &mut state, &mut dummy_resolver) {
-                    self.parsed_commands.extend(cmds);
+                match parse_command(raw, &mut state, &mut dummy_resolver) {
+                    Ok(Some(cmds)) => self.parsed_commands.extend(cmds),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("Cue '{}' failed to parse command '{}': {}", cue_id, raw, e);
+                    }
                 }
             }
         }
@@ -116,8 +132,8 @@ impl CueStore {
     pub fn load_from_file(path: &str) -> Self {
         if let Ok(contents) = fs::read_to_string(path) {
             if let Ok(mut store) = serde_json::from_str::<CueStore>(&contents) {
-                for cue in store.cues.values_mut() {
-                    cue.parse_raw_commands();
+                for (id, cue) in store.cues.iter_mut() {
+                    cue.parse_raw_commands_with_id(id);
                 }
                 // Re-save to normalize legacy `raw_commands` field into `commands`
                 store.save_to_file(path);

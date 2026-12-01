@@ -56,6 +56,7 @@ pub enum EffectFn {
 #[derive(Debug, Clone)]
 pub struct EffectState {
     pub start_time: Instant,
+    pub last_eval_time: Option<Instant>,
     pub start_beat: f32,
     pub current_phase: f32,
     /// The value captured at bind time (used for Fade with from_val=None).
@@ -73,6 +74,7 @@ impl EffectState {
     pub fn new_at(now: Instant, start_beat: f32, start_val: f32) -> Self {
         Self {
             start_time: now,
+            last_eval_time: None,
             start_beat,
             current_phase: 0.0,
             start_val,
@@ -103,6 +105,84 @@ pub struct TickContext {
 }
 
 impl EffectInstance {
+    pub fn is_playback_master(&self) -> bool {
+        matches!(self.origin, Origin::Playback(_))
+            && matches!(self.effect, EffectFn::Follow { .. })
+            && self.operation == MathOp::Multiply
+    }
+
+    fn eval_follow(
+        source: ParamId,
+        delay: &EffectDuration,
+        offset: f32,
+        scale: Option<f32>,
+        registry: &super::registry::ParamRegistry,
+        history: &std::collections::VecDeque<Vec<f32>>,
+        tempo_bpm: f32,
+    ) -> f32 {
+        let secs = delay.resolve_secs(registry, tempo_bpm);
+        let frames_back = (secs * 50.0) as usize; // assuming ~50fps history
+
+        let mut source_val = if frames_back == 0 {
+            registry.load(source)
+        } else if let Some(hist) = history.get(frames_back) {
+            hist.get(source.0 as usize).copied().unwrap_or(0.0)
+        } else if let Some(oldest) = history.back() {
+            oldest.get(source.0 as usize).copied().unwrap_or(0.0)
+        } else {
+            registry.load(source)
+        };
+
+        if let Some(s) = scale {
+            source_val *= s;
+        }
+
+        source_val + offset
+    }
+
+    /// Read-only evaluation at the instance's current state (does not mutate phase or RNG).
+    pub fn peek_value(
+        &self,
+        registry: &super::registry::ParamRegistry,
+        history: &std::collections::VecDeque<Vec<f32>>,
+        tempo_bpm: f32,
+    ) -> f32 {
+        match &self.effect {
+            EffectFn::Static { value } => *value,
+            EffectFn::Ease {
+                from_val,
+                to_val,
+                easing,
+                ..
+            } => {
+                let from = from_val.unwrap_or(self.state.start_val);
+                let eased = easing.apply_one_way(self.state.current_phase);
+                from + (to_val - from) * eased
+            }
+            EffectFn::Cycle {
+                min, max, easing, ..
+            } => {
+                let min_val = min.resolve(registry);
+                let max_val = max.resolve(registry);
+                let effective_phase = (self.state.current_phase + self.phase_offset) % 1.0;
+                let eased = easing.apply(effective_phase);
+                min_val + (max_val - min_val) * eased
+            }
+            EffectFn::Random { .. } => self
+                .state
+                .random_state
+                .as_ref()
+                .map(|rs| rs.prev_val)
+                .unwrap_or(0.0),
+            EffectFn::Follow {
+                source,
+                delay,
+                offset,
+                scale,
+            } => Self::eval_follow(*source, delay, *offset, *scale, registry, history, tempo_bpm),
+        }
+    }
+
     /// Evaluate this effect for one tick. Returns the raw effect output value.
     /// `input` is the output of the previous slot (or base value for slot 0).
     pub fn evaluate(
@@ -124,8 +204,20 @@ impl EffectInstance {
                 let from = from_val.unwrap_or(self.state.start_val);
                 let secs = duration.resolve_secs(registry, ctx.tempo_bpm);
 
+                // N1: On the first evaluation of an Ease, use elapsed time since `start_time`
+                // rather than the engine's tick-to-tick `dt` (so it never starts up to 1 tick early).
+                let eff_dt = match self.state.last_eval_time {
+                    None => ctx
+                        .now
+                        .checked_duration_since(self.state.start_time)
+                        .unwrap_or_default()
+                        .as_secs_f32(),
+                    Some(_) => ctx.dt,
+                };
+                self.state.last_eval_time = Some(ctx.now);
+
                 if secs > 0.0 {
-                    self.state.current_phase = (self.state.current_phase + ctx.dt / secs).min(1.0);
+                    self.state.current_phase = (self.state.current_phase + eff_dt / secs).min(1.0);
                 } else {
                     self.state.current_phase = 1.0;
                 }
@@ -213,24 +305,7 @@ impl EffectInstance {
             }
 
             EffectFn::Follow { source, delay, offset, scale } => {
-                let secs = delay.resolve_secs(registry, ctx.tempo_bpm);
-                let frames_back = (secs * 50.0) as usize; // assuming ~50fps history
-
-                let mut source_val = if frames_back == 0 {
-                    registry.load(*source)
-                } else if let Some(hist) = history.get(frames_back) {
-                    hist.get(source.0 as usize).copied().unwrap_or(0.0)
-                } else if let Some(oldest) = history.back() {
-                    oldest.get(source.0 as usize).copied().unwrap_or(0.0)
-                } else {
-                    registry.load(*source)
-                };
-
-                if let Some(s) = scale {
-                    source_val *= s;
-                }
-
-                source_val + offset
+                Self::eval_follow(*source, delay, *offset, *scale, registry, history, ctx.tempo_bpm)
             }
         }
     }

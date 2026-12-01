@@ -348,11 +348,15 @@ pub fn parse_command(
 
     let lower_line = line.to_lowercase();
     if lower_line.starts_with("add q") {
-        let cue_arg = line[4..].trim_end_matches('?').trim();
+        let rest = line[4..].trim_end_matches('?').trim();
+        let slash_parts = split_top_level_slashes(rest);
+        let cue_arg = slash_parts[0].trim();
         let cue_id = resolver("q", &cue_arg[1..]);
-        return Ok(Some(vec![TimedCommand::untimed(Command::IncludeCue {
-            cue: cue_id,
-        })]));
+        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        return Ok(Some(vec![TimedCommand::new(
+            Command::IncludeCue { cue: cue_id },
+            timing,
+        )]));
     }
     if lower_line.starts_with("sub q") {
         let cue_arg = line[4..].trim_end_matches('?').trim();

@@ -7,13 +7,13 @@
       "cues": [
         {
           "in": "1s",
-          "hold": "4b",
+          "length": "4b",
           "out": "1s",
           "cue": "q3"
         },
         {
           "in": "1s",
-          "hold": "4b",
+          "length": "4b",
           "out": "1s",
           "cue": "q4"
         }
@@ -22,15 +22,35 @@
     "s2": {
       "name": "Simple red-green",
       "release_on_advance": true,
+      "override_times": true,
       "loop": true,
       "cues": [
         {
-          "hold": "1b",
+          "length": "1b",
           "cue": "q3"
         },
         {
-          "hold": "1b",
+          "in":"1b",
+          "length": "1b",
           "cue": "q4"
+        }
+      ]
+    },
+    "s3": {
+      "name": "Step test",
+      "release_on_advance": true,
+      "loop": true,
+      "cues": [
+        {
+          "in": "1b",
+          "length": "4b",
+          "cue": "q301"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "length": "4b",
+          "cue": "q302"
         }
       ]
     }
