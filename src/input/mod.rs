@@ -1,6 +1,7 @@
 pub mod osc;
 pub mod parser;
 pub mod cli;
+pub mod display;
 pub mod web;
 pub mod midi;
 

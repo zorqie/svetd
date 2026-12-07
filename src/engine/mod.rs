@@ -22,7 +22,7 @@ use crate::engine::{command::SystemCommand, profile::OflProfile};
 use crate::store::cue_store::CueStore;
 use crate::{
     output::artnet::ArtNetSender,
-    param::{FloatParam, Params},
+    param::{FloatParam},
     timing::Timer,
 };
 
@@ -50,7 +50,7 @@ pub fn render_frame(
 
 pub struct Engine {
     pub timing: Arc<RwLock<Timer>>,
-    pub params: Params,
+    // pub params: Params,
     pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub cue_store: Arc<RwLock<CueStore>>,
@@ -72,11 +72,11 @@ impl Engine {
         let mut profiles: HashMap<String, Arc<OflProfile>> = HashMap::new();
 
         if let Some(patch_store) =
-            crate::engine::patch::PatchStore::load_from_file(&settings.engine.patch_file)
+            crate::engine::patch::PatchStore::load_from_file(&settings.store.patch)
         {
             for (id, entry) in patch_store.fixtures {
                 let profile_path =
-                    format!("{}/{}.json", settings.engine.profiles_dir, entry.profile);
+                    format!("{}/{}.json", settings.store.profiles_dir, entry.profile);
 
                 let profile = profiles
                     .entry(entry.profile.clone())
@@ -99,7 +99,7 @@ impl Engine {
                 );
             }
         } else {
-            log::warn!("Could not load {}", settings.engine.patch_file);
+            log::warn!("Could not load {}", settings.store.patch);
         }
 
         let mut raw_channels = Vec::with_capacity(512);
@@ -109,7 +109,7 @@ impl Engine {
 
         // Load and hydrate playbacks configuration
         let playback_store_data = crate::store::playback_store::PlaybackStore::load_from_file(
-            &settings.engine.playbacks_file,
+            &settings.store.playbacks,
         );
         {
             let mut playbacks_lock = crate::param::playback::PLAYBACKS.write().unwrap();
@@ -180,35 +180,35 @@ impl Engine {
 
         Self {
             timing: Arc::new(RwLock::new(Timer::default())),
-            params: Params::new(),
+            // params: Params::new(), 
             fixtures: Arc::new(fixtures),
             effect_engine: Arc::new(RwLock::new(effect_engine)),
             cue_store: {
                 let _ = crate::store::effect_store::EffectStore::load_from_file(
-                    &settings.engine.effects_file,
+                    &settings.store.effects,
                 );
                 Arc::new(RwLock::new(CueStore::load_from_file(
-                    &settings.engine.cues_file,
+                    &settings.store.cues,
                 )))
             },
             cue_list_store: Arc::new(RwLock::new(
                 crate::store::cue_list_store::CueListStore::load_from_file(
-                    &settings.engine.cue_lists_file,
+                    &settings.store.cue_lists,
                 )
                 .unwrap_or_default(),
             )),
             preset_store: Arc::new(RwLock::new(
                 crate::store::preset_store::PresetStore::load_from_file(
-                    &settings.engine.presets_file,
+                    &settings.store.presets,
                 ),
             )),
             group_store: Arc::new(RwLock::new(
-                crate::store::group_store::GroupStore::load_from_file(&settings.engine.groups_file)
+                crate::store::group_store::GroupStore::load_from_file(&settings.store.groups)
                     .unwrap_or_default(),
             )),
             layout_store: Arc::new(RwLock::new(
                 crate::store::layout_store::LayoutStore::load_from_file(
-                    &settings.engine.layout_file,
+                    &settings.store.layout,
                 )
                 .unwrap_or_default(),
             )),
@@ -217,7 +217,7 @@ impl Engine {
             playback_store: Arc::new(RwLock::new(playback_store_data)),
             executor_store: Arc::new(RwLock::new(
                 crate::store::executor_store::ExecutorStore::load_from_file(
-                    &settings.engine.executors_file,
+                    &settings.store.executors,
                 ),
             )),
             settings,
@@ -282,6 +282,7 @@ impl Engine {
             self.group_store.clone(),
             self.layout_store.clone(),
             self.executor_store.clone(),
+            self.preset_store.clone(),
             sys_tx.clone(),
             Arc::clone(&data),
             input_tx.clone(),
@@ -385,8 +386,8 @@ impl Engine {
             self.preset_store.clone(),
             self.group_store.clone(),
             Some(self.timing.clone()),
-            self.settings.engine.cues_file.clone(),
-            self.settings.engine.default_easing,
+            self.settings.store.cues.clone(),
+            self.settings.default.easing,
         );
 
         let timing_exec = self.timing.clone();

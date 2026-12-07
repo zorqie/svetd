@@ -1,4 +1,6 @@
-use crate::engine::command::{Command, Hold, SystemCommand, TimedCommand, TimingSpec, Value};
+use crate::engine::command::{
+    AtValue, ChannelValue, Command, Hold, SystemCommand, TimedCommand, TimingSpec,
+};
 use crate::engine::fx::{
     Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, SubEffectSpec,
 };
@@ -401,76 +403,150 @@ pub fn parse_command(
     let val_raw = slash_parts[0].trim();
     let timing_slots = &slash_parts[1..];
 
-    if val_raw.starts_with("fx(") && val_raw.ends_with(')') {
+    enum ParsedVal {
+        Level(f32),
+        Preset(String),
+        Effect(EffectSpec),
+    }
+
+    let (parsed_val, timing) = if val_raw.starts_with("fx(") && val_raw.ends_with(')') {
         // D7: Timing slots on @fx(...) are a parse error in Phase 1
         if !timing_slots.is_empty() {
             return Err("Effect envelopes (@fx(...)/...) are not supported in Phase 1".to_string());
         }
-        if let Some(spec) = parse_fx_spec(val_raw) {
-            return Ok(Some(vec![TimedCommand::untimed(Command::StartEffect {
-                target,
-                spec,
-            })]));
-        } else {
-            return Err("Invalid fx() specification".to_string());
-        }
-    }
-
-    if let Some(saved_spec) = state.saved_effects.get(val_raw) {
+        let spec = parse_fx_spec(val_raw).ok_or_else(|| "Invalid fx() specification".to_string())?;
+        (ParsedVal::Effect(spec), TimingSpec::default())
+    } else if let Some(saved_spec) = state.saved_effects.get(val_raw) {
         if !timing_slots.is_empty() {
             return Err("Effect envelopes are not supported in Phase 1".to_string());
         }
-        return Ok(Some(vec![TimedCommand::untimed(Command::StartEffect {
-            target,
-            spec: saved_spec.clone(),
-        })]));
-    }
-
-    let timing = parse_activation_timing_slots(timing_slots)?;
-
-    let mut val_str = if val_raw.ends_with('!') {
-        &val_raw[..val_raw.len() - 1]
+        (ParsedVal::Effect(saved_spec.clone()), TimingSpec::default())
     } else {
-        val_raw
-    };
+        let timing = parse_activation_timing_slots(timing_slots)?;
 
-    let mut multiplier = 1.0;
-    if val_str.ends_with('%') {
-        val_str = &val_str[..val_str.len() - 1];
-        multiplier = 2.55;
-    }
-
-    let command = if val_str.eq_ignore_ascii_case("full") {
-        Command::SetLevel {
-            target,
-            value: Value::Numeric(255.0),
-        }
-    } else if let Ok(num) = val_str.parse::<f32>() {
-        Command::SetLevel {
-            target,
-            value: Value::Numeric(num * multiplier),
-        }
-    } else {
-        let lower = val_str.to_lowercase();
-        if ["red", "green", "blue", "purple", "white"].contains(&lower.as_str()) {
-            Command::SetColor {
-                target,
-                color: Value::Semantic(lower),
-            }
-        } else if ["center", "up", "down"].contains(&lower.as_str()) {
-            Command::SetPosition {
-                target,
-                pos: Value::Semantic(lower),
-            }
+        let mut val_str = if val_raw.ends_with('!') {
+            &val_raw[..val_raw.len() - 1]
         } else {
-            Command::SetLevel {
-                target,
-                value: Value::Semantic(lower),
-            }
+            val_raw
+        };
+
+        let mut multiplier = 1.0;
+        if val_str.ends_with('%') {
+            val_str = &val_str[..val_str.len() - 1];
+            multiplier = 2.55;
         }
+
+        let pv = if val_str.eq_ignore_ascii_case("full") {
+            ParsedVal::Level(255.0)
+        } else if let Ok(num) = val_str.parse::<f32>() {
+            ParsedVal::Level(num * multiplier)
+        } else {
+            ParsedVal::Preset(val_str.to_string())
+        };
+        (pv, timing)
     };
 
-    Ok(Some(vec![TimedCommand::new(command, timing)]))
+    let (ch_opt, at_opt) = split_target(&target)?;
+    let mut out = Vec::new();
+
+    if let Some(channels) = ch_opt {
+        let ch_val = match &parsed_val {
+            ParsedVal::Level(n) => ChannelValue::Level(*n),
+            ParsedVal::Effect(spec) => ChannelValue::Effect(spec.clone()),
+            ParsedVal::Preset(name) => {
+                return Err(format!("Presets ('{}') cannot be applied to raw channels", name));
+            }
+        };
+        out.push(TimedCommand::new(
+            Command::Channel {
+                channels,
+                value: ch_val,
+            },
+            timing.clone(),
+        ));
+    }
+
+    if let Some(at_target) = at_opt {
+        let at_val = match parsed_val {
+            ParsedVal::Level(n) => AtValue::Level(n),
+            ParsedVal::Preset(name) => AtValue::Preset(name),
+            ParsedVal::Effect(spec) => AtValue::Effect(spec),
+        };
+        out.push(TimedCommand::new(
+            Command::At {
+                target: at_target,
+                value: at_val,
+            },
+            timing,
+        ));
+    }
+
+    Ok(Some(out))
+}
+
+fn collect_target_parts(
+    target: &Target,
+    channels: &mut Vec<u16>,
+    fixtures_and_groups: &mut Vec<Target>,
+) -> Result<(), String> {
+    match target {
+        Target::Channels(chs) => {
+            channels.extend(&chs.0);
+            Ok(())
+        }
+        Target::Fixtures(_) | Target::Groups(_) | Target::Parameters(_) => {
+            fixtures_and_groups.push(target.clone());
+            Ok(())
+        }
+        Target::Mixed(items) => {
+            for item in items {
+                collect_target_parts(item, channels, fixtures_and_groups)?;
+            }
+            Ok(())
+        }
+        Target::WithParameters(inner, params) => {
+            let mut inner_channels = Vec::new();
+            let mut inner_at = Vec::new();
+            collect_target_parts(inner, &mut inner_channels, &mut inner_at)?;
+            if !inner_channels.is_empty() {
+                return Err("Raw channels do not have parameters".to_string());
+            }
+            if !inner_at.is_empty() {
+                let at_target = if inner_at.len() == 1 {
+                    inner_at.into_iter().next().unwrap()
+                } else {
+                    Target::Mixed(inner_at)
+                };
+                fixtures_and_groups.push(Target::WithParameters(
+                    Box::new(at_target),
+                    params.clone(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn split_target(target: &Target) -> Result<(Option<ChannelList>, Option<Target>), String> {
+    let mut channels = Vec::new();
+    let mut at_targets = Vec::new();
+    collect_target_parts(target, &mut channels, &mut at_targets)?;
+
+    let ch_opt = if channels.is_empty() {
+        None
+    } else {
+        channels.sort_unstable();
+        channels.dedup();
+        Some(ChannelList(channels))
+    };
+
+    let at_opt = match at_targets.len() {
+        0 => None,
+        1 => Some(at_targets.into_iter().next().unwrap()),
+        _ => Some(Target::Mixed(at_targets)),
+    };
+
+    Ok((ch_opt, at_opt))
 }
 
 fn parse_target(
@@ -846,27 +922,202 @@ mod tests {
         assert!(parse_one("1@100/1/1/1/1/1").is_err());
     }
 
+    fn parse_many(s: &str, state: &mut ParserState) -> Result<Vec<TimedCommand>, String> {
+        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        parse_command(s, state, &mut resolver)?
+            .ok_or_else(|| "None".to_string())
+    }
+
     #[test]
     fn test_parser_semantic_and_fx_with_slashes() {
-        // f1@red/2s -> SetColor(red) + in=2s
+        // f1@red/2s -> At{Preset("red")} + in=2s
         let tc = parse_one("f1@red/2s").unwrap();
-        assert!(matches!(tc.cmd, Command::SetColor { color: Value::Semantic(ref c), .. } if c == "red"));
+        assert!(matches!(
+            tc.cmd,
+            Command::At {
+                value: AtValue::Preset(ref c),
+                ..
+            } if c == "red"
+        ));
         assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
 
         // f1@fx(cycle,0,255,1/2b) -> parses 0.5b inside fx()
         let tc = parse_one("f1@fx(cycle,0,255,1/2b)").unwrap();
-        if let Command::StartEffect { spec, .. } = tc.cmd {
+        if let Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } = tc.cmd
+        {
             if let EffectFn::Cycle { duration, .. } = spec.effect {
                 assert_eq!(duration, EffectDuration::beats(0.5));
             } else {
                 panic!("Expected Cycle");
             }
         } else {
-            panic!("Expected StartEffect");
+            panic!("Expected At::Effect");
         }
 
         // D7: f1@fx(cycle,0,255,1b)/2s -> error in Phase 1
         assert!(parse_one("f1@fx(cycle,0,255,1b)/2s").is_err());
+    }
+
+    #[test]
+    fn test_cp1_to_cp14_command_model() {
+        // CP1: f1@50
+        let cmds = parse_many("f1@50", &mut ParserState::default()).unwrap();
+        assert_eq!(
+            cmds,
+            vec![TimedCommand::untimed(Command::At {
+                target: Target::Fixtures(vec!["F1".into()]),
+                value: AtValue::Level(50.0),
+            })]
+        );
+
+        // CP2: f1@full; f1@50%
+        let full = parse_one("f1@full").unwrap();
+        assert!(matches!(
+            full.cmd,
+            Command::At {
+                value: AtValue::Level(v),
+                ..
+            } if (v - 255.0).abs() < 1e-4
+        ));
+        let pct = parse_one("f1@50%").unwrap();
+        assert!(matches!(
+            pct.cmd,
+            Command::At {
+                value: AtValue::Level(v),
+                ..
+            } if (v - 127.5).abs() < 1e-4
+        ));
+
+        // CP3: f1,f2@Red preserves case
+        let tc = parse_one("f1,f2@Red").unwrap();
+        assert_eq!(
+            tc.cmd,
+            Command::At {
+                target: Target::Fixtures(vec!["F1".into(), "F2".into()]),
+                value: AtValue::Preset("Red".into()),
+            }
+        );
+
+        // CP4: f1@orange -> Preset("orange")
+        let tc = parse_one("f1@orange").unwrap();
+        assert_eq!(
+            tc.cmd,
+            Command::At {
+                target: Target::Fixtures(vec!["F1".into()]),
+                value: AtValue::Preset("orange".into()),
+            }
+        );
+
+        // CP5: gTop,f2@Blue -> one At with Mixed(Fixtures, Groups)
+        let cmds = parse_many("gTop,f2@Blue", &mut ParserState::default()).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0].cmd,
+            Command::At {
+                target: Target::Mixed(_),
+                value: AtValue::Preset(name),
+            } if name == "Blue"
+        ));
+
+        // CP6: 1..3@100
+        let tc = parse_one("1..3@100").unwrap();
+        assert_eq!(
+            tc.cmd,
+            Command::Channel {
+                channels: ChannelList(vec![1, 2, 3]),
+                value: ChannelValue::Level(100.0),
+            }
+        );
+
+        // CP7: 1,f2@50/2s -> Channel + At, both with in=2s
+        let cmds = parse_many("1,f2@50/2s", &mut ParserState::default()).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0].cmd,
+            Command::Channel {
+                channels: ChannelList(vec![1]),
+                value: ChannelValue::Level(50.0),
+            }
+        );
+        assert_eq!(
+            cmds[1].cmd,
+            Command::At {
+                target: Target::Fixtures(vec!["F2".into()]),
+                value: AtValue::Level(50.0),
+            }
+        );
+        assert_eq!(cmds[0].timing.ease_in, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(cmds[1].timing.ease_in, Some(EffectDuration::seconds(2.0)));
+
+        // CP8: 1@Red; 1,f2@Red -> Err
+        assert!(parse_many("1@Red", &mut ParserState::default()).is_err());
+        assert!(parse_many("1,f2@Red", &mut ParserState::default()).is_err());
+
+        // CP9: fx on fixture vs channel
+        assert!(matches!(
+            parse_one("f1@fx(cycle,0,255,1s)").unwrap().cmd,
+            Command::At {
+                value: AtValue::Effect(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_one("1@fx(cycle,0,255,1s)").unwrap().cmd,
+            Command::Channel {
+                value: ChannelValue::Effect(_),
+                ..
+            }
+        ));
+
+        // CP10: saved_effects wins over presets
+        let spec = match parse_one("1@fx(cycle,0,255,1s)").unwrap().cmd {
+            Command::Channel {
+                value: ChannelValue::Effect(s),
+                ..
+            } => s,
+            _ => unreachable!(),
+        };
+        let mut state = ParserState::default();
+        state.saved_effects.insert("Red".into(), spec);
+        let cmds = parse_many("f1@Red", &mut state).unwrap();
+        assert!(matches!(
+            cmds[0].cmd,
+            Command::At {
+                value: AtValue::Effect(_),
+                ..
+            }
+        ));
+
+        // CP11: f1.green@100
+        let tc = parse_one("f1.green@100").unwrap();
+        assert_eq!(
+            tc.cmd,
+            Command::At {
+                target: Target::WithParameters(
+                    Box::new(Target::Fixtures(vec!["F1".into()])),
+                    vec!["Green".into()],
+                ),
+                value: AtValue::Level(100.0),
+            }
+        );
+
+        // CP12: 1.green@100 -> Err
+        assert!(parse_one("1.green@100").is_err());
+
+        // CP13: D7 on fx for fixture and channel -> Err
+        assert!(parse_one("f1@fx(cycle,0,255,1s)/2s").is_err());
+        assert!(parse_one("1@fx(cycle,0,255,1s)/2s").is_err());
+
+        // CP14: 1,f2 then @50 -> reused & split
+        let mut st14 = ParserState::default();
+        assert_eq!(parse_many("1,f2", &mut st14).unwrap().len(), 0);
+        let cmds14 = parse_many("@50", &mut st14).unwrap();
+        assert_eq!(cmds14.len(), 2);
+        assert!(matches!(cmds14[0].cmd, Command::Channel { .. }));
+        assert!(matches!(cmds14[1].cmd, Command::At { .. }));
     }
 
     #[test]

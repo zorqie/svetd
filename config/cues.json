@@ -1,28 +1,17 @@
 {
   "cues": {
-    "q100": {
-      "name": "Top Red",
+    "q11": {
+      "name": "Red1",
       "priority": 50,
       "commands": [
-        "gTop@50",
-        "gTop@Red"
+        "1..48*6@50"
       ]
     },
-    "q301": {
-      "name": "List test step 1",
+    "q12": {
+      "name": "Red2",
       "priority": 50,
       "commands": [
-        "f1@fx(cycle,0,255,1s)"
-      ]
-    },
-    "q99": {
-      "name": "Test Cue",
-      "priority": 50,
-      "commands": [
-        "1..48*3@50",
-        "2..48*6@50",
-        "add q4",
-        "add q4"
+        "4..48*6@50"
       ]
     },
     "q304": {
@@ -58,12 +47,14 @@
         "7,16,25,34,43,52,61,70,79,88@255"
       ]
     },
-    "q2": {
-      "name": "manual test",
-      "priority": 50,
+    "q88": {
+      "name": "Blinder",
+      "priority": 80,
+      "hold": "0.1s",
+      "out": "0.2s",
       "commands": [
-        "1,4,7,10,13,16,19,22@255/3s",
-        "26,29,32,35,38,41,44,47@255/5s"
+        "f1..32@white",
+        "@full"
       ]
     },
     "q5": {
@@ -74,19 +65,36 @@
         "2..48*6@50"
       ]
     },
-    "q12": {
-      "name": "Red2",
+    "q301": {
+      "name": "List test step 1",
       "priority": 50,
       "commands": [
-        "4..48*6@50"
+        "f1@fx(cycle,0,255,1s)"
       ]
     },
-    "q3": {
-      "name": "simple red",
+    "q2": {
+      "name": "manual test",
       "priority": 50,
       "commands": [
-        "f1..32@red",
-        "f1..32@100/3s"
+        "1,4,7,10,13,16,19,22@255/3s",
+        "26,29,32,35,38,41,44,47@255/5s"
+      ]
+    },
+    "q101": {
+      "name": "test2",
+      "priority": 50,
+      "commands": [
+        "add q11",
+        "add q12",
+        "sub q11"
+      ]
+    },
+    "q1": {
+      "name": "Initial Test Cue",
+      "priority": 50,
+      "commands": [
+        "31..35,40,42..54@80/3",
+        "gTop@fx(cycle,0,255,4b)"
       ]
     },
     "q102": {
@@ -109,48 +117,16 @@
         "f1..10@fx(rnd,100,1s)"
       ]
     },
-    "q302": {
-      "name": "List test step 2",
+    "q100": {
+      "name": "Top Red",
       "priority": 50,
       "commands": [
-        "f2@red",
-        "f2@full"
-      ]
-    },
-    "q1": {
-      "name": "Initial Test Cue",
-      "priority": 50,
-      "commands": [
-        "31..35,40,42..54@80/3",
-        "gTop@fx(cycle,0,255,4b)"
-      ]
-    },
-    "q11": {
-      "name": "Red1",
-      "priority": 50,
-      "commands": [
-        "1..48*6@50"
-      ]
-    },
-    "q4": {
-      "name": "simple green",
-      "priority": 50,
-      "commands": [
-        "2..48*3@255",
-        "1..48*3@0/1s"
-      ]
-    },
-    "q101": {
-      "name": "test2",
-      "priority": 50,
-      "commands": [
-        "add q11",
-        "add q12",
-        "sub q11"
+        "gTop@50",
+        "gTop@Red"
       ]
     },
     "q303": {
-      "name": "q405",
+      "name": "Three-O-three",
       "priority": 50,
       "commands": [
         "f1..32@fx(cycle,0,255,2s)",
@@ -163,6 +139,40 @@
         "@red",
         "@green",
         "f1..32.red@fx(cycle,0,255,1s)"
+      ]
+    },
+    "q302": {
+      "name": "List test step 2",
+      "priority": 50,
+      "commands": [
+        "f2@red",
+        "f2@full"
+      ]
+    },
+    "q99": {
+      "name": "Test Cue",
+      "priority": 50,
+      "commands": [
+        "1..48*3@50",
+        "2..48*6@50",
+        "add q4",
+        "add q4"
+      ]
+    },
+    "q3": {
+      "name": "simple red",
+      "priority": 50,
+      "commands": [
+        "f1..32@red",
+        "f1..32@100/3s"
+      ]
+    },
+    "q4": {
+      "name": "simple green",
+      "priority": 50,
+      "commands": [
+        "2..48*3@255",
+        "1..48*3@0/1s"
       ]
     }
   }

@@ -11,16 +11,6 @@ use std::{
     },
 };
 
-// pub struct Param(Arc<AtomicIsize>);
-
-// impl Param {
-//     pub fn new() -> Self {
-//         Self(Arc::new(AtomicIsize::new(0)))
-//     }
-//     pub fn value(&self) -> isize {
-//         self.0.load(Ordering::SeqCst)
-//     }
-// }
 
 pub struct Params {
     map: HashMap<String, Arc<FloatParam>>,
@@ -47,13 +37,6 @@ impl Params {
 
 pub static PARAM_MAP: LazyLock<Mutex<Params>> = LazyLock::new(|| Mutex::new(Params::new()));
 
-// pub static PARAMS: LazyLock<HashMap<String, Arc<FloatParam>>> = LazyLock::new(|| {
-//     let mut m = HashMap::new();
-//     for p in 1..30 {
-//         m.insert(format!("PB{p}"), Arc::new(FloatParam::new(0.)));
-//     }
-//     m
-// });
 
 static NEXT_UPDATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -98,6 +81,14 @@ impl FloatParam {
     pub fn touch(&self) {
         self.last_updated
             .store(Self::next_seq(), Ordering::SeqCst);
+    }
+
+    pub fn pack_priority_seq(priority: u8, seq: u64) -> u64 {
+        ((priority as u64) << 48) | (seq & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    pub fn set_timestamp(&self, value: u64) {
+        self.last_updated.store(value, Ordering::SeqCst);
     }
 
     pub fn clear_timestamp(&self) {

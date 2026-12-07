@@ -117,6 +117,33 @@ impl EffectEngine {
         replace: bool,
         now: Instant,
     ) -> EffectId {
+        self.add_effect_with_priority(
+            param_id,
+            effect,
+            operation,
+            phase_offset,
+            origin,
+            0,
+            0,
+            start_beat,
+            replace,
+            now,
+        )
+    }
+
+    pub fn add_effect_with_priority(
+        &mut self,
+        param_id: ParamId,
+        effect: EffectFn,
+        operation: MathOp,
+        phase_offset: f32,
+        origin: Origin,
+        priority: u8,
+        seq: u64,
+        start_beat: f32,
+        replace: bool,
+        now: Instant,
+    ) -> EffectId {
         // Validate Follow MathOp restriction
         if matches!(&effect, EffectFn::Follow { .. }) {
             assert!(
@@ -182,6 +209,9 @@ impl EffectEngine {
             operation,
             phase_offset,
             origin,
+            priority,
+            seq,
+            suppressed: false,
             state,
         };
 
@@ -240,7 +270,7 @@ impl EffectEngine {
         for &slot_idx in depths {
             if let Some(slot) = self.slots.get(slot_idx) {
                 for entry in slot {
-                    if entry.param_id == param_id {
+                    if entry.param_id == param_id && !entry.instance.suppressed {
                         let out =
                             entry
                                 .instance
@@ -303,15 +333,106 @@ impl EffectEngine {
         self.recompute_param_fx(param_id, tempo_bpm);
     }
 
-    /// A2: Remove all non-Ease effects across ALL origins for a specific parameter.
-    pub fn clear_effects_for(&mut self, param_id: ParamId) {
-        for slot in &mut self.slots {
-            slot.retain(|e| {
-                !(e.param_id == param_id && !matches!(e.instance.effect, EffectFn::Ease { .. }))
-            });
+    /// Update suppression flags for all non-Ease effects on `param_id` based on
+    /// `controlling_static` (highest `(priority, seq)` non-Default static source, including Releasing)
+    /// and any higher `(priority, seq)` `Replace` effect on the same param, then recompute `fx_val`.
+    /// Returns true if any suppressed effect resumed.
+    pub fn update_suppression(
+        &mut self,
+        param_id: ParamId,
+        controlling_static: Option<(&Origin, u8, u64)>,
+        tempo_bpm: f32,
+    ) -> bool {
+        let mut best_replace_fx: Option<(u8, u64)> = None;
+        for slot in &self.slots {
+            for e in slot {
+                if e.param_id == param_id
+                    && !matches!(e.instance.effect, EffectFn::Ease { .. })
+                    && !e.instance.is_playback_master()
+                    && e.instance.operation == MathOp::Replace
+                {
+                    let key = (e.instance.priority, e.instance.seq);
+                    if best_replace_fx.map_or(true, |b| key > b) {
+                        best_replace_fx = Some(key);
+                    }
+                }
+            }
         }
-        self.rebuild_param_slots(param_id);
-        self.recompute_param_fx(param_id, 120.0);
+
+        let mut resumed = false;
+        let mut best_unsuppressed_fx: Option<(u8, u64, Origin)> = None;
+
+        for slot in &mut self.slots {
+            for e in slot {
+                if e.param_id == param_id
+                    && !matches!(e.instance.effect, EffectFn::Ease { .. })
+                    && !e.instance.is_playback_master()
+                {
+                    let key = (e.instance.priority, e.instance.seq);
+                    let beaten_by_static =
+                        controlling_static.map_or(false, |(_, sp, sseq)| (sp, sseq) > key);
+                    let beaten_by_fx = best_replace_fx.map_or(false, |(fp, fseq)| (fp, fseq) > key);
+                    let new_suppressed = beaten_by_static || beaten_by_fx;
+                    if e.instance.suppressed && !new_suppressed {
+                        resumed = true;
+                    }
+                    e.instance.suppressed = new_suppressed;
+                    if !new_suppressed
+                        && best_unsuppressed_fx
+                            .as_ref()
+                            .map_or(true, |(bp, bseq, _)| key > (*bp, *bseq))
+                    {
+                        best_unsuppressed_fx = Some((key.0, key.1, e.instance.origin.clone()));
+                    }
+                }
+            }
+        }
+
+        let controlling: Option<(Origin, u8, u64)> = match (controlling_static, best_unsuppressed_fx) {
+            (Some((so, sp, sseq)), Some((fp, fseq, fo))) => {
+                if (fp, fseq) > (sp, sseq) {
+                    Some((fo, fp, fseq))
+                } else {
+                    Some((so.clone(), sp, sseq))
+                }
+            }
+            (Some((so, sp, sseq)), None) => Some((so.clone(), sp, sseq)),
+            (None, Some((fp, fseq, fo))) => Some((fo, fp, fseq)),
+            (None, None) => None,
+        };
+        let controlling_origin = controlling.as_ref().map(|(o, _, _)| o);
+
+        for slot in &mut self.slots {
+            for e in slot {
+                if e.param_id == param_id && e.instance.is_playback_master() {
+                    let new_suppressed = controlling_origin != Some(&e.instance.origin);
+                    if e.instance.suppressed && !new_suppressed {
+                        resumed = true;
+                    }
+                    e.instance.suppressed = new_suppressed;
+                }
+            }
+        }
+
+        self.recompute_param_fx(param_id, tempo_bpm);
+        let merge_key = match &controlling {
+            Some((_, prio, seq)) => crate::param::FloatParam::pack_priority_seq(*prio, *seq),
+            None => 0,
+        };
+        if let Some(param) = self.registry.get_param(param_id) {
+            param.set_timestamp(merge_key);
+        }
+        resumed
+    }
+
+    pub fn has_playback_master(&self, param_id: ParamId, origin: &Origin) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.iter().any(|e| {
+                e.param_id == param_id
+                    && &e.instance.origin == origin
+                    && e.instance.is_playback_master()
+            })
+        })
     }
 
     /// A3: Remove the playback-master Follow effect for `(param_id, origin)`.
@@ -501,6 +622,10 @@ impl EffectEngine {
                     &self.history,
                 );
 
+                if self.slots[slot_idx][entry_idx].instance.suppressed {
+                    continue;
+                }
+
                 let final_val = self.slots[slot_idx][entry_idx]
                     .instance
                     .operation
@@ -564,11 +689,6 @@ impl EffectEngine {
         if self.history.len() > self.max_history_frames {
             self.history.pop_back();
         }
-    }
-
-    /// Check if any effects are active on a specific parameter.
-    pub fn has_effects_on(&self, param_id: ParamId) -> bool {
-        self.param_slots.contains_key(&param_id)
     }
 
     /// Check if any effects are active.

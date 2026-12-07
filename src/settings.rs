@@ -6,7 +6,9 @@ use crate::engine::fx::Easing;
 pub struct Settings {
     pub web: WebSettings,
     pub osc: OscSettings,
-    pub engine: EngineSettings,
+    pub store: StoreSettings,
+    #[serde(default)]
+    pub default: DefaultSettings,
     pub artnet: ArtnetSettings,
     pub midi: MidiSettings,
 }
@@ -28,23 +30,35 @@ pub struct MidiSettings {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct EngineSettings {
-    pub patch_file: String,
+pub struct StoreSettings {
+    pub patch: String,
     pub profiles_dir: String,
-    pub cues_file: String,
-    pub presets_file: String,
-    pub groups_file: String,
-    pub layout_file: String,
-    pub effects_file: String,
-    pub cue_lists_file: String,
-    pub playbacks_file: String,
-    pub executors_file: String,
-    #[serde(default = "default_easing")]
-    pub default_easing: Easing,
+    pub cues: String,
+    pub presets: String,
+    pub groups: String,
+    pub layout: String,
+    pub effects: String,
+    pub cue_lists: String,
+    pub playbacks: String,
+    pub executors: String,
 }
 
-fn default_easing() -> Easing {
-    Easing::Linear
+/// Default time unit used for commands that don't specify either `s` or `b`, e.g. `f1@100/2`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TimeUnit {
+    #[default]
+    Seconds,
+    Beats,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct DefaultSettings {
+    #[serde(default)]
+    pub easing: Easing,
+    /// Used for commands that don't specify either `s` or `b`, e.g. `f1@100/2`.
+    #[serde(default)]
+    pub time_unit: TimeUnit,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -67,22 +81,75 @@ impl Settings {
             .set_default("web.bind_address", "0.0.0.0:8080")?
             .set_default("osc.bind_address", "127.0.0.1")?
             .set_default("osc.port", 8001)?
-            .set_default("engine.patch_file", "config/patch.json")?
-            .set_default("engine.profiles_dir", "profiles")?
-            .set_default("engine.cues_file", "config/cues.json")?
-            .set_default("engine.presets_file", "config/presets.json")?
-            .set_default("engine.groups_file", "config/groups.json")?
-            .set_default("engine.layout_file", "config/layout.json")?
-            .set_default("engine.effects_file", "config/effects.json")?
-            .set_default("engine.cue_lists_file", "config/cue_lists.json")?
-            .set_default("engine.playbacks_file", "config/playbacks.json")?
-            .set_default("engine.executors_file", "config/executors.json")?
-            .set_default("engine.default_easing", "Linear")?
+            .set_default("store.patch", "config/patch.json")?
+            .set_default("store.profiles_dir", "profiles")?
+            .set_default("store.cues", "config/cues.json")?
+            .set_default("store.presets", "config/presets.json")?
+            .set_default("store.groups", "config/groups.json")?
+            .set_default("store.layout", "config/layout.json")?
+            .set_default("store.effects", "config/effects.json")?
+            .set_default("store.cue_lists", "config/cue_lists.json")?
+            .set_default("store.playbacks", "config/playbacks.json")?
+            .set_default("store.executors", "config/executors.json")?
+            .set_default("default.easing", "Linear")?
+            .set_default("default.time_unit", "seconds")?
             .set_default("artnet.target_ip", "2.0.0.1")?
             .set_default("artnet.universe", 0)?
             .set_default("midi.device_name", "MC-707")?
             .build()?;
 
         s.try_deserialize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_load() {
+        let settings = Settings::new().expect("default settings should deserialize");
+        assert_eq!(settings.store.patch, "config/patch.json");
+        assert_eq!(settings.store.profiles_dir, "profiles");
+        assert_eq!(settings.store.cue_lists, "config/cue_lists.json");
+        assert_eq!(settings.default.easing, Easing::Linear);
+        assert_eq!(settings.default.time_unit, TimeUnit::Seconds);
+    }
+
+    #[test]
+    fn default_time_unit_parses_variants_and_rejects_invalid() {
+        let build_with = |unit: &str| -> Result<Settings, ConfigError> {
+            Config::builder()
+                .set_default("web.bind_address", "0.0.0.0:8080")?
+                .set_default("osc.bind_address", "127.0.0.1")?
+                .set_default("osc.port", 8001)?
+                .set_default("store.patch", "config/patch.json")?
+                .set_default("store.profiles_dir", "profiles")?
+                .set_default("store.cues", "config/cues.json")?
+                .set_default("store.presets", "config/presets.json")?
+                .set_default("store.groups", "config/groups.json")?
+                .set_default("store.layout", "config/layout.json")?
+                .set_default("store.effects", "config/effects.json")?
+                .set_default("store.cue_lists", "config/cue_lists.json")?
+                .set_default("store.playbacks", "config/playbacks.json")?
+                .set_default("store.executors", "config/executors.json")?
+                .set_default("default.easing", "Linear")?
+                .set_default("default.time_unit", unit)?
+                .set_default("artnet.target_ip", "2.0.0.1")?
+                .set_default("artnet.universe", 0)?
+                .set_default("midi.device_name", "MC-707")?
+                .build()?
+                .try_deserialize()
+        };
+
+        assert_eq!(
+            build_with("seconds").unwrap().default.time_unit,
+            TimeUnit::Seconds
+        );
+        assert_eq!(
+            build_with("beats").unwrap().default.time_unit,
+            TimeUnit::Beats
+        );
+        assert!(build_with("minutes").is_err());
     }
 }

@@ -26,6 +26,21 @@ pub struct TimingSpec {
     pub ease_out: Option<EffectDuration>,
 }
 
+/// Format a literal `EffectDuration` as a compact CLI string (e.g. `"2s"`, `"0.5b"`).
+pub fn format_duration(d: &EffectDuration) -> String {
+    use crate::engine::fx::ParamRef;
+    let (val, unit) = match d {
+        EffectDuration::Seconds(ParamRef::Literal(v)) => (*v, "s"),
+        EffectDuration::Beats(ParamRef::Literal(v)) => (*v, "b"),
+        _ => return "0s".to_string(),
+    };
+    if val.fract().abs() < 1e-5 {
+        format!("{}{}", val.round() as i64, unit)
+    } else {
+        format!("{}{}", val, unit)
+    }
+}
+
 impl TimingSpec {
     pub fn is_empty(&self) -> bool {
         self.delay.is_none()
@@ -66,40 +81,26 @@ impl TimingSpec {
 
     /// Format as CLI slash suffix (e.g. `""`, `"/5s"`, `"/1s/2s"`, `"/2s/5s//2s"`).
     pub fn format_cli_suffix(&self) -> String {
-        use crate::engine::fx::ParamRef;
-        fn fmt_dur(d: &EffectDuration) -> String {
-            let (val, unit) = match d {
-                EffectDuration::Seconds(ParamRef::Literal(v)) => (*v, "s"),
-                EffectDuration::Beats(ParamRef::Literal(v)) => (*v, "b"),
-                _ => return "0s".to_string(),
-            };
-            if val.fract().abs() < 1e-5 {
-                format!("{}{}", val.round() as i64, unit)
-            } else {
-                format!("{}{}", val, unit)
-            }
-        }
-
         if self.is_empty() {
             return String::new();
         }
         if self.delay.is_none() && self.hold.is_none() && self.ease_out.is_none() {
             if let Some(ref in_d) = self.ease_in {
-                return format!("/{}", fmt_dur(in_d));
+                return format!("/{}", format_duration(in_d));
             }
         }
         if self.hold.is_none() && self.ease_out.is_none() {
-            let d = self.delay.as_ref().map(fmt_dur).unwrap_or_default();
-            let i = self.ease_in.as_ref().map(fmt_dur).unwrap_or_default();
+            let d = self.delay.as_ref().map(format_duration).unwrap_or_default();
+            let i = self.ease_in.as_ref().map(format_duration).unwrap_or_default();
             return format!("/{}/{}", d, i);
         }
-        let d = self.delay.as_ref().map(fmt_dur).unwrap_or_default();
-        let i = self.ease_in.as_ref().map(fmt_dur).unwrap_or_default();
+        let d = self.delay.as_ref().map(format_duration).unwrap_or_default();
+        let i = self.ease_in.as_ref().map(format_duration).unwrap_or_default();
         let h = match &self.hold {
-            Some(Hold::For(dur)) => fmt_dur(dur),
+            Some(Hold::For(dur)) => format_duration(dur),
             _ => String::new(),
         };
-        let o = self.ease_out.as_ref().map(fmt_dur).unwrap_or_default();
+        let o = self.ease_out.as_ref().map(format_duration).unwrap_or_default();
         format!("/{}/{}/{}/{}", d, i, h, o)
     }
 
@@ -138,19 +139,28 @@ impl Default for Envelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum Value {
-    Numeric(f32),
-    Semantic(String),
+pub enum AtValue {
+    Level(f32),
+    Preset(String),
+    Effect(crate::engine::fx::EffectSpec),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ChannelValue {
+    Level(f32),
+    Effect(crate::engine::fx::EffectSpec),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
-    SetLevel { target: Target, value: Value },
-    SetColor { target: Target, color: Value },
-    SetPosition { target: Target, pos: Value },
-    SetStrobe { target: Target, strobe: Value },
-    SetTempo { bpm: f32 },
-    StartEffect { target: Target, spec: crate::engine::fx::EffectSpec },
+    At {
+        target: Target,
+        value: AtValue,
+    },
+    Channel {
+        channels: crate::engine::target::ChannelList,
+        value: ChannelValue,
+    },
     StopEffect { target: Target },
     IncludeCue { cue: String },
     ExcludeCue { cue: String },

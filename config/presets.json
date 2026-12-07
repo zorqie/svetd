@@ -1,139 +1,226 @@
 {
-  "intensity": {},
-  "color": {
-    "Red": {
+  "Red": {
+    "kind": "Color",
+    "params": {
       "Blue": 0.0,
       "White": 0.0,
       "Green": 0.0,
       "Red": 100.0
-    },
-    "Blue": {
+    }
+  },
+  "Blue": {
+    "kind": "Color",
+    "params": {
       "Red": 0.0,
       "Green": 0.0,
       "White": 0.0,
       "Blue": 100.0
-    },
-    "Green": {
+    }
+  },
+  "Green": {
+    "kind": "Color",
+    "params": {
       "Blue": 0.0,
       "Red": 0.0,
       "Green": 100.0,
       "White": 0.0
-    },
-    "White": {
+    }
+  },
+  "White": {
+    "kind": "Color",
+    "params": {
       "White": 100.0,
       "Red": 100.0,
       "Green": 100.0,
       "Blue": 100.0
-    },
-    "Purple": {
+    }
+  },
+  "Purple": {
+    "kind": "Color",
+    "params": {
       "Blue": 100.0,
       "Red": 50.0,
       "Green": 0.0,
       "White": 0.0
-    },
-    "Orange": {
+    }
+  },
+  "Orange": {
+    "kind": "Color",
+    "params": {
       "Blue": 0.0,
       "Red": 100.0,
       "Green": 25.0,
       "White": 0.0
-    },
-    "Cyan": {
+    }
+  },
+  "Cyan": {
+    "kind": "Color",
+    "params": {
       "Blue": 100.0,
       "Red": 0.0,
       "Green": 100.0,
       "White": 0.0
-    },
-    "Yellow": {
+    }
+  },
+  "Yellow": {
+    "kind": "Color",
+    "params": {
       "Blue": 0.0,
       "Red": 100.0,
       "Green": 100.0,
       "White": 0.0
-    },
-    "Magenta": {
+    }
+  },
+  "Magenta": {
+    "kind": "Color",
+    "params": {
       "Blue": 100.0,
       "Red": 100.0,
       "Green": 0.0,
       "White": 0.0
     }
   },
-  "position": {
-    "Down": {
+  "Down": {
+    "kind": "Position",
+    "params": {
       "Tilt": 0.0
-    },
-    "Center": {
+    }
+  },
+  "Center": {
+    "kind": "Position",
+    "params": {
       "Pan": 50.0,
       "Tilt": 50.0
-    },
-    "Up": {
+    }
+  },
+  "Up": {
+    "kind": "Position",
+    "params": {
       "Tilt": 100.0
-    },
-    "Front": {
+    }
+  },
+  "Front": {
+    "kind": "Position",
+    "params": {
       "Pan": 50.0
-    },
-    "Back": {
+    }
+  },
+  "Back": {
+    "kind": "Position",
+    "params": {
       "Pan": 50.0,
       "Tilt": 50.0
-    },
-    "Left": {
+    }
+  },
+  "Left": {
+    "kind": "Position",
+    "params": {
       "Pan": 100.0,
       "Tilt": 50.0
-    },
-    "Right": {
+    }
+  },
+  "Right": {
+    "kind": "Position",
+    "params": {
       "Pan": 0.0,
       "Tilt": 50.0
     }
   },
-  "beam": {
-    "Wide": {
+  "Wide": {
+    "kind": "Beam",
+    "params": {
       "Zoom": 100.0
-    },
-    "Narrow": {
+    }
+  },
+  "Narrow": {
+    "kind": "Beam",
+    "params": {
       "Zoom": 0.0
-    },
-    "Flood": {
+    }
+  },
+  "Flood": {
+    "kind": "Beam",
+    "params": {
       "Zoom": 100.0,
       "Dimmer": 100.0
-    },
-    "Beam": {
+    }
+  },
+  "Beam": {
+    "kind": "Beam",
+    "params": {
       "Zoom": 0.0,
       "Dimmer": 100.0
-    },
-    "Gobo 1": {
+    }
+  },
+  "Gobo 1": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 8.0
-    },
-    "Gobo 2": {
+    }
+  },
+  "Gobo 2": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 16.0
-    },
-    "Gobo 3": {
+    }
+  },
+  "Gobo 3": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 24.0
-    },
-    "Gobo 4": {
+    }
+  },
+  "Gobo 4": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 32.0
-    },
-    "Gobo 5": {
+    }
+  },
+  "Gobo 5": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 40.0
-    },
-    "Gobo 6": {
+    }
+  },
+  "Gobo 6": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 48.0
-    },
-    "Gobo 7": {
+    }
+  },
+  "Gobo 7": {
+    "kind": "Beam",
+    "params": {
       "Gobo": 56.0
-    },
-    "FrostFull": {
+    }
+  },
+  "FrostFull": {
+    "kind": "Beam",
+    "params": {
       "Frost": 85.0
-    },
-    "FrostHalf": {
+    }
+  },
+  "FrostHalf": {
+    "kind": "Beam",
+    "params": {
       "Frost": 43.0
     }
   },
-  "other": {
-    "LampOn": {
+  "LampOn": {
+    "kind": "Other",
+    "params": {
       "Control": 100.0
-    },
-    "LampOff": {
+    }
+  },
+  "LampOff": {
+    "kind": "Other",
+    "params": {
       "Control": 91.0
-    },
-    "Reset": {
+    }
+  },
+  "Reset": {
+    "kind": "Other",
+    "params": {
       "Control": 170.0
     }
   }

@@ -255,8 +255,9 @@ impl ParameterState {
                 deadline: None,
             },
         );
-        // A1: Do not stamp `last_updated` when seeding defaults so raw channels at 0 stay at timestamp 0.
+        // A1 / B026: Seed defaults with merge key 0 (`Origin::Default`) so untouched channels and fixtures stay at 0.
         param.store_without_timestamp(default_val);
+        param.clear_timestamp();
         Self {
             param,
             pid,
@@ -749,16 +750,28 @@ impl LiveWorkspace {
             .insert(pid, ParameterState::new(param, pid, easeable, default_val));
     }
 
+    pub fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
     pub fn winner_origin(&self, pid: ParamId) -> Option<&Origin> {
         self.param_states
             .get(&pid)
             .map(|s| s.current_winner().0)
     }
 
-    pub fn has_only_default(&self, pid: ParamId) -> bool {
-        self.param_states.get(&pid).map_or(true, |s| {
-            s.active_sources.keys().all(|o| *o == Origin::Default)
-        })
+    /// Return the highest `(priority, seq)` non-Default static source on `pid`
+    /// across `Activating`, `Active`, and `Releasing` states (if any).
+    pub fn controlling_static(&self, pid: ParamId) -> Option<(&Origin, u8, u64)> {
+        let state = self.param_states.get(&pid)?;
+        state
+            .active_sources
+            .iter()
+            .filter(|(orig, _)| **orig != Origin::Default)
+            .max_by(|(_, a), (_, b)| a.priority.cmp(&b.priority).then(a.seq.cmp(&b.seq)))
+            .map(|(orig, entry)| (orig, entry.priority, entry.seq))
     }
 
     pub fn activate(
@@ -773,8 +786,7 @@ impl LiveWorkspace {
         current_beat: f32,
         bpm: f32,
     ) -> WorkspaceUpdate {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        let seq = self.alloc_seq();
         let state = self
             .param_states
             .entry(pid)

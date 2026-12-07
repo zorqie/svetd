@@ -92,6 +92,9 @@ pub struct EffectInstance {
     pub operation: MathOp,
     pub phase_offset: f32,
     pub origin: Origin,
+    pub priority: u8,
+    pub seq: u64,
+    pub suppressed: bool,
     pub state: EffectState,
 }
 

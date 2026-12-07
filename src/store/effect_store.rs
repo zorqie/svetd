@@ -1,4 +1,4 @@
-use crate::engine::command::Command;
+use crate::engine::command::{AtValue, ChannelValue, Command};
 use crate::engine::fx::EffectSpec;
 use crate::input::parser::{PARSER_STATE, ParserState, parse_command};
 use serde::{Deserialize, Serialize};
@@ -34,8 +34,18 @@ impl EffectStore {
                         // TODO allow referencing effects by id or name, similar to cues and groups
                         if let Ok(Some(cmds)) = parse_command(&dummy_cmd, &mut state, &mut dummy_resolver) {
                             for timed in cmds {
-                                if let Command::StartEffect { spec, .. } = timed.cmd {
-                                    effect.spec = Some(spec);
+                                match timed.cmd {
+                                    Command::At {
+                                        value: AtValue::Effect(spec),
+                                        ..
+                                    }
+                                    | Command::Channel {
+                                        value: ChannelValue::Effect(spec),
+                                        ..
+                                    } => {
+                                        effect.spec = Some(spec);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

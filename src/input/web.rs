@@ -13,6 +13,7 @@ use tower_http::cors::CorsLayer;
 use crate::store::cue_store::CueStore;
 use crate::store::group_store::GroupStore;
 use crate::store::layout_store::LayoutStore;
+use crate::store::preset_store::PresetStore;
 use crate::engine::fixture::Fixture;
 
 #[derive(Deserialize)]
@@ -74,6 +75,7 @@ pub fn start_web_server(
     group_store: Arc<RwLock<GroupStore>>,
     layout_store: Arc<RwLock<LayoutStore>>,
     executor_store: Arc<RwLock<crate::store::executor_store::ExecutorStore>>,
+    preset_store: Arc<RwLock<PresetStore>>,
     sys_tx: crossbeam_channel::Sender<Vec<crate::engine::command::SystemCommand>>,
     dmx_data: Arc<RwLock<Vec<u8>>>,
     input_tx: crossbeam_channel::Sender<crate::input::InputCommand>,
@@ -90,6 +92,7 @@ pub fn start_web_server(
             let group_store_clone = group_store.clone();
             let layout_store_clone = layout_store.clone();
             let executor_store_clone = executor_store.clone();
+            let preset_store_clone = preset_store.clone();
             let input_tx_clone = input_tx.clone();
 
             io.ns("/", move |socket: SocketRef| {
@@ -142,14 +145,17 @@ pub fn start_web_server(
                     }
                 }
 
-                for (id, cue) in cue_store_clone.read().unwrap().cues.iter() {
-                    cues.push(json!({
-                        "id": id,
-                        "name": cue.name,
-                        "priority": cue.priority,
-                        "commands": cue.commands,
-                        "parsed_commands": cue.parsed_commands
-                    }));
+                {
+                    let presets = preset_store_clone.read().unwrap();
+                    for (id, cue) in cue_store_clone.read().unwrap().cues.iter() {
+                        cues.push(json!({
+                            "id": id,
+                            "name": cue.name,
+                            "priority": cue.priority,
+                            "commands": cue.commands,
+                            "rows": crate::input::display::command_rows(&cue.parsed_commands, &presets)
+                        }));
+                    }
                 }
 
                 let mut dmx_obj = serde_json::Map::new();
