@@ -135,8 +135,8 @@ impl CueStore {
                 for (id, cue) in store.cues.iter_mut() {
                     cue.parse_raw_commands_with_id(id);
                 }
-                // Re-save to normalize legacy `raw_commands` field into `commands`
-                store.save_to_file(path);
+                // No longer necessary to re-save to normalize legacy `raw_commands` field into `commands`
+                // store.save_to_file(path);
                 return store;
             } else {
                 log::warn!("Could not parse cues file");

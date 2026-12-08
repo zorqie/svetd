@@ -1,5 +1,6 @@
 use axum::routing::post;
 use axum::{Json, Router};
+use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use socketioxide::{SocketIo, extract::SocketRef};
@@ -95,7 +96,7 @@ pub fn start_web_server(
             let preset_store_clone = preset_store.clone();
             let input_tx_clone = input_tx.clone();
 
-            io.ns("/", move |socket: SocketRef| {
+            io.ns("/", async move |socket: SocketRef| {
                 let mut heads = Vec::new();
                 let mut cues = Vec::new();
                 let mut profiles_map = HashMap::new();
@@ -153,14 +154,13 @@ pub fn start_web_server(
                             "name": cue.name,
                             "priority": cue.priority,
                             "commands": cue.commands,
+                            "hold": cue.hold,
+                            "ease_in": cue.ease_in,
+                            "ease_out": cue.ease_out,
+                            "override_times": cue.override_times,
                             "rows": crate::input::display::command_rows(&cue.parsed_commands, &presets)
                         }));
                     }
-                }
-
-                let mut dmx_obj = serde_json::Map::new();
-                for (i, &val) in dmx_data_clone.read().unwrap().iter().enumerate() {
-                    dmx_obj.insert((i + 1).to_string(), json!(val));
                 }
 
                 let init_msg = json!({
@@ -173,32 +173,42 @@ pub fn start_web_server(
                         "executors": executor_store_clone.read().unwrap().executors,
                         "executor_pages": executor_store_clone.read().unwrap().pages
                     },
-                    "profiles": profiles_map,
-                    "dmx": dmx_obj
+                    "profiles": profiles_map
                 });
 
-                let _ = socket.emit("init", init_msg);
+                let _ = socket.emit("init", &init_msg);
+
+                let snapshot = Bytes::copy_from_slice(&dmx_data_clone.read().unwrap());
+                let _ = socket.emit("update", &snapshot);
 
                 // Setup raw WebSocket input triggers
                 let input_tx_inner = input_tx_clone.clone();
-                socket.on("input", move |socketioxide::extract::Data(payload): socketioxide::extract::Data<SocketInputPayload>| {
+                socket.on("input", async move |socketioxide::extract::Data(payload): socketioxide::extract::Data<SocketInputPayload>| {
                     if let Some(cmd) = parse_socket_input(&payload.path, payload.value.unwrap_or(0.0)) {
                         let _ = input_tx_inner.send(cmd);
                     }
                 });
+            });
 
-                let socket_clone = socket.clone();
-                let dmx_data_task = dmx_data_clone.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        let mut update_obj = serde_json::Map::new();
-                        for (i, &val) in dmx_data_task.read().unwrap().iter().enumerate() {
-                            update_obj.insert((i + 1).to_string(), json!(val));
+            // Broadcast DMX universe at ~30 Hz as a binary frame, only when changed
+            let io_dmx = io.clone();
+            let dmx_data_broadcast = dmx_data.clone();
+            tokio::spawn(async move {
+                let mut last_sent = Bytes::new();
+                let mut interval = tokio::time::interval(Duration::from_millis(33));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let snapshot = {
+                        let guard = dmx_data_broadcast.read().unwrap();
+                        if !last_sent.is_empty() && guard.as_slice() == last_sent.as_ref() {
+                            continue;
                         }
-                        let _ = socket_clone.emit("update", json!(update_obj));
-                    }
-                });
+                        Bytes::copy_from_slice(&guard)
+                    };
+                    let _ = io_dmx.emit("update", &snapshot).await;
+                    last_sent = snapshot;
+                }
             });
 
             // Spawn task to read SyncEvents from engine and broadcast to all sockets
@@ -215,7 +225,7 @@ pub fn start_web_server(
                                 } else {
                                     format!("Level/{}", target)
                                 };
-                                let _ = io_inner.emit("sync", json!({ "path": path, "value": value }));
+                                let _ = io_inner.emit("sync", &json!({ "path": path, "value": value })).await;
                             }
                             crate::input::SyncEvent::Button { target, pressed } => {
                                 let path = if target.starts_with("PB") {
@@ -223,7 +233,7 @@ pub fn start_web_server(
                                 } else {
                                     target.clone()
                                 };
-                                let _ = io_inner.emit("sync", json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } }));
+                                let _ = io_inner.emit("sync", &json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } })).await;
                             }
                         }
                     });
