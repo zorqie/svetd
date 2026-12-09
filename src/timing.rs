@@ -1,5 +1,5 @@
 #![allow(unused)]
-use crossbeam_channel::Sender;
+use tokio::sync::mpsc::UnboundedSender;
 use log::{debug, trace};
 use rusty_link::{AblLink, SessionState};
 use std::{
@@ -12,8 +12,8 @@ pub enum Timing {
     ChangeBpm(f32),
 }
 
-pub fn start_timer() -> Sender<Timing> {
-    let (tx, rx) = crossbeam_channel::unbounded();
+pub fn start_timer() -> UnboundedSender<Timing> {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut t = Timer::default();
     
     tx

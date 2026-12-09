@@ -1,19 +1,21 @@
 {
   "cues": {
+    "q99": {
+      "name": "Test Cue",
+      "priority": 50,
+      "commands": [
+        "1..48*3@50",
+        "2..48*6@50",
+        "add q4",
+        "add q4"
+      ]
+    },
     "q2": {
       "name": "manual test",
       "priority": 50,
       "commands": [
         "1,4,7,10,13,16,19,22@255/3s",
         "26,29,32,35,38,41,44,47@255/5s"
-      ]
-    },
-    "q4": {
-      "name": "simple green",
-      "priority": 50,
-      "commands": [
-        "2..48*3@255",
-        "1..48*3@0/1s"
       ]
     },
     "q11": {
@@ -23,14 +25,11 @@
         "1..48*6@50"
       ]
     },
-    "q88": {
-      "name": "Blinder",
-      "priority": 80,
-      "hold": "0.1s",
-      "out": "0.2s",
+    "q301": {
+      "name": "List test step 1",
+      "priority": 50,
       "commands": [
-        "f1..32@white",
-        "@full"
+        "f1,f3,f5,f7@fx(cycle,0,255,0.5b)"
       ]
     },
     "q12": {
@@ -40,35 +39,12 @@
         "4..48*6@50"
       ]
     },
-    "q303": {
-      "name": "Three-O-three",
+    "q1": {
+      "name": "Initial Test Cue",
       "priority": 50,
       "commands": [
-        "f1..32@fx(cycle,0,255,2s)",
-        "@blue",
-        "f1..32@fx(cycle,0,255,1s)",
-        "@full",
-        "@0/2s",
-        "f1..32@fx(cycle,0,255,0.5s)",
-        "@white",
-        "@red",
-        "@green",
-        "f1..32.red@fx(cycle,0,255,1s)"
-      ]
-    },
-    "q301": {
-      "name": "List test step 1",
-      "priority": 50,
-      "commands": [
-        "f1@fx(cycle,0,255,1s)"
-      ]
-    },
-    "q302": {
-      "name": "List test step 2",
-      "priority": 50,
-      "commands": [
-        "f2@red",
-        "f2@full"
+        "31..35,40,42..54@80/3",
+        "gTop@fx(cycle,0,255,4b)"
       ]
     },
     "q101": {
@@ -80,12 +56,56 @@
         "sub q11"
       ]
     },
-    "q1": {
-      "name": "Initial Test Cue",
+    "q302": {
+      "name": "List test step 2",
       "priority": 50,
       "commands": [
-        "31..35,40,42..54@80/3",
-        "gTop@fx(cycle,0,255,4b)"
+        "f2,f4,f6,f8@red",
+        "@full"
+      ]
+    },
+    "q3": {
+      "name": "simple red",
+      "priority": 50,
+      "commands": [
+        "f1..32@red",
+        "f1..32@100/3s"
+      ]
+    },
+    "q102": {
+      "name": "q33",
+      "priority": 50,
+      "commands": [
+        "f1.red@84",
+        "f1@full",
+        "f2@full",
+        "f2.red@0",
+        "f2.green@50",
+        "@100",
+        ".blue@100",
+        "f3..5@blue",
+        "@full",
+        "f5..10@full/2",
+        "@red",
+        "@fx(cycle,100,1s)",
+        "f1..10@fx(cycle,100,1s)",
+        "f1..10@fx(rnd,100,1s)"
+      ]
+    },
+    "q4": {
+      "name": "simple green",
+      "priority": 50,
+      "commands": [
+        "2..48*3@255",
+        "1..48*3@0/1s"
+      ]
+    },
+    "q305": {
+      "name": "Redding",
+      "priority": 50,
+      "commands": [
+        "f1..16@fx(cycle,0,255,sine,1s,width=10)",
+        "@red"
       ]
     },
     "q100": {
@@ -129,6 +149,22 @@
         "7,16,25,34,43,52,61,70,79,88@255"
       ]
     },
+    "q303": {
+      "name": "Three-O-three",
+      "priority": 50,
+      "commands": [
+        "f1..32@fx(cycle,0,255,2s)",
+        "@blue",
+        "f1..32@fx(cycle,0,255,1s)",
+        "@full",
+        "@0/2s",
+        "f1..32@fx(cycle,0,255,0.5s)",
+        "@white",
+        "@red",
+        "@green",
+        "f1..32.red@fx(cycle,0,255,1s)"
+      ]
+    },
     "q5": {
       "name": "Top Candy",
       "priority": 50,
@@ -137,42 +173,14 @@
         "2..48*6@50"
       ]
     },
-    "q99": {
-      "name": "Test Cue",
-      "priority": 50,
+    "q88": {
+      "name": "Blinder",
+      "priority": 80,
+      "hold": "0.1s",
+      "out": "0.2s",
       "commands": [
-        "1..48*3@50",
-        "2..48*6@50",
-        "add q4",
-        "add q4"
-      ]
-    },
-    "q3": {
-      "name": "simple red",
-      "priority": 50,
-      "commands": [
-        "f1..32@red",
-        "f1..32@100/3s"
-      ]
-    },
-    "q102": {
-      "name": "q33",
-      "priority": 50,
-      "commands": [
-        "f1.red@84",
-        "f1@full",
-        "f2@full",
-        "f2.red@0",
-        "f2.green@50",
-        "@100",
-        ".blue@100",
-        "f3..5@blue",
-        "@full",
-        "f5..10@full/2",
-        "@red",
-        "@fx(cycle,100,1s)",
-        "f1..10@fx(cycle,100,1s)",
-        "f1..10@fx(rnd,100,1s)"
+        "f1..32@white",
+        "@full"
       ]
     }
   }

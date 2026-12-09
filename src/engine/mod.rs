@@ -1,4 +1,6 @@
+pub mod bus;
 pub mod command;
+pub mod events;
 pub mod fixture;
 pub mod fx;
 pub mod patch;
@@ -19,10 +21,10 @@ use crate::engine::fixture::Fixture;
 use crate::engine::fx::EffectEngine;
 use crate::engine::processor::CommandProcessor;
 use crate::engine::{command::SystemCommand, profile::OflProfile};
-use crate::store::cue_store::CueStore;
+use crate::store::show::Show;
 use crate::{
     output::artnet::ArtNetSender,
-    param::{FloatParam},
+    param::FloatParam,
     timing::Timer,
 };
 
@@ -53,28 +55,23 @@ pub struct Engine {
     // pub params: Params,
     pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
-    pub cue_store: Arc<RwLock<CueStore>>,
-    pub cue_list_store: Arc<RwLock<crate::store::cue_list_store::CueListStore>>,
-    pub preset_store: Arc<RwLock<crate::store::preset_store::PresetStore>>,
-    pub group_store: Arc<RwLock<crate::store::group_store::GroupStore>>,
-    pub layout_store: Arc<RwLock<crate::store::layout_store::LayoutStore>>,
+    pub show: Arc<Show>,
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
-    pub playback_store: Arc<RwLock<crate::store::playback_store::PlaybackStore>>,
-    pub executor_store: Arc<RwLock<crate::store::executor_store::ExecutorStore>>,
     pub settings: crate::settings::Settings,
 }
 
 impl Engine {
     pub fn new(settings: crate::settings::Settings) -> Self {
+        let show = Arc::new(Show::load_from_settings(&settings.store));
+
         let mut fixtures: HashMap<String, Arc<Fixture>> = HashMap::new();
         let mut profiles: HashMap<String, Arc<OflProfile>> = HashMap::new();
 
-        if let Some(patch_store) =
-            crate::engine::patch::PatchStore::load_from_file(&settings.store.patch)
         {
-            for (id, entry) in patch_store.fixtures {
+            let patch_store = show.patch.read().unwrap();
+            for (id, entry) in &patch_store.fixtures {
                 let profile_path =
                     format!("{}/{}.json", settings.store.profiles_dir, entry.profile);
 
@@ -89,7 +86,7 @@ impl Engine {
                     .clone();
 
                 fixtures.insert(
-                    id,
+                    id.clone(),
                     Arc::new(Fixture::new(
                         &entry.name,
                         entry.address,
@@ -98,8 +95,6 @@ impl Engine {
                     )),
                 );
             }
-        } else {
-            log::warn!("Could not load {}", settings.store.patch);
         }
 
         let mut raw_channels = Vec::with_capacity(512);
@@ -107,11 +102,9 @@ impl Engine {
             raw_channels.push(Arc::new(crate::param::FloatParam::new_with_time(0.0, 0)));
         }
 
-        // Load and hydrate playbacks configuration
-        let playback_store_data = crate::store::playback_store::PlaybackStore::load_from_file(
-            &settings.store.playbacks,
-        );
+        // Hydrate playbacks configuration
         {
+            let playback_store_data = show.playbacks.read().unwrap();
             let mut playbacks_lock = crate::param::playback::PLAYBACKS.write().unwrap();
             for (name, config) in &playback_store_data.playbacks {
                 playbacks_lock.insert(
@@ -183,43 +176,9 @@ impl Engine {
             // params: Params::new(), 
             fixtures: Arc::new(fixtures),
             effect_engine: Arc::new(RwLock::new(effect_engine)),
-            cue_store: {
-                let _ = crate::store::effect_store::EffectStore::load_from_file(
-                    &settings.store.effects,
-                );
-                Arc::new(RwLock::new(CueStore::load_from_file(
-                    &settings.store.cues,
-                )))
-            },
-            cue_list_store: Arc::new(RwLock::new(
-                crate::store::cue_list_store::CueListStore::load_from_file(
-                    &settings.store.cue_lists,
-                )
-                .unwrap_or_default(),
-            )),
-            preset_store: Arc::new(RwLock::new(
-                crate::store::preset_store::PresetStore::load_from_file(
-                    &settings.store.presets,
-                ),
-            )),
-            group_store: Arc::new(RwLock::new(
-                crate::store::group_store::GroupStore::load_from_file(&settings.store.groups)
-                    .unwrap_or_default(),
-            )),
-            layout_store: Arc::new(RwLock::new(
-                crate::store::layout_store::LayoutStore::load_from_file(
-                    &settings.store.layout,
-                )
-                .unwrap_or_default(),
-            )),
+            show,
             raw_channels: Arc::new(raw_channels),
             ptr_to_param_id: Arc::new(ptr_to_param_id),
-            playback_store: Arc::new(RwLock::new(playback_store_data)),
-            executor_store: Arc::new(RwLock::new(
-                crate::store::executor_store::ExecutorStore::load_from_file(
-                    &settings.store.executors,
-                ),
-            )),
             settings,
         }
     }
@@ -227,25 +186,22 @@ impl Engine {
     pub fn start(&self) {
         {
             let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-            state.cue_store = Some(self.cue_store.clone());
-            state.group_store = Some(self.group_store.clone());
+            state.cue_store = Some(self.show.cues.clone());
+            state.group_store = Some(self.show.groups.clone());
         }
-        let data = Arc::new(RwLock::new(vec![0u8; 512]));
+        let (bus, mut receivers) = crate::engine::bus::EngineBus::new();
 
-        let data_clone = Arc::clone(&data);
         let a = ArtNetSender::new(
             &self.settings.artnet.target_ip,
             self.settings.artnet.universe.into(),
         );
-        a.start(data_clone);
+        a.start(Arc::clone(&bus.dmx));
 
-        let data_clone = Arc::clone(&data);
+        let data_clone = Arc::clone(&bus.dmx);
         let fixtures = self.fixtures.clone();
         let effect_engine_render = self.effect_engine.clone();
         let timing = self.timing.clone();
         let raw_channels = self.raw_channels.clone();
-
-        let (sys_tx, sys_rx) = crossbeam_channel::unbounded::<Vec<SystemCommand>>();
 
         // Render thread (~50 Hz)
         thread::spawn(move || {
@@ -271,28 +227,18 @@ impl Engine {
             }
         });
 
-        let (input_tx, input_rx) = crossbeam_channel::unbounded::<crate::input::InputCommand>();
-        let (sync_tx, sync_rx) = crossbeam_channel::unbounded::<crate::input::SyncEvent>();
-
-        crate::input::cli::start_cli_thread(sys_tx.clone());
+        crate::input::cli::start_cli_thread(bus.commands.clone());
         crate::input::web::start_web_server(
             self.settings.web.clone(),
+            self.show.clone(),
             self.fixtures.clone(),
-            self.cue_store.clone(),
-            self.group_store.clone(),
-            self.layout_store.clone(),
-            self.executor_store.clone(),
-            self.preset_store.clone(),
-            sys_tx.clone(),
-            Arc::clone(&data),
-            input_tx.clone(),
-            sync_rx,
+            bus.clone(),
         );
 
-        crate::input::osc::start_osc_thread(self.settings.osc.clone(), input_tx.clone());
-        crate::input::midi::start_midi_thread(self.settings.midi.clone(), input_tx.clone());
-        let sys_tx_input = sys_tx.clone();
-        let sync_tx_input = sync_tx.clone();
+        crate::input::osc::start_osc_thread(self.settings.osc.clone(), bus.clone());
+        crate::input::midi::start_midi_thread(self.settings.midi.clone(), bus.clone());
+        let sys_tx_input = bus.commands.clone();
+        let sync_tx_input = bus.sync.clone();
 
         thread::spawn(move || {
             let route_playback =
@@ -323,54 +269,52 @@ impl Engine {
                     }
                 };
 
-            loop {
-                if let Ok(cmd) = input_rx.recv() {
-                    match cmd {
-                        crate::input::InputCommand::SetLevel {
-                            target,
+            while let Some(cmd) = receivers.inputs.blocking_recv() {
+                match cmd {
+                    crate::input::InputCommand::SetLevel {
+                        target,
+                        value,
+                        source: _,
+                    } => {
+                        if target.starts_with("PB") {
+                            let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                            if let Some(pb) = playbacks.get(&target) {
+                                let scaled_level = value * 255.0;
+                                if let Some(play_cmd) = pb.set_level(scaled_level) {
+                                    let sys_cmds =
+                                        route_playback(&target, play_cmd, &pb.cue_list);
+                                    if !sys_cmds.is_empty() {
+                                        let _ = sys_tx_input.send(sys_cmds);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = sync_tx_input.send(crate::input::SyncEvent::Level {
+                            target: target.clone(),
                             value,
-                            source: _,
-                        } => {
-                            if target.starts_with("PB") {
-                                let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
-                                if let Some(pb) = playbacks.get(&target) {
-                                    let scaled_level = value * 255.0;
-                                    if let Some(play_cmd) = pb.set_level(scaled_level) {
-                                        let sys_cmds =
-                                            route_playback(&target, play_cmd, &pb.cue_list);
-                                        if !sys_cmds.is_empty() {
-                                            let _ = sys_tx_input.send(sys_cmds);
-                                        }
+                        });
+                    }
+                    crate::input::InputCommand::SetButton {
+                        target,
+                        pressed,
+                        source: _,
+                    } => {
+                        if target.starts_with("PB") {
+                            let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                            if let Some(pb) = playbacks.get(&target) {
+                                if let Some(play_cmd) = pb.handle_flash(pressed) {
+                                    let sys_cmds =
+                                        route_playback(&target, play_cmd, &pb.cue_list);
+                                    if !sys_cmds.is_empty() {
+                                        let _ = sys_tx_input.send(sys_cmds);
                                     }
                                 }
                             }
-                            let _ = sync_tx_input.send(crate::input::SyncEvent::Level {
-                                target: target.clone(),
-                                value,
-                            });
                         }
-                        crate::input::InputCommand::SetButton {
-                            target,
+                        let _ = sync_tx_input.send(crate::input::SyncEvent::Button {
+                            target: target.clone(),
                             pressed,
-                            source: _,
-                        } => {
-                            if target.starts_with("PB") {
-                                let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
-                                if let Some(pb) = playbacks.get(&target) {
-                                    if let Some(play_cmd) = pb.handle_flash(pressed) {
-                                        let sys_cmds =
-                                            route_playback(&target, play_cmd, &pb.cue_list);
-                                        if !sys_cmds.is_empty() {
-                                            let _ = sys_tx_input.send(sys_cmds);
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = sync_tx_input.send(crate::input::SyncEvent::Button {
-                                target: target.clone(),
-                                pressed,
-                            });
-                        }
+                        });
                     }
                 }
             }
@@ -381,63 +325,80 @@ impl Engine {
             self.raw_channels.clone(),
             self.ptr_to_param_id.clone(),
             self.effect_engine.clone(),
-            self.cue_store.clone(),
-            self.cue_list_store.clone(),
-            self.preset_store.clone(),
-            self.group_store.clone(),
+            self.show.clone(),
             Some(self.timing.clone()),
             self.settings.store.cues.clone(),
             self.settings.default.easing,
         );
+        processor.attach_event_bus(bus.events.clone(), bus.state.clone());
 
         let timing_exec = self.timing.clone();
 
         // Command & Deadline Thread
         thread::spawn(move || {
-            loop {
-                let (beat, bpm) = {
-                    let t = timing_exec.read().unwrap();
-                    (t.beat_progression(), t.beats_per_minute())
-                };
-                let now = Instant::now();
-                processor.advance(now, beat, bpm);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                loop {
+                    let (beat, bpm) = {
+                        let t = timing_exec.read().unwrap();
+                        (t.beat_progression(), t.beats_per_minute())
+                    };
+                    let now = Instant::now();
+                    processor.advance(now, beat, bpm);
 
-                let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
-                let recv_res = if let Some(dl) = dl_opt {
-                    let mut timeout = dl.saturating_duration_since(Instant::now());
-                    if has_beat {
-                        timeout = timeout.min(Duration::from_millis(20));
-                    }
-                    sys_rx.recv_timeout(timeout).map(Some)
-                } else if has_beat {
-                    sys_rx.recv_timeout(Duration::from_millis(20)).map(Some)
-                } else {
-                    sys_rx
-                        .recv()
-                        .map(Some)
-                        .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected)
-                };
+                    let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
+                    let wait_dur = match (dl_opt, has_beat) {
+                        (Some(dl), true) => Some(
+                            dl.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(20)),
+                        ),
+                        (Some(dl), false) => Some(dl.saturating_duration_since(Instant::now())),
+                        (None, true) => Some(Duration::from_millis(20)),
+                        (None, false) => None,
+                    };
 
-                match recv_res {
-                    Ok(Some(sys_cmds)) => {
-                        let (beat, bpm) = {
-                            let t = timing_exec.read().unwrap();
-                            (t.beat_progression(), t.beats_per_minute())
-                        };
-                        let now = Instant::now();
-                        processor.advance(now, beat, bpm);
-                        processor.handle(sys_cmds, now, beat, bpm);
+                    enum RecvOutcome {
+                        Cmds(Vec<SystemCommand>),
+                        Timeout,
+                        Closed,
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                        let (beat, bpm) = {
-                            let t = timing_exec.read().unwrap();
-                            (t.beat_progression(), t.beats_per_minute())
-                        };
-                        processor.advance(Instant::now(), beat, bpm);
+
+                    let outcome = match wait_dur {
+                        Some(d) => match tokio::time::timeout(d, receivers.commands.recv()).await {
+                            Ok(Some(cmds)) => RecvOutcome::Cmds(cmds),
+                            Ok(None) => RecvOutcome::Closed,
+                            Err(_) => RecvOutcome::Timeout,
+                        },
+                        None => match receivers.commands.recv().await {
+                            Some(cmds) => RecvOutcome::Cmds(cmds),
+                            None => RecvOutcome::Closed,
+                        },
+                    };
+
+                    match outcome {
+                        RecvOutcome::Cmds(sys_cmds) => {
+                            let (beat, bpm) = {
+                                let t = timing_exec.read().unwrap();
+                                (t.beat_progression(), t.beats_per_minute())
+                            };
+                            let now = Instant::now();
+                            processor.advance(now, beat, bpm);
+                            processor.handle(sys_cmds, now, beat, bpm);
+                        }
+                        RecvOutcome::Timeout => {
+                            let (beat, bpm) = {
+                                let t = timing_exec.read().unwrap();
+                                (t.beat_progression(), t.beats_per_minute())
+                            };
+                            processor.advance(Instant::now(), beat, bpm);
+                        }
+                        RecvOutcome::Closed => break,
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) | Ok(None) => break,
                 }
-            }
+            });
         });
     }
 }

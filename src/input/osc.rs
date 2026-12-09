@@ -4,11 +4,12 @@ use std::thread;
 
 use log::{debug, error};
 use rosc::{OscPacket, OscType};
+use crate::engine::bus::EngineBus;
 use crate::input::{InputCommand, InputTriggerSource};
 
 pub fn start_osc_thread(
     settings: crate::settings::OscSettings,
-    input_tx: crossbeam_channel::Sender<InputCommand>,
+    bus: EngineBus,
 ) {
     let osc_socket = Arc::new(
         UdpSocket::bind((settings.bind_address.as_str(), settings.port))
@@ -23,7 +24,7 @@ pub fn start_osc_thread(
             match osc_socket.recv_from(&mut buf) {
                 Ok((size, _addr)) => {
                     if let Ok((_, packet)) = rosc::decoder::decode_udp(&buf[..size]) {
-                        handle_packet(packet, &input_tx);
+                        handle_packet(packet, &bus.inputs);
                     }
                 }
                 Err(e) => {
@@ -35,7 +36,7 @@ pub fn start_osc_thread(
     });
 }
 
-fn handle_packet(packet: OscPacket, input_tx: &crossbeam_channel::Sender<InputCommand>) {
+fn handle_packet(packet: OscPacket, input_tx: &tokio::sync::mpsc::UnboundedSender<InputCommand>) {
     match packet {
         OscPacket::Message(msg) => {
             let addr: Vec<&str> = msg.addr.split("/").collect();

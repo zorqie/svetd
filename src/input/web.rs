@@ -5,17 +5,16 @@ use serde::Deserialize;
 use serde_json::json;
 use socketioxide::{SocketIo, extract::SocketRef};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
 
-use crate::store::cue_store::CueStore;
-use crate::store::group_store::GroupStore;
-use crate::store::layout_store::LayoutStore;
-use crate::store::preset_store::PresetStore;
+use crate::engine::bus::EngineBus;
+use crate::engine::events::EngineEvent;
 use crate::engine::fixture::Fixture;
+use crate::store::show::Show;
 
 #[derive(Deserialize)]
 struct ConsoleReqForm {
@@ -71,118 +70,32 @@ fn parse_socket_input(path: &str, value: f32) -> Option<crate::input::InputComma
 
 pub fn start_web_server(
     settings: crate::settings::WebSettings,
+    show: Arc<Show>,
     fixtures: Arc<HashMap<String, Arc<Fixture>>>,
-    cue_store: Arc<RwLock<CueStore>>,
-    group_store: Arc<RwLock<GroupStore>>,
-    layout_store: Arc<RwLock<LayoutStore>>,
-    executor_store: Arc<RwLock<crate::store::executor_store::ExecutorStore>>,
-    preset_store: Arc<RwLock<PresetStore>>,
-    sys_tx: crossbeam_channel::Sender<Vec<crate::engine::command::SystemCommand>>,
-    dmx_data: Arc<RwLock<Vec<u8>>>,
-    input_tx: crossbeam_channel::Sender<crate::input::InputCommand>,
-    sync_rx: crossbeam_channel::Receiver<crate::input::SyncEvent>,
+    bus: EngineBus,
 ) {
     thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             let (layer, io) = SocketIo::new_layer();
 
-            let fixtures_clone = fixtures.clone();
-            let dmx_data_clone = dmx_data.clone();
-            let cue_store_clone = cue_store.clone();
-            let group_store_clone = group_store.clone();
-            let layout_store_clone = layout_store.clone();
-            let executor_store_clone = executor_store.clone();
-            let preset_store_clone = preset_store.clone();
-            let input_tx_clone = input_tx.clone();
+            let show_ns = show.clone();
+            let fixtures_ns = fixtures.clone();
+            let bus_ns = bus.clone();
 
             io.ns("/", async move |socket: SocketRef| {
-                let mut heads = Vec::new();
-                let mut cues = Vec::new();
-                let mut profiles_map = HashMap::new();
-
-                let mut ordered_ids = Vec::new();
-                {
-                    let layout_lock = layout_store_clone.read().unwrap();
-                    if let Some(layout) = layout_lock.get_default_layout() {
-                        for row in &layout.heads {
-                            for id in row {
-                                if !id.is_empty() && !ordered_ids.contains(id) {
-                                    ordered_ids.push(id.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut unlisted: Vec<String> = fixtures_clone.keys()
-                    .filter(|id| !ordered_ids.contains(id))
-                    .cloned()
-                    .collect();
-                unlisted.sort();
-                ordered_ids.extend(unlisted);
-
-                for id in &ordered_ids {
-                    if let Some(fix) = fixtures_clone.get(id) {
-                        heads.push(json!({
-                            "id": id,
-                            "name": fix.name,
-                            "address": fix.address,
-                            "type": fix.profile.name
-                        }));
-
-                        if !profiles_map.contains_key(&fix.profile.name) {
-                            let mut channels = Vec::new();
-                            if let Some(mode) = fix.profile.modes.get(fix.mode_index) {
-                                channels = mode.channels.clone();
-                            }
-                            profiles_map.insert(
-                                fix.profile.name.clone(),
-                                json!({
-                                    "channels": channels
-                                }),
-                            );
-                        }
-                    }
-                }
-
-                {
-                    let presets = preset_store_clone.read().unwrap();
-                    for (id, cue) in cue_store_clone.read().unwrap().cues.iter() {
-                        cues.push(json!({
-                            "id": id,
-                            "name": cue.name,
-                            "priority": cue.priority,
-                            "commands": cue.commands,
-                            "hold": cue.hold,
-                            "ease_in": cue.ease_in,
-                            "ease_out": cue.ease_out,
-                            "override_times": cue.override_times,
-                            "rows": crate::input::display::command_rows(&cue.parsed_commands, &presets)
-                        }));
-                    }
-                }
-
-                let init_msg = json!({
-                    "setup": {
-                        "heads": heads,
-                        "groups": group_store_clone.read().unwrap().groups.iter().map(|(id, g)| {
-                            json!({"id": id, "name": g.name, "heads": g.heads})
-                        }).collect::<Vec<_>>(),
-                        "cues": cues,
-                        "executors": executor_store_clone.read().unwrap().executors,
-                        "executor_pages": executor_store_clone.read().unwrap().pages
-                    },
-                    "profiles": profiles_map
-                });
+                let init_msg = {
+                    let current_state = bus_ns.state.read().unwrap().clone();
+                    crate::input::display::init_payload(&show_ns, &fixtures_ns, current_state)
+                };
 
                 let _ = socket.emit("init", &init_msg);
 
-                let snapshot = Bytes::copy_from_slice(&dmx_data_clone.read().unwrap());
+                let snapshot = Bytes::copy_from_slice(&bus_ns.dmx.read().unwrap());
                 let _ = socket.emit("update", &snapshot);
 
                 // Setup raw WebSocket input triggers
-                let input_tx_inner = input_tx_clone.clone();
+                let input_tx_inner = bus_ns.inputs.clone();
                 socket.on("input", async move |socketioxide::extract::Data(payload): socketioxide::extract::Data<SocketInputPayload>| {
                     if let Some(cmd) = parse_socket_input(&payload.path, payload.value.unwrap_or(0.0)) {
                         let _ = input_tx_inner.send(cmd);
@@ -190,9 +103,45 @@ pub fn start_web_server(
                 });
             });
 
+            // Broadcast lifecycle ("live") and programmer ("pgm") events
+            let io_events = io.clone();
+            let mut event_rx = bus.events.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(event) => match event {
+                            EngineEvent::CueState { id, state } => {
+                                let _ = io_events
+                                    .emit("live", &json!({ "kind": "cue", "id": id, "state": state }))
+                                    .await;
+                            }
+                            EngineEvent::CueListState { id, state, step } => {
+                                let _ = io_events
+                                    .emit("live", &json!({ "kind": "cue_list", "id": id, "state": state, "step": step }))
+                                    .await;
+                            }
+                            EngineEvent::StepState { list, index, cue, state } => {
+                                let _ = io_events
+                                    .emit("live", &json!({ "kind": "step", "list": list, "index": index, "cue": cue, "state": state }))
+                                    .await;
+                            }
+                            EngineEvent::ProgrammerChanged { commands, rows } => {
+                                let _ = io_events
+                                    .emit("pgm", &json!({ "commands": commands, "rows": rows }))
+                                    .await;
+                            }
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            log::warn!("Web event stream lagged by {} events", n);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
             // Broadcast DMX universe at ~30 Hz as a binary frame, only when changed
             let io_dmx = io.clone();
-            let dmx_data_broadcast = dmx_data.clone();
+            let dmx_data_broadcast = bus.dmx.clone();
             tokio::spawn(async move {
                 let mut last_sent = Bytes::new();
                 let mut interval = tokio::time::interval(Duration::from_millis(33));
@@ -211,21 +160,20 @@ pub fn start_web_server(
                 }
             });
 
-            // Spawn task to read SyncEvents from engine and broadcast to all sockets
-            let io_clone = io.clone();
-            let sync_rx_clone = sync_rx.clone();
-            tokio::task::spawn_blocking(move || {
-                while let Ok(event) = sync_rx_clone.recv() {
-                    let io_inner = io_clone.clone();
-                    tokio::spawn(async move {
-                        match event {
+            // Broadcast SyncEvents from engine to all sockets
+            let io_sync = io.clone();
+            let mut sync_rx = bus.sync.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    match sync_rx.recv().await {
+                        Ok(event) => match event {
                             crate::input::SyncEvent::Level { target, value } => {
                                 let path = if target.starts_with("PB") {
                                     format!("PB/Level/{}", &target[2..])
                                 } else {
                                     format!("Level/{}", target)
                                 };
-                                let _ = io_inner.emit("sync", &json!({ "path": path, "value": value })).await;
+                                let _ = io_sync.emit("sync", &json!({ "path": path, "value": value })).await;
                             }
                             crate::input::SyncEvent::Button { target, pressed } => {
                                 let path = if target.starts_with("PB") {
@@ -233,13 +181,18 @@ pub fn start_web_server(
                                 } else {
                                     target.clone()
                                 };
-                                let _ = io_inner.emit("sync", &json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } })).await;
+                                let _ = io_sync.emit("sync", &json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } })).await;
                             }
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            log::warn!("Web sync stream lagged by {} events", n);
                         }
-                    });
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
+            let cmd_tx = bus.commands.clone();
             let app = Router::new()
                 .route(
                     "/console",
@@ -247,7 +200,7 @@ pub fn start_web_server(
                         let cmd = payload.form.command;
 
                         if let Ok(Some(cmds)) = crate::input::parser::parse_command_line(&cmd) {
-                            let _ = sys_tx.send(cmds);
+                            let _ = cmd_tx.send(cmds);
                         }
                         async { "OK" }
                     }),

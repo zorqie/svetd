@@ -80,6 +80,8 @@ pub struct CueList {
     pub release_on_advance: bool,
     #[serde(default = "default_true", rename = "loop")]
     pub loop_list: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub override_times: bool,
     pub cues: Vec<CueListStepConfig>,
 }
 
@@ -102,5 +104,24 @@ impl CueListStore {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cue_list_override_times_serde_roundtrip() {
+        let store = CueListStore::load_from_file("config/cue_lists.json")
+            .expect("config/cue_lists.json should deserialize");
+        assert!(!store.lists["s1"].override_times);
+        assert!(store.lists["s2"].override_times);
+
+        let s1_json = serde_json::to_string(&store.lists["s1"]).unwrap();
+        assert!(!s1_json.contains("override_times"));
+
+        let s2_json = serde_json::to_string(&store.lists["s2"]).unwrap();
+        assert!(s2_json.contains("\"override_times\":true"));
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PatchStore {
     pub fixtures: HashMap<String, PatchEntry>,
 }

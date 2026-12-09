@@ -1,11 +1,11 @@
 use std::io::{self, BufRead};
 use std::thread;
-use crossbeam_channel::Sender;
+use tokio::sync::mpsc::UnboundedSender;
 use crate::engine::command::SystemCommand;
 use super::parser::parse_command_line;
 
 pub fn start_cli_thread(
-    tx: Sender<Vec<SystemCommand>>,
+    tx: UnboundedSender<Vec<SystemCommand>>,
 ) {
     thread::spawn(move || {
         let stdin = io::stdin();

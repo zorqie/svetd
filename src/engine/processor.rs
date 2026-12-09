@@ -6,6 +6,7 @@ use crate::engine::command::{
     AtValue, ChannelValue, Command, CueOrId, Envelope, Hold, SystemCommand, TimedCommand,
     TimingSpec,
 };
+use crate::engine::events::{EngineEvent, EngineSnapshot, LifecycleState, LifecycleTracker};
 use crate::engine::fixture::Fixture;
 use crate::engine::fx::{
     Easing, EffectDuration, EffectEngine, EffectFn, MathOp, ParamId, ParamRef,
@@ -17,10 +18,8 @@ use crate::engine::workspace::{
     WorkspaceUpdate,
 };
 use crate::param::FloatParam;
-use crate::store::cue_list_store::CueListStore;
-use crate::store::cue_store::{Cue, CueStore};
-use crate::store::group_store::GroupStore;
-use crate::store::preset_store::PresetStore;
+use crate::store::cue_store::Cue;
+use crate::store::show::Show;
 use crate::timing::Timer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,14 +52,14 @@ pub struct CommandProcessor {
     pub ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
     timed_effects: Vec<TimedEffectEntry>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
-    pub cue_store: Arc<RwLock<CueStore>>,
-    pub cue_list_store: Arc<RwLock<CueListStore>>,
-    pub preset_store: Arc<RwLock<PresetStore>>,
-    pub group_store: Arc<RwLock<GroupStore>>,
+    pub show: Arc<Show>,
     #[allow(dead_code)] // unused until G7 (generic param command, e.g. global.tempo)
     pub timing: Option<Arc<RwLock<Timer>>>,
     pub cues_file: String,
     pub default_easing: Easing,
+    lifecycle: LifecycleTracker,
+    event_tx: Option<tokio::sync::broadcast::Sender<EngineEvent>>,
+    state_snapshot: Arc<RwLock<EngineSnapshot>>,
 }
 
 /// Phase 1 easeability rules:
@@ -90,10 +89,7 @@ impl CommandProcessor {
         raw_channels: Arc<Vec<Arc<FloatParam>>>,
         ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
         effect_engine: Arc<RwLock<EffectEngine>>,
-        cue_store: Arc<RwLock<CueStore>>,
-        cue_list_store: Arc<RwLock<CueListStore>>,
-        preset_store: Arc<RwLock<PresetStore>>,
-        group_store: Arc<RwLock<GroupStore>>,
+        show: Arc<Show>,
         timing: Option<Arc<RwLock<Timer>>>,
         cues_file: String,
         default_easing: Easing,
@@ -120,7 +116,7 @@ impl CommandProcessor {
             }
         }
 
-        let playback_manager = PlaybackManager::new(cue_list_store.clone());
+        let playback_manager = PlaybackManager::new(show.cue_lists.clone());
 
         Self {
             live_workspace,
@@ -132,13 +128,74 @@ impl CommandProcessor {
             ptr_to_param_id,
             timed_effects: Vec::new(),
             effect_engine,
-            cue_store,
-            cue_list_store,
-            preset_store,
-            group_store,
+            show,
             timing,
             cues_file,
             default_easing,
+            lifecycle: LifecycleTracker::default(),
+            event_tx: None,
+            state_snapshot: Arc::new(RwLock::new(EngineSnapshot::default())),
+        }
+    }
+
+    pub fn attach_event_bus(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<EngineEvent>,
+        snapshot: Arc<RwLock<EngineSnapshot>>,
+    ) {
+        *snapshot.write().unwrap() = self.lifecycle.snapshot();
+        self.event_tx = Some(tx);
+        self.state_snapshot = snapshot;
+    }
+
+    #[cfg(test)]
+    pub fn state_snapshot(&self) -> Arc<RwLock<EngineSnapshot>> {
+        self.state_snapshot.clone()
+    }
+
+    fn emit_events(&self, events: Vec<EngineEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        *self.state_snapshot.write().unwrap() = self.lifecycle.snapshot();
+        if let Some(ref tx) = self.event_tx {
+            for ev in events {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    fn reconcile_lifecycle(&mut self) {
+        let te_view: Vec<(Origin, Vec<ParamId>, LifecycleState)> = self
+            .timed_effects
+            .iter()
+            .map(|te| {
+                let ls = match te.phase {
+                    TimedEffectPhase::Delayed => LifecycleState::Inactive,
+                    TimedEffectPhase::Activating => LifecycleState::Activating,
+                    TimedEffectPhase::Active => LifecycleState::Active,
+                    TimedEffectPhase::Releasing => LifecycleState::Releasing,
+                };
+                let pids = te.params.iter().map(|(pid, _)| *pid).collect();
+                (te.origin.clone(), pids, ls)
+            })
+            .collect();
+        let (events, _) =
+            self.lifecycle
+                .reconcile(&self.live_workspace, &te_view, &self.playback_manager);
+        self.emit_events(events);
+    }
+
+    fn sync_programmer(&mut self) {
+        let rows = {
+            let presets = self.show.presets.read().unwrap();
+            crate::input::display::command_rows(&self.programmer.commands, &presets)
+        };
+        if let Some(ev) = self
+            .lifecycle
+            .update_programmer(self.programmer.raw_commands.clone(), rows)
+        {
+            self.emit_events(vec![ev]);
         }
     }
 
@@ -170,11 +227,11 @@ impl CommandProcessor {
 
     /// Advance all due deadlines in `LiveWorkspace`, `TimedEffectEntry`, and `PlaybackManager` at `(now, current_beat, bpm)`.
     pub fn advance(&mut self, now: Instant, current_beat: f32, bpm: f32) {
+        while let Some((ev_now, ev_beat, update)) =
+            self.live_workspace.advance_next_due(now, current_beat, bpm)
         {
-            let mut ee = self.effect_engine.write().unwrap();
-            while let Some((ev_now, ev_beat, update)) =
-                self.live_workspace.advance_next_due(now, current_beat, bpm)
             {
+                let mut ee = self.effect_engine.write().unwrap();
                 Self::apply_workspace_updates_with_ee(
                     &self.live_workspace,
                     &self.fixtures,
@@ -186,6 +243,7 @@ impl CommandProcessor {
                     bpm,
                 );
             }
+            self.reconcile_lifecycle();
         }
         self.advance_timed_effects(now, current_beat, bpm);
 
@@ -215,11 +273,11 @@ impl CommandProcessor {
             }
         }
         if triggered_any {
+            while let Some((ev_now, ev_beat, update)) =
+                self.live_workspace.advance_next_due(now, current_beat, bpm)
             {
-                let mut ee = self.effect_engine.write().unwrap();
-                while let Some((ev_now, ev_beat, update)) =
-                    self.live_workspace.advance_next_due(now, current_beat, bpm)
                 {
+                    let mut ee = self.effect_engine.write().unwrap();
                     Self::apply_workspace_updates_with_ee(
                         &self.live_workspace,
                         &self.fixtures,
@@ -231,6 +289,7 @@ impl CommandProcessor {
                         bpm,
                     );
                 }
+                self.reconcile_lifecycle();
             }
             self.advance_timed_effects(now, current_beat, bpm);
         }
@@ -244,6 +303,15 @@ impl CommandProcessor {
         bpm: f32,
     ) {
         for sys_cmd in sys_cmds {
+            let pgm_touched = match &sys_cmd {
+                SystemCommand::SwapWorkspaces => true,
+                SystemCommand::ClearWorkspace { workspace, .. } => {
+                    workspace == "pgm" || workspace == "all"
+                }
+                SystemCommand::RemoveCue { workspace, .. }
+                | SystemCommand::AddCue { workspace, .. } => workspace == "pgm",
+                _ => false,
+            };
             match sys_cmd {
                 SystemCommand::StartCueList {
                     list,
@@ -397,7 +465,7 @@ impl CommandProcessor {
                     self.apply_workspace_updates(update, now, current_beat, bpm);
                 }
                 SystemCommand::SaveProgrammer { name, id } => {
-                    let mut store = self.cue_store.write().unwrap();
+                    let mut store = self.show.cues.write().unwrap();
                     let new_id = if let Some(i) = id {
                         if store.cues.contains_key(&i) {
                             log::warn!("Cue ID {} already exists, cannot overwrite.", i);
@@ -469,7 +537,7 @@ impl CommandProcessor {
                     let resolved_id = self.resolve_cue_id(&cue_id);
                     if workspace == "pgm" {
                         {
-                            let store = self.cue_store.read().unwrap();
+                            let store = self.show.cues.read().unwrap();
                             self.programmer.remove_origin(&resolved_id, &store);
                         }
                         let pgm_orig = Origin::Cue("pgm".to_string());
@@ -538,7 +606,7 @@ impl CommandProcessor {
                         }
                     } else if workspace == "blind" {
                         {
-                            let store = self.cue_store.read().unwrap();
+                            let store = self.show.cues.read().unwrap();
                             self.blind.remove_origin(&resolved_id, &store);
                         }
                         self.blind.cue_params.remove(&resolved_id);
@@ -590,7 +658,8 @@ impl CommandProcessor {
                         CueOrId::Id(id) => {
                             let resolved_id = self.resolve_cue_id(&id);
                             let cue_opt = self
-                                .cue_store
+                                .show
+                                .cues
                                 .read()
                                 .unwrap()
                                 .cues
@@ -605,7 +674,7 @@ impl CommandProcessor {
                                         cli_timing.clone(),
                                     );
                                     {
-                                        let store = self.cue_store.read().unwrap();
+                                        let store = self.show.cues.read().unwrap();
                                         self.programmer.remove_origin(&resolved_id, &store);
                                     }
                                     self.programmer.commands.push(inc_cmd);
@@ -642,7 +711,7 @@ impl CommandProcessor {
                                         cli_timing.clone(),
                                     );
                                     {
-                                        let store = self.cue_store.read().unwrap();
+                                        let store = self.show.cues.read().unwrap();
                                         self.blind.remove_origin(&resolved_id, &store);
                                     }
                                     let raw_str = format!(
@@ -740,6 +809,10 @@ impl CommandProcessor {
                     }
                 }
             }
+            self.reconcile_lifecycle();
+            if pgm_touched {
+                self.sync_programmer();
+            }
         }
     }
 
@@ -752,7 +825,8 @@ impl CommandProcessor {
     ) {
         let resolved_id = self.resolve_cue_id(&step_trig.cue_id);
         let cue_opt = self
-            .cue_store
+            .show
+            .cues
             .read()
             .unwrap()
             .cues
@@ -829,6 +903,13 @@ impl CommandProcessor {
             }
         }
 
+        self.lifecycle.on_step_triggered(
+            &step_trig.list_name,
+            step_trig.step_index,
+            &resolved_id,
+            step_trig.origin.clone(),
+            &new_params,
+        );
         let tracked_params = if step_trig.release_on_advance {
             new_params
         } else {
@@ -842,10 +923,11 @@ impl CommandProcessor {
             .record_step_params(&step_trig.list_name, tracked_params);
 
         self.apply_workspace_updates(update, now, current_beat, bpm);
+        self.reconcile_lifecycle();
     }
 
     fn resolve_cue_id(&self, name_or_id: &str) -> String {
-        self.cue_store
+        self.show.cues
             .read()
             .unwrap()
             .resolve_id_by_name(name_or_id)
@@ -877,7 +959,8 @@ impl CommandProcessor {
                 Command::IncludeCue { cue: cue_id } => {
                     let resolved_id = self.resolve_cue_id(cue_id);
                     let cue_opt = self
-                        .cue_store
+                        .show
+                        .cues
                         .read()
                         .unwrap()
                         .cues
@@ -931,7 +1014,7 @@ impl CommandProcessor {
         HashMap<ParamId, (Arc<FloatParam>, f32, Envelope)>,
         HashSet<ParamId>,
     ) {
-        let presets = self.preset_store.read().unwrap();
+        let presets = self.show.presets.read().unwrap();
         let mut covered_values = HashMap::new();
         let mut covered_fx = HashSet::new();
 
@@ -1041,7 +1124,7 @@ impl CommandProcessor {
                 }
             }
             Target::Groups(groups) => {
-                let store = self.group_store.read().unwrap();
+                let store = self.show.groups.read().unwrap();
                 for g_name in groups {
                     let mut found_heads = Vec::new();
                     for (id, group) in &store.groups {
@@ -1253,7 +1336,7 @@ impl CommandProcessor {
         current_beat: f32,
         bpm: f32,
     ) -> HashSet<ParamId> {
-        let preset_store = self.preset_store.clone();
+        let preset_store = self.show.presets.clone();
         let mut warned_missing = HashSet::new();
         let mut touched_params = HashSet::new();
 
@@ -1601,6 +1684,7 @@ impl CommandProcessor {
                     self.unbind_timed_effect(&entry.origin, &entry.params, bpm);
                 }
             }
+            self.reconcile_lifecycle();
         }
     }
 
@@ -2113,69 +2197,65 @@ mod tests {
             let raw_channels = Arc::new(raw_channels);
             let ptr_to_param_id = Arc::new(ptr_to_param_id);
             let effect_engine = Arc::new(RwLock::new(ee));
-            let cue_store = Arc::new(RwLock::new(CueStore::new()));
-            let cue_list_store = Arc::new(RwLock::new(CueListStore::default()));
-            let mut ps = PresetStore::new();
-            ps.insert(
-                "Red",
-                Preset::typed(
-                    PresetKind::Color,
-                    HashMap::from([
-                        ("Red".to_string(), 100.0),
-                        ("Green".to_string(), 0.0),
-                        ("Blue".to_string(), 0.0),
-                        ("White".to_string(), 0.0),
-                    ]),
-                ),
-            );
-            ps.insert(
-                "Green",
-                Preset::typed(
-                    PresetKind::Color,
-                    HashMap::from([
-                        ("Red".to_string(), 0.0),
-                        ("Green".to_string(), 100.0),
-                        ("Blue".to_string(), 0.0),
-                        ("White".to_string(), 0.0),
-                    ]),
-                ),
-            );
-            ps.insert(
-                "Blue",
-                Preset::typed(
-                    PresetKind::Color,
-                    HashMap::from([
-                        ("Red".to_string(), 0.0),
-                        ("Green".to_string(), 0.0),
-                        ("Blue".to_string(), 100.0),
-                        ("White".to_string(), 0.0),
-                    ]),
-                ),
-            );
-            ps.insert(
-                "White",
-                Preset::typed(
-                    PresetKind::Color,
-                    HashMap::from([
-                        ("Red".to_string(), 100.0),
-                        ("Green".to_string(), 100.0),
-                        ("Blue".to_string(), 100.0),
-                        ("White".to_string(), 100.0),
-                    ]),
-                ),
-            );
-            let preset_store = Arc::new(RwLock::new(ps));
-            let group_store = Arc::new(RwLock::new(GroupStore::default()));
+            let show = Arc::new(Show::default());
+            {
+                let mut ps = show.presets.write().unwrap();
+                ps.insert(
+                    "Red",
+                    Preset::typed(
+                        PresetKind::Color,
+                        HashMap::from([
+                            ("Red".to_string(), 100.0),
+                            ("Green".to_string(), 0.0),
+                            ("Blue".to_string(), 0.0),
+                            ("White".to_string(), 0.0),
+                        ]),
+                    ),
+                );
+                ps.insert(
+                    "Green",
+                    Preset::typed(
+                        PresetKind::Color,
+                        HashMap::from([
+                            ("Red".to_string(), 0.0),
+                            ("Green".to_string(), 100.0),
+                            ("Blue".to_string(), 0.0),
+                            ("White".to_string(), 0.0),
+                        ]),
+                    ),
+                );
+                ps.insert(
+                    "Blue",
+                    Preset::typed(
+                        PresetKind::Color,
+                        HashMap::from([
+                            ("Red".to_string(), 0.0),
+                            ("Green".to_string(), 0.0),
+                            ("Blue".to_string(), 100.0),
+                            ("White".to_string(), 0.0),
+                        ]),
+                    ),
+                );
+                ps.insert(
+                    "White",
+                    Preset::typed(
+                        PresetKind::Color,
+                        HashMap::from([
+                            ("Red".to_string(), 100.0),
+                            ("Green".to_string(), 100.0),
+                            ("Blue".to_string(), 100.0),
+                            ("White".to_string(), 100.0),
+                        ]),
+                    ),
+                );
+            }
 
             let proc = CommandProcessor::new(
                 fixtures,
                 raw_channels,
                 ptr_to_param_id,
                 effect_engine,
-                cue_store,
-                cue_list_store,
-                preset_store,
-                group_store,
+                show,
                 timing,
                 String::new(),
                 Easing::Linear,
@@ -2195,8 +2275,8 @@ mod tests {
                 let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 {
                     let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    state.cue_store = Some(self.proc.cue_store.clone());
-                    state.group_store = Some(self.proc.group_store.clone());
+                    state.cue_store = Some(self.proc.show.cues.clone());
+                    state.group_store = Some(self.proc.show.groups.clone());
                 }
                 parse_command_line(line)
                     .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
@@ -2280,13 +2360,14 @@ mod tests {
                 let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 {
                     let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    state.cue_store = Some(self.proc.cue_store.clone());
-                    state.group_store = Some(self.proc.group_store.clone());
+                    state.cue_store = Some(self.proc.show.cues.clone());
+                    state.group_store = Some(self.proc.show.groups.clone());
                 }
                 cue.parse_raw_commands_with_id(id);
             }
             self.proc
-                .cue_store
+                .show
+                .cues
                 .write()
                 .unwrap()
                 .cues
@@ -2539,12 +2620,13 @@ mod tests {
         rig.add_cue("qy", qy);
 
         // S1: release_on_advance = true, step 1 out=2s, step 2 in=1s
-        rig.proc.cue_list_store.write().unwrap().lists.insert(
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
             "s1".to_string(),
             CueList {
                 name: "S1".to_string(),
                 release_on_advance: true,
                 loop_list: true,
+                override_times: false,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -2590,7 +2672,8 @@ mod tests {
 
         // S2: release_on_advance = false (tracking mode) -> ch 2 stays at 100 when advancing to step 2
         rig.proc
-            .cue_list_store
+            .show
+            .cue_lists
             .write()
             .unwrap()
             .lists
@@ -2606,7 +2689,8 @@ mod tests {
 
         // S7: prev s1 from step 2 reactivates step 1 and releases step 2's untouched params
         rig.proc
-            .cue_list_store
+            .show
+            .cue_lists
             .write()
             .unwrap()
             .lists
@@ -2636,12 +2720,13 @@ mod tests {
         rig.add_cue("q2", q2);
 
         // S4 & S6: step 1 has hold: 4b (at 120 BPM = 2s), loop_list: false
-        rig.proc.cue_list_store.write().unwrap().lists.insert(
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_auto".to_string(),
             CueList {
                 name: "Auto".to_string(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -2830,7 +2915,7 @@ mod tests {
     fn test_a2_static_level_clears_all_origins_effects() {
         // Exact config/cues.json q1 repro: `1..5,10,12..14@80/3` followed by `gtop@fx(cycle,0,255,4b)`
         let mut rig = TestRig::new();
-        rig.proc.group_store.write().unwrap().groups.insert(
+        rig.proc.show.groups.write().unwrap().groups.insert(
             "g1".to_string(),
             Group {
                 name: "Top".to_string(),
@@ -2901,12 +2986,13 @@ mod tests {
             let mut q = Cue::new("qa3", vec![]);
             q.commands = vec!["f1@200//0//2s".into()];
             rig.add_cue("qa3", q);
-            rig.proc.cue_list_store.write().unwrap().lists.insert(
+            rig.proc.show.cue_lists.write().unwrap().lists.insert(
                 "s_a3".to_string(),
                 CueList {
                     name: "S_A3".to_string(),
                     release_on_advance: true,
                     loop_list: false,
+                    override_times: false,
                     cues: vec![CueListStepConfig::Simple("qa3".to_string())],
                 },
             );
@@ -3032,12 +3118,13 @@ mod tests {
             let mut q2 = Cue::new("q2", vec![]);
             q2.commands = vec!["f2@red".into(), "f2@full".into()];
             rig.add_cue("q2", q2);
-            rig.proc.cue_list_store.write().unwrap().lists.insert(
+            rig.proc.show.cue_lists.write().unwrap().lists.insert(
                 "s4".to_string(),
                 CueList {
                     name: "S4".to_string(),
                     release_on_advance,
                     loop_list: true,
+                    override_times: false,
                     cues: vec![
                         CueListStepConfig::Simple("q1".into()),
                         CueListStepConfig::Detailed(CueListStep {
@@ -3108,12 +3195,13 @@ mod tests {
         qc.override_times = false;
         qc.commands = vec!["1@100".into(), "2@100/1s".into()];
         rig1.add_cue("qc", qc);
-        rig1.proc.cue_list_store.write().unwrap().lists.insert(
+        rig1.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_a6".into(),
             CueList {
                 name: "s_a6".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: Some(EffectDuration::seconds(5.0)),
                     length: None,
@@ -3132,7 +3220,7 @@ mod tests {
         // Case 2: same with step override_times=true -> both 5s
         rig1.exec("stop s_a6");
         rig1.step_to(2.0);
-        rig1.proc.cue_list_store.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
+        rig1.proc.show.cue_lists.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
             CueListStepConfig::Detailed(CueListStep {
                 ease_in: Some(EffectDuration::seconds(5.0)),
                 length: None,
@@ -3154,12 +3242,13 @@ mod tests {
         qc3.override_times = false;
         qc3.commands = vec!["1@100".into()];
         rig3.add_cue("qc3", qc3);
-        rig3.proc.cue_list_store.write().unwrap().lists.insert(
+        rig3.proc.show.cue_lists.write().unwrap().lists.insert(
             "s3".into(),
             CueList {
                 name: "s3".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
                     length: None,
@@ -3187,12 +3276,13 @@ mod tests {
         qc4.override_times = false;
         qc4.commands = vec!["1@100/1s".into()];
         rig4.add_cue("qc4", qc4);
-        rig4.proc.cue_list_store.write().unwrap().lists.insert(
+        rig4.proc.show.cue_lists.write().unwrap().lists.insert(
             "s4".into(),
             CueList {
                 name: "s4".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
                     length: None,
@@ -3213,12 +3303,13 @@ mod tests {
         qc5.override_times = false;
         qc5.commands = vec!["1@100".into()];
         rig5.add_cue("qc5", qc5);
-        rig5.proc.cue_list_store.write().unwrap().lists.insert(
+        rig5.proc.show.cue_lists.write().unwrap().lists.insert(
             "s5".into(),
             CueList {
                 name: "s5".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: Some(EffectDuration::seconds(1.0)),
                     length: None,
@@ -3231,7 +3322,7 @@ mod tests {
         rig5.exec("go s5/5s");
         rig5.step_to(2.5);
         assert!((rig5.ch(1) - 50.0).abs() < 2.0);
-        let stored_step = &rig5.proc.cue_list_store.read().unwrap().lists["s5"].cues[0];
+        let stored_step = &rig5.proc.show.cue_lists.read().unwrap().lists["s5"].cues[0];
         assert_eq!(stored_step.timing_spec().ease_in, Some(EffectDuration::seconds(1.0)));
     }
 
@@ -3255,12 +3346,13 @@ mod tests {
         q2.commands = vec!["f1@100".into()];
         rig.add_cue("q2", q2);
 
-        rig.proc.cue_list_store.write().unwrap().lists.insert(
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_a7".into(),
             CueList {
                 name: "S_A7".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![
                     CueListStepConfig::Simple("q1".into()),
                     CueListStepConfig::Detailed(CueListStep {
@@ -3360,7 +3452,7 @@ mod tests {
             rig.beat,
             rig.bpm,
         );
-        let saved = rig.proc.cue_store.read().unwrap().cues["q_a10"].clone();
+        let saved = rig.proc.show.cues.read().unwrap().cues["q_a10"].clone();
         assert!(saved.commands.iter().any(|c| c == "1@50"));
         assert!(!saved.commands.iter().any(|c| c.contains("qa")));
 
@@ -3448,12 +3540,13 @@ mod tests {
         q2.commands = vec!["2@100".into()];
         rig.add_cue("q2", q2);
 
-        rig.proc.cue_list_store.write().unwrap().lists.insert(
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_sec".into(),
             CueList {
                 name: "s_sec".into(),
                 release_on_advance: true,
                 loop_list: true,
+                override_times: false,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -3491,12 +3584,13 @@ mod tests {
         let mut qb = Cue::new("qb", vec![]);
         qb.commands = vec!["2@100".into()];
         rig_b.add_cue("qb", qb);
-        rig_b.proc.cue_list_store.write().unwrap().lists.insert(
+        rig_b.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_beat".into(),
             CueList {
                 name: "s_beat".into(),
                 release_on_advance: true,
                 loop_list: true,
+                override_times: false,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -3648,12 +3742,13 @@ mod tests {
             let mut s2c = Cue::new("s2c", vec![]);
             s2c.commands = vec!["2@50".into()];
             r.add_cue("s2c", s2c);
-            r.proc.cue_list_store.write().unwrap().lists.insert(
+            r.proc.show.cue_lists.write().unwrap().lists.insert(
                 "sn5".into(),
                 CueList {
                     name: "sn5".into(),
                     release_on_advance,
                     loop_list: false,
+                    override_times: false,
                     cues: vec![
                         CueListStepConfig::Detailed(CueListStep {
                             ease_in: None,
@@ -3786,7 +3881,7 @@ mod tests {
             rig2.beat,
             rig2.bpm,
         );
-        let saved_b5 = rig2.proc.cue_store.read().unwrap().cues["q_b5"].clone();
+        let saved_b5 = rig2.proc.show.cues.read().unwrap().cues["q_b5"].clone();
         assert!(saved_b5.commands.contains(&"add qa/2s/5s//2s".to_string()));
 
         // Edit qa after saving q_b5; activating q_b5 uses qa's new contents
@@ -3899,12 +3994,13 @@ mod tests {
             let mut b = Cue::new("kb", vec![]);
             b.commands = vec!["2@50".into()];
             r.add_cue("kb", b);
-            r.proc.cue_list_store.write().unwrap().lists.insert(
+            r.proc.show.cue_lists.write().unwrap().lists.insert(
                 "sk4".into(),
                 CueList {
                     name: "sk4".into(),
                     release_on_advance,
                     loop_list: false,
+                    override_times: false,
                     cues: vec![
                         CueListStepConfig::Detailed(CueListStep {
                             ease_in: None,
@@ -4059,12 +4155,13 @@ mod tests {
             let mut q302 = Cue::new("List test step 2", vec![]);
             q302.commands = vec!["f2@red".into(), "f2@full".into()];
             rig.add_cue("q302", q302);
-            rig.proc.cue_list_store.write().unwrap().lists.insert(
+            rig.proc.show.cue_lists.write().unwrap().lists.insert(
                 "s3".into(),
                 CueList {
                     name: "Step test".into(),
                     release_on_advance: true,
                     loop_list: true,
+                    override_times: false,
                     cues: vec![
                         CueListStepConfig::Detailed(CueListStep {
                             ease_in: Some(EffectDuration::beats(1.0)),
@@ -4148,7 +4245,7 @@ mod tests {
     fn test_cx1_to_cx11_command_model() {
         // CX1: Orange preset -> F1 RGB (255, 63, 0) (P1 fixed)
         let mut rig1 = TestRig::new();
-        rig1.proc.preset_store.write().unwrap().insert(
+        rig1.proc.show.presets.write().unwrap().insert(
             "Orange",
             Preset::typed(
                 PresetKind::Color,
@@ -4164,7 +4261,7 @@ mod tests {
 
         // CX2: Position preset on RGB-only F1 -> no change, no panic
         let mut rig2 = TestRig::new();
-        rig2.proc.preset_store.write().unwrap().insert(
+        rig2.proc.show.presets.write().unwrap().insert(
             "Left",
             Preset::typed(
                 PresetKind::Position,
@@ -4177,7 +4274,7 @@ mod tests {
 
         // CX3: Untyped preset Test {Dimmer 100, Iris 50} on F3 -> Dimmer 255, missing Iris ignored
         let mut rig3 = TestRig::new();
-        rig3.proc.preset_store.write().unwrap().insert(
+        rig3.proc.show.presets.write().unwrap().insert(
             "Test",
             Preset::untyped(HashMap::from([("Dimmer".into(), 100.0), ("Iris".into(), 50.0)])),
         );
@@ -4220,7 +4317,7 @@ mod tests {
         rig7.exec("go q_cx7");
         rig7.step_to(0.05);
         assert_eq!([rig7.dmx(1), rig7.dmx(2), rig7.dmx(3)], [255, 0, 0]);
-        rig7.proc.preset_store.write().unwrap().insert(
+        rig7.proc.show.presets.write().unwrap().insert(
             "Red",
             Preset::typed(
                 PresetKind::Color,
@@ -4239,11 +4336,11 @@ mod tests {
         let mut q8 = Cue::new("q_cx8", vec![]);
         q8.commands = vec!["f1@Red".into()];
         rig8.add_cue("q_cx8", q8);
-        rig8.proc.preset_store.write().unwrap().remove("Red");
+        rig8.proc.show.presets.write().unwrap().remove("Red");
         rig8.exec("go q_cx8");
         rig8.step_to(0.05);
         assert!((rig8.f1_param("Red") - 255.0).abs() < 1e-3);
-        let stored_q8 = rig8.proc.cue_store.read().unwrap();
+        let stored_q8 = rig8.proc.show.cues.read().unwrap();
         assert!(matches!(
             &stored_q8.cues["q_cx8"].parsed_commands[0].cmd,
             Command::At {
@@ -4264,7 +4361,7 @@ mod tests {
 
         // CX10: Easing applies to easeable params set by a preset (Dimmer)
         let mut rig10 = TestRig::new();
-        rig10.proc.preset_store.write().unwrap().insert(
+        rig10.proc.show.presets.write().unwrap().insert(
             "DimFull",
             Preset::typed(
                 PresetKind::Intensity,
@@ -4279,7 +4376,7 @@ mod tests {
 
         // CX11: gTop,f2@fx(...) produces one timed-effect entry covering F1 & F2 Dimmer
         let mut rig11 = TestRig::new();
-        rig11.proc.group_store.write().unwrap().groups.insert(
+        rig11.proc.show.groups.write().unwrap().groups.insert(
             "gTop".into(),
             crate::store::group_store::Group {
                 name: "Top".into(),
@@ -4397,7 +4494,7 @@ mod tests {
 
         // 3. M4: Programmer override + clear resumes underlying cue's gTop chase
         let mut rig3 = TestRig::new();
-        rig3.proc.group_store.write().unwrap().groups.insert(
+        rig3.proc.show.groups.write().unwrap().groups.insert(
             "g1".into(),
             Group {
                 name: "Top".into(),
@@ -4487,12 +4584,13 @@ mod tests {
         let mut q_pb = Cue::new("q_pb", vec![]);
         q_pb.commands = vec!["f1@200".into()];
         rig7.add_cue("q_pb", q_pb);
-        rig7.proc.cue_list_store.write().unwrap().lists.insert(
+        rig7.proc.show.cue_lists.write().unwrap().lists.insert(
             "s_b025".into(),
             CueList {
                 name: "S_B025".into(),
                 release_on_advance: true,
                 loop_list: false,
+                override_times: false,
                 cues: vec![CueListStepConfig::Simple("q_pb".into())],
             },
         );
@@ -4609,5 +4707,555 @@ mod tests {
         // 4. Cached Fixture.has_physical_dimmer
         assert!(!rig1.proc.fixtures["F1"].has_physical_dimmer);
         assert!(rig1.proc.fixtures["F3"].has_physical_dimmer);
+    }
+
+    fn attach_events(
+        proc: &mut CommandProcessor,
+    ) -> tokio::sync::broadcast::Receiver<crate::engine::events::EngineEvent> {
+        let (tx, rx) = tokio::sync::broadcast::channel(128);
+        let snap = Arc::new(RwLock::new(crate::engine::events::EngineSnapshot::default()));
+        proc.attach_event_bus(tx, snap);
+        rx
+    }
+
+    fn drain_events(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::engine::events::EngineEvent>,
+    ) -> Vec<crate::engine::events::EngineEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn test_lifecycle_standalone_cue_and_staggered_timings() {
+        use crate::engine::events::{EngineEvent, LifecycleState};
+
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        // 1. Cue with ease_in -> hold -> ease_out: Inactive -> Activating -> Active -> Releasing -> Inactive
+        let mut q1 = Cue::new("Enveloped", vec![]);
+        q1.ease_in = Some(EffectDuration::seconds(0.2));
+        q1.hold = Some(Hold::For(EffectDuration::seconds(0.2)));
+        q1.ease_out = Some(EffectDuration::seconds(0.2));
+        q1.commands = vec!["1@100".into()];
+        rig.add_cue("q1", q1);
+
+        rig.exec("go q1");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q1".into(),
+                state: LifecycleState::Activating
+            }]
+        );
+        assert_eq!(
+            rig.proc.state_snapshot().read().unwrap().cues.get("q1").copied(),
+            Some(LifecycleState::Activating)
+        );
+
+        rig.step_to(0.25); // Past 0.2s in
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q1".into(),
+                state: LifecycleState::Active
+            }]
+        );
+
+        rig.step_to(0.45); // Past 0.2s hold -> Releasing
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q1".into(),
+                state: LifecycleState::Releasing
+            }]
+        );
+
+        rig.step_to(0.65); // Past 0.2s out -> Inactive
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q1".into(),
+                state: LifecycleState::Inactive
+            }]
+        );
+        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("q1"));
+
+        // 2. Instant cue: Inactive -> Active -> Inactive
+        let mut q_inst = Cue::new("Instant", vec![]);
+        q_inst.commands = vec!["2@200".into()];
+        rig.add_cue("q_inst", q_inst);
+
+        rig.exec("go q_inst");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_inst".into(),
+                state: LifecycleState::Active
+            }]
+        );
+        rig.exec("stop q_inst");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_inst".into(),
+                state: LifecycleState::Inactive
+            }]
+        );
+
+        // 3. Staggered multi-command cue aggregates (Activating while any activating, Releasing while any releasing)
+        let mut q_stag = Cue::new("Staggered", vec![]);
+        q_stag.commands = vec!["1@255//0.1s/0.2s/0.1s".into(), "2@255//0.3s/0.2s/0.3s".into()];
+        rig.add_cue("q_stag", q_stag);
+
+        rig.exec("go q_stag");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_stag".into(),
+                state: LifecycleState::Activating
+            }]
+        );
+        rig.step_to(0.85); // t=0.65+0.2=0.85 -> ch1 Active, ch2 still Activating -> still Activating
+        assert!(drain_events(&mut rx).is_empty());
+
+        rig.step_to(1.00); // ch2 finishes in (0.65+0.3=0.95); ch1 hold ended at 0.95 -> Releasing; ch2 Active > Releasing -> Active!
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_stag".into(),
+                state: LifecycleState::Active
+            }]
+        );
+
+        rig.step_to(1.20); // ch1 done at 1.05, ch2 hold ends at 1.15 -> Releasing
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_stag".into(),
+                state: LifecycleState::Releasing
+            }]
+        );
+
+        rig.step_to(1.50); // ch2 out ends at 1.45 -> Inactive
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::CueState {
+                id: "q_stag".into(),
+                state: LifecycleState::Inactive
+            }]
+        );
+    }
+
+    #[test]
+    fn test_lifecycle_cue_list_release_and_tracking() {
+        use crate::engine::events::{EngineEvent, LifecycleState};
+
+        // Case 1: release_on_advance = true with overlapping step 0 Releasing + step 1 Activating
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@255".into()];
+        rig.add_cue("q1", q1);
+        let mut q2 = Cue::new("q2", vec![]);
+        q2.commands = vec!["2@255".into()];
+        rig.add_cue("q2", q2);
+
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            "s_rel".into(),
+            CueList {
+                name: "Release".into(),
+                release_on_advance: true,
+                loop_list: true,
+                override_times: false,
+                cues: vec![
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: Some(EffectDuration::seconds(0.2)),
+                        length: None,
+                        ease_out: Some(EffectDuration::seconds(0.4)),
+                        override_times: false,
+                        cue: "q1".into(),
+                    }),
+                    CueListStepConfig::Detailed(CueListStep {
+                        ease_in: Some(EffectDuration::seconds(0.2)),
+                        length: None,
+                        ease_out: Some(EffectDuration::seconds(0.2)),
+                        override_times: false,
+                        cue: "q2".into(),
+                    }),
+                ],
+            },
+        );
+
+        rig.exec("go s_rel");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_rel".into(),
+                    state: LifecycleState::Activating,
+                    step: Some(0),
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Activating,
+                },
+            ]
+        );
+
+        rig.step_to(0.25);
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_rel".into(),
+                    state: LifecycleState::Active,
+                    step: Some(0),
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Active,
+                },
+            ]
+        );
+
+        // Advance: list stays Active (with step = Some(1)), step 0 is Releasing while step 1 is Activating
+        rig.exec("next s_rel");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_rel".into(),
+                    state: LifecycleState::Active,
+                    step: Some(1),
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Releasing,
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 1,
+                    cue: "q2".into(),
+                    state: LifecycleState::Activating,
+                },
+            ]
+        );
+
+        rig.step_to(0.50); // step 1 done Activating (0.25+0.2), step 0 still Releasing (until 0.65)
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::StepState {
+                list: "s_rel".into(),
+                index: 1,
+                cue: "q2".into(),
+                state: LifecycleState::Active,
+            }]
+        );
+
+        rig.step_to(0.70); // step 0 finishes Releasing
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![EngineEvent::StepState {
+                list: "s_rel".into(),
+                index: 0,
+                cue: "q1".into(),
+                state: LifecycleState::Inactive,
+            }]
+        );
+
+        rig.exec("stop s_rel");
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_rel".into(),
+                    state: LifecycleState::Releasing,
+                    step: None,
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 1,
+                    cue: "q2".into(),
+                    state: LifecycleState::Releasing,
+                },
+            ]
+        );
+
+        rig.step_to(0.95);
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_rel".into(),
+                    state: LifecycleState::Inactive,
+                    step: None,
+                },
+                EngineEvent::StepState {
+                    list: "s_rel".into(),
+                    index: 1,
+                    cue: "q2".into(),
+                    state: LifecycleState::Inactive,
+                },
+            ]
+        );
+        assert!(rig.proc.state_snapshot().read().unwrap().cue_lists.is_empty());
+
+        // Case 2: release_on_advance = false (tracking) — reality-based: untouched step 0 remains Active
+        let mut rig_tr = TestRig::new();
+        let mut rx_tr = attach_events(&mut rig_tr.proc);
+
+        let mut q_a = Cue::new("q_a", vec![]);
+        q_a.commands = vec!["1@255".into()];
+        rig_tr.add_cue("q_a", q_a);
+        let mut q_b = Cue::new("q_b", vec![]);
+        q_b.commands = vec!["2@255".into()];
+        rig_tr.add_cue("q_b", q_b);
+
+        rig_tr.proc.show.cue_lists.write().unwrap().lists.insert(
+            "s_tr".into(),
+            CueList {
+                name: "Track".into(),
+                release_on_advance: false,
+                loop_list: false,
+                override_times: false,
+                cues: vec![
+                    CueListStepConfig::Simple("q_a".into()),
+                    CueListStepConfig::Simple("q_b".into()),
+                ],
+            },
+        );
+
+        rig_tr.exec("go s_tr");
+        let _ = drain_events(&mut rx_tr);
+        rig_tr.exec("next s_tr");
+        assert_eq!(
+            drain_events(&mut rx_tr),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_tr".into(),
+                    state: LifecycleState::Active,
+                    step: Some(1),
+                },
+                EngineEvent::StepState {
+                    list: "s_tr".into(),
+                    index: 1,
+                    cue: "q_b".into(),
+                    state: LifecycleState::Active,
+                },
+            ]
+        );
+
+        // Stop releases both still-active tracked steps
+        rig_tr.exec("stop s_tr");
+        assert_eq!(
+            drain_events(&mut rx_tr),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s_tr".into(),
+                    state: LifecycleState::Inactive,
+                    step: None,
+                },
+                EngineEvent::StepState {
+                    list: "s_tr".into(),
+                    index: 0,
+                    cue: "q_a".into(),
+                    state: LifecycleState::Inactive,
+                },
+                EngineEvent::StepState {
+                    list: "s_tr".into(),
+                    index: 1,
+                    cue: "q_b".into(),
+                    state: LifecycleState::Inactive,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lifecycle_playback_triggered_cue_list() {
+        use crate::engine::events::{EngineEvent, LifecycleState};
+
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        let mut q1 = Cue::new("q1", vec![]);
+        q1.commands = vec!["1@255".into()];
+        rig.add_cue("q1", q1);
+        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            "s1".into(),
+            CueList {
+                name: "S1".into(),
+                release_on_advance: true,
+                loop_list: false,
+                override_times: false,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: None,
+                    length: None,
+                    ease_out: Some(EffectDuration::seconds(0.2)),
+                    override_times: false,
+                    cue: "q1".into(),
+                })],
+            },
+        );
+
+        rig.proc.handle(
+            vec![SystemCommand::StartCueList {
+                list: "s1".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s1".into(),
+                    state: LifecycleState::Active,
+                    step: Some(0),
+                },
+                EngineEvent::StepState {
+                    list: "s1".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Active,
+                },
+            ]
+        );
+
+        rig.proc.handle(
+            vec![SystemCommand::StopCueList {
+                list: "s1".into(),
+                playback: Some("PB1".into()),
+                timing: TimingSpec::default(),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s1".into(),
+                    state: LifecycleState::Releasing,
+                    step: None,
+                },
+                EngineEvent::StepState {
+                    list: "s1".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Releasing,
+                },
+            ]
+        );
+
+        rig.step_to(0.25);
+        assert_eq!(
+            drain_events(&mut rx),
+            vec![
+                EngineEvent::CueListState {
+                    id: "s1".into(),
+                    state: LifecycleState::Inactive,
+                    step: None,
+                },
+                EngineEvent::StepState {
+                    list: "s1".into(),
+                    index: 0,
+                    cue: "q1".into(),
+                    state: LifecycleState::Inactive,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_programmer_events_and_no_synthetic_cue_events() {
+        use crate::engine::events::EngineEvent;
+
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        let mut q3 = Cue::new("Red", vec![]);
+        q3.commands = vec!["f1@red".into()];
+        rig.add_cue("q3", q3);
+
+        // Raw command into programmer
+        rig.exec("f1@100");
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            EngineEvent::ProgrammerChanged { commands, rows } => {
+                assert_eq!(commands, &vec!["f1@100".to_string()]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].target, "F1");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+        assert!(rig.proc.state_snapshot().read().unwrap().cues.is_empty());
+
+        // `add q3` into programmer
+        rig.exec("add q3");
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            EngineEvent::ProgrammerChanged { commands, rows } => {
+                assert_eq!(commands, &vec!["f1@100".to_string(), "add q3".to_string()]);
+                assert_eq!(rows.len(), 2);
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        // `sub q3`
+        rig.exec("sub q3");
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            EngineEvent::ProgrammerChanged { commands, .. } => {
+                assert_eq!(commands, &vec!["f1@100".to_string()]);
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        // `swap` moves pgm <-> blind
+        rig.exec("swap");
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            EngineEvent::ProgrammerChanged { commands, rows } => {
+                assert!(commands.is_empty());
+                assert!(rows.is_empty());
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+        // Swap back then clear
+        rig.exec("swap");
+        assert_eq!(drain_events(&mut rx).len(), 1);
+        rig.exec("clear");
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            EngineEvent::ProgrammerChanged { commands, rows } => {
+                assert!(commands.is_empty());
+                assert!(rows.is_empty());
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+        // Repeated clear with no change emits nothing
+        rig.exec("clear");
+        assert!(drain_events(&mut rx).is_empty());
     }
 }

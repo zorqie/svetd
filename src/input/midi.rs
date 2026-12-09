@@ -1,6 +1,7 @@
 use std::thread;
 use midir::MidiInput;
 use log::{info, debug, warn, error};
+use crate::engine::bus::EngineBus;
 use crate::input::{InputCommand, InputTriggerSource};
 
 #[derive(Debug, Clone)]
@@ -14,7 +15,7 @@ pub enum MidiEvent {
 
 pub fn start_midi_thread(
     settings: crate::settings::MidiSettings,
-    input_tx: crossbeam_channel::Sender<InputCommand>,
+    bus: EngineBus,
 ) {
     thread::spawn(move || {
         let midi_in = match MidiInput::new("SvetD MIDI Input") {
@@ -53,6 +54,7 @@ pub fn start_midi_thread(
         let port_name = midi_in.port_name(&port).unwrap_or_default();
         info!("Connecting to MIDI port: {}", port_name);
 
+        let input_tx = bus.inputs;
         let _conn = match midi_in.connect(
             &port,
             "svetd-midi-read-conn",
