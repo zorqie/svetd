@@ -49,7 +49,7 @@
     "params": {
       "Blue": 0.0,
       "Red": 100.0,
-      "Green": 25.0,
+      "Green": 33.3,
       "White": 0.0
     }
   },
@@ -222,6 +222,15 @@
     "kind": "Other",
     "params": {
       "Control": 170.0
+    }
+  },
+  "Locate": {
+    "params": {
+      "Dimmer": 100.0,
+      "Red": 100.0,
+      "Green": 100.0,
+      "Blue": 100.0,
+      "White": 100.0
     }
   }
 }

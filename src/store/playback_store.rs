@@ -19,7 +19,7 @@ pub struct PlaybackConfig {
     pub cue_list: Option<String>,      // Target CueList ID
     
     #[serde(default = "default_priority")]
-    pub priority: usize,               // Priority level (0-255)
+    pub priority: u8,                // Priority level (0-255)
     
     #[serde(default = "default_min")]
     pub min: f32,                      // Mapped output minimum value (e.g. 90.0 for BPM)
@@ -40,7 +40,7 @@ pub struct PlaybackConfig {
     pub below_max: Option<PlayCommand>,
 }
 
-fn default_priority() -> usize { 50 }
+fn default_priority() -> u8 { 50 }
 fn default_min() -> f32 { 0.0 }
 fn default_max() -> f32 { 255.0 }
 

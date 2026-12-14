@@ -32,7 +32,18 @@ struct SocketInputPayload {
     value: Option<f32>,
 }
 
+fn sync_button_path(target: &str) -> String {
+    if target.starts_with("PB") {
+        format!("PB/Flash/{}", &target[2..])
+    } else if let Some(rest) = target.strip_prefix("Exec ") {
+        format!("Exec/{}", rest.replace('.', "/"))
+    } else {
+        target.to_string()
+    }
+}
+
 fn parse_socket_input(path: &str, value: f32) -> Option<crate::input::InputCommand> {
+    // log::debug!("parse_socket_input: {} = {}", path, value);
     let parts: Vec<&str> = path.split('/').collect();
     if parts.is_empty() {
         return None;
@@ -176,11 +187,7 @@ pub fn start_web_server(
                                 let _ = io_sync.emit("sync", &json!({ "path": path, "value": value })).await;
                             }
                             crate::input::SyncEvent::Button { target, pressed } => {
-                                let path = if target.starts_with("PB") {
-                                    format!("PB/Flash/{}", &target[2..])
-                                } else {
-                                    target.clone()
-                                };
+                                let path = sync_button_path(&target);
                                 let _ = io_sync.emit("sync", &json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } })).await;
                             }
                         },
@@ -199,8 +206,14 @@ pub fn start_web_server(
                     post(move |Json(payload): Json<ConsoleReq>| {
                         let cmd = payload.form.command;
 
-                        if let Ok(Some(cmds)) = crate::input::parser::parse_command_line(&cmd) {
-                            let _ = cmd_tx.send(cmds);
+                        match crate::input::parser::parse_command_line(&cmd) {
+                            Ok(Some(cmds)) => {
+                                let _ = cmd_tx.send(cmds);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                log::warn!("Console command error '{}': {}", cmd, e);
+                            }
                         }
                         async { "OK" }
                     }),
@@ -216,4 +229,40 @@ pub fn start_web_server(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::InputCommand;
+
+    #[test]
+    fn test_socket_input_and_sync_roundtrip() {
+        let exec_cmd = parse_socket_input("Exec/1/1/1", 1.0).unwrap();
+        assert!(matches!(
+            &exec_cmd,
+            InputCommand::SetButton { target, pressed: true, .. } if target == "Exec 1.1.1"
+        ));
+        assert_eq!(sync_button_path("Exec 1.1.1"), "Exec/1/1/1");
+
+        let pb_flash = parse_socket_input("PB/Flash/2", 1.0).unwrap();
+        assert!(matches!(
+            &pb_flash,
+            InputCommand::SetButton { target, pressed: true, .. } if target == "PB2"
+        ));
+        assert_eq!(sync_button_path("PB2"), "PB/Flash/2");
+
+        let pb_lvl = parse_socket_input("PB/Level/3", 0.5).unwrap();
+        assert!(matches!(
+            &pb_lvl,
+            InputCommand::SetLevel { target, value, .. } if target == "PB3" && (*value - 0.5).abs() < 1e-5
+        ));
+
+        let dbo = parse_socket_input("DBO", 1.0).unwrap();
+        assert!(matches!(
+            &dbo,
+            InputCommand::SetButton { target, pressed: true, .. } if target == "DBO"
+        ));
+        assert_eq!(sync_button_path("DBO"), "DBO");
+    }
 }

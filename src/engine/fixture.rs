@@ -22,15 +22,9 @@ impl Fixture {
 
         if let Some(mode) = profile.modes.get(mode_index) {
             for ch_name in &mode.channels {
-                let mut default_val = 0.0;
-                if let Some(ch_def) = profile.available_channels.get(ch_name) {
-                    if ch_def.channel_type == "Single Color" {
-                        default_val = 255.0;
-                    }
-                }
                 parameters.insert(
                     ch_name.clone(),
-                    Arc::new(FloatParam::new_with_time(default_val, 0)),
+                    Arc::new(FloatParam::new_with_time(0.0, 0)),
                 );
             }
 

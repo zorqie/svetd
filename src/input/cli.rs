@@ -16,8 +16,8 @@ pub fn start_cli_thread(
                         let _ = tx.send(cmds);
                     }
                     Ok(None) => {}
-                    Err(_) => {
-                        println!("Unrecognized command format.");
+                    Err(e) => {
+                        println!("Error: {}", e);
                     }
                 }
             }

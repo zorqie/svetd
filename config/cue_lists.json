@@ -53,6 +53,70 @@
           "cue": "q302"
         }
       ]
+    },
+    "s4": {
+      "name": "Test pause",
+      "release_on_advance": true,
+      "override_times": true,
+      "loop": true,
+      "cues": [
+        {
+          "in": "1b",
+          "cue": "q301"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q302"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q303"
+        }
+      ]
+    },
+    "s5": {
+      "name": "Test colors",
+      "release_on_advance": true,
+      "override_times": true,
+      "loop": true,
+      "cues": [
+        {
+          "in": "1b",
+          "cue": "q21"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q22"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q23"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q24"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q25"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q26"
+        },
+        {
+          "in": "1b", 
+          "out": "1b",
+          "cue": "q27"
+        }
+      ]
     }
   }
 }

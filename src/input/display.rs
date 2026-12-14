@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use crate::engine::command::{format_duration, AtValue, ChannelValue, Command, Hold, TimedCommand};
 use crate::engine::events::EngineSnapshot;
 use crate::engine::fixture::Fixture;
-use crate::engine::fx::{EffectDuration, EffectSpec};
+use crate::engine::fx::{
+    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamId, ParamRef, SubEffectSpec,
+};
 use crate::engine::target::Target;
 use crate::param::executor::{Executor, ExecutorPage};
 use crate::store::cue_list_store::{CueList, CueListStepConfig, CueListStore};
@@ -18,18 +20,78 @@ use crate::store::preset_store::{PresetKind, PresetStore};
 use crate::store::show::Show;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ParamRefView {
+    Literal(Value),
+    Param { param: ParamId },
+    SubEffect { sub_effect: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum EffectFnView {
+    Static {
+        value: Value,
+    },
+    Ease {
+        from_val: Option<Value>,
+        to_val: Value,
+        duration: EffectDuration,
+        easing: Easing,
+    },
+    Cycle {
+        min: ParamRefView,
+        max: ParamRefView,
+        duration: EffectDuration,
+        easing: Easing,
+    },
+    Random {
+        min: ParamRefView,
+        max: ParamRefView,
+        duration: EffectDuration,
+        easing: Easing,
+        zero_return: bool,
+    },
+    Follow {
+        source: ParamId,
+        delay: EffectDuration,
+        offset: Value,
+        scale: Option<Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SubEffectSpecView {
+    #[serde(flatten)]
+    pub effect: EffectFnView,
+    pub op: MathOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EffectSpecView {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub effect: EffectFnView,
+    pub op: MathOp,
+    pub width: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ease_param: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sub_effects: Vec<SubEffectSpecView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CommandRow {
     pub target: String,
     pub kind: Option<PresetKind>,
     pub missing: bool,
     pub value: Option<Value>,
     pub delay: Option<String>,
-    #[serde(rename = "in")]
     pub ease_in: Option<String>,
     pub hold: Option<String>,
-    pub out: Option<String>,
-    pub effect: Option<String>,
-    pub effect_params: Option<Value>,
+    pub ease_out: Option<String>,
+    pub effect_spec: Option<EffectSpecView>,
     pub op: &'static str,
 }
 
@@ -41,13 +103,89 @@ fn format_number_json(n: f32) -> Value {
     }
 }
 
-fn effect_fields(spec: &EffectSpec) -> (Option<String>, Option<Value>) {
-    let effect_name = serde_json::to_value(&spec.effect)
-        .ok()
-        .and_then(|v| v.as_object().and_then(|m| m.keys().next().cloned()))
-        .map(|k| k.to_lowercase());
-    let effect_params = serde_json::to_value(spec).ok();
-    (effect_name, effect_params)
+fn param_ref_view(r: &ParamRef) -> ParamRefView {
+    match r {
+        ParamRef::Literal(v) => ParamRefView::Literal(format_number_json(*v)),
+        ParamRef::Param(id) => ParamRefView::Param { param: *id },
+        ParamRef::SubEffect(idx) => ParamRefView::SubEffect { sub_effect: *idx },
+    }
+}
+
+fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
+    match fx {
+        EffectFn::Static { value } => EffectFnView::Static {
+            value: format_number_json(*value),
+        },
+        EffectFn::Ease {
+            from_val,
+            to_val,
+            duration,
+            easing,
+        } => EffectFnView::Ease {
+            from_val: from_val.map(format_number_json),
+            to_val: format_number_json(*to_val),
+            duration: duration.clone(),
+            easing: *easing,
+        },
+        EffectFn::Cycle {
+            min,
+            max,
+            duration,
+            easing,
+        } => EffectFnView::Cycle {
+            min: param_ref_view(min),
+            max: param_ref_view(max),
+            duration: duration.clone(),
+            easing: *easing,
+        },
+        EffectFn::Random {
+            min,
+            max,
+            duration,
+            easing,
+            zero_return,
+        } => EffectFnView::Random {
+            min: param_ref_view(min),
+            max: param_ref_view(max),
+            duration: duration.clone(),
+            easing: *easing,
+            zero_return: *zero_return,
+        },
+        EffectFn::Follow {
+            source,
+            delay,
+            offset,
+            scale,
+        } => EffectFnView::Follow {
+            source: *source,
+            delay: delay.clone(),
+            offset: format_number_json(*offset),
+            scale: scale.map(format_number_json),
+        },
+    }
+}
+
+fn sub_effect_spec_view(sub: &SubEffectSpec) -> SubEffectSpecView {
+    SubEffectSpecView {
+        effect: effect_fn_view(&sub.effect),
+        op: sub.op,
+    }
+}
+
+pub fn effect_spec_view(
+    spec: &EffectSpec,
+    id: Option<String>,
+    name: Option<String>,
+) -> EffectSpecView {
+    EffectSpecView {
+        id,
+        name,
+        effect: effect_fn_view(&spec.effect),
+        op: spec.op,
+        width: format_number_json(spec.width),
+        ease_param: spec.ease_param.clone(),
+        sub_effects: spec.sub_effects.iter().map(sub_effect_spec_view).collect(),
+    }
 }
 
 pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<CommandRow> {
@@ -60,7 +198,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 Some(Hold::For(d)) => Some(format_duration(d)),
                 _ => None,
             };
-            let out = tc.timing.ease_out.as_ref().map(format_duration);
+            let ease_out = tc.timing.ease_out.as_ref().map(format_duration);
 
             let mut row = CommandRow {
                 target: String::new(),
@@ -70,9 +208,8 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 delay,
                 ease_in,
                 hold,
-                out,
-                effect: None,
-                effect_params: None,
+                ease_out,
+                effect_spec: None,
                 op: "at",
             };
 
@@ -96,9 +233,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                             row.value = Some(json!(name));
                         }
                         AtValue::Effect(spec) => {
-                            let (fx_name, fx_params) = effect_fields(spec);
-                            row.effect = fx_name;
-                            row.effect_params = fx_params;
+                            row.effect_spec = Some(effect_spec_view(spec, None, None));
                         }
                     }
                 }
@@ -110,9 +245,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                             row.value = Some(format_number_json(*n));
                         }
                         ChannelValue::Effect(spec) => {
-                            let (fx_name, fx_params) = effect_fields(spec);
-                            row.effect = fx_name;
-                            row.effect_params = fx_params;
+                            row.effect_spec = Some(effect_spec_view(spec, None, None));
                         }
                     }
                 }
@@ -175,16 +308,19 @@ pub struct CueListStepView {
     pub ease_in: Option<EffectDuration>,
     pub length: Option<EffectDuration>,
     pub ease_out: Option<EffectDuration>,
-    pub override_times: bool,
+    pub override_times: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CueListView {
     pub id: String,
     pub name: String,
+    pub priority: u8,
     pub release_on_advance: bool,
     #[serde(rename = "loop")]
     pub loop_list: bool,
+    pub ease_in: Option<EffectDuration>,
+    pub ease_out: Option<EffectDuration>,
     pub override_times: bool,
     pub steps: Vec<CueListStepView>,
 }
@@ -306,7 +442,7 @@ pub fn cue_list_view(id: &str, list: &CueList) -> CueListView {
                 ease_in: None,
                 length: None,
                 ease_out: None,
-                override_times: false,
+                override_times: None,
             },
             CueListStepConfig::Detailed(s) => CueListStepView {
                 cue: s.cue.clone(),
@@ -320,8 +456,11 @@ pub fn cue_list_view(id: &str, list: &CueList) -> CueListView {
     CueListView {
         id: id.to_string(),
         name: list.name.clone(),
+        priority: list.priority,
         release_on_advance: list.release_on_advance,
         loop_list: list.loop_list,
+        ease_in: list.ease_in.clone(),
+        ease_out: list.ease_out.clone(),
         override_times: list.override_times,
         steps,
     }
@@ -388,19 +527,20 @@ mod tests {
     fn test_w1_to_w5_command_rows() {
         let presets = seeded_presets();
 
-        // W1: f1,f2@Red//2s//2s with Red kind Color (delay="", in=2s, hold="", out=2s)
+        // W1: f1,f2@Red//2s//2s with Red kind Color (delay="", ease_in=2s, hold="", ease_out=2s)
         let r1 = command_rows(&parse_with("f1,f2@Red//2s//2s"), &presets);
         assert_eq!(r1.len(), 1);
         let j1 = serde_json::to_value(&r1[0]).unwrap();
-        assert_eq!(j1["target"], "F1, F2");
+        assert_eq!(j1["target"], "F1,F2");
         assert_eq!(j1["kind"], "Color");
         assert_eq!(j1["missing"], false);
         assert_eq!(j1["value"], "Red");
-        assert_eq!(j1["in"], "2s");
-        assert_eq!(j1["out"], "2s");
+        assert_eq!(j1["ease_in"], "2s");
+        assert_eq!(j1["ease_out"], "2s");
         assert_eq!(j1["delay"], Value::Null);
         assert_eq!(j1["hold"], Value::Null);
-        assert_eq!(j1["effect"], Value::Null);
+        assert_eq!(j1["effect_spec"], Value::Null);
+        assert_eq!(j1.get("effect"), None);
         assert_eq!(j1["op"], "at");
 
         // W2: f3@50
@@ -428,8 +568,59 @@ mod tests {
         assert_eq!(j5["target"], "1..3");
         assert_eq!(j5["op"], "channel");
         assert_eq!(j5["value"], Value::Null);
-        assert_eq!(j5["effect"], "cycle");
-        assert!(j5["effect_params"].is_object());
+        let fx = &j5["effect_spec"];
+        assert_eq!(fx["id"], Value::Null);
+        assert_eq!(fx["name"], Value::Null);
+        assert_eq!(fx["kind"], "cycle");
+        assert_eq!(fx["min"], 0);
+        assert_eq!(fx["max"], 255);
+        assert_eq!(fx["duration"], "1s");
+        assert_eq!(fx["easing"], "Linear");
+        assert_eq!(fx["op"], "Replace");
+        assert_eq!(fx["width"], 100);
+        assert_eq!(fx.get("sub_effects"), None);
+    }
+
+    #[test]
+    fn test_effect_spec_view_with_id_name_and_sub_effects() {
+        let spec = EffectSpec {
+            effect: EffectFn::Random {
+                min: ParamRef::Literal(0.0),
+                max: ParamRef::SubEffect(0),
+                duration: EffectDuration::beats(2.0),
+                easing: Easing::Sine,
+                zero_return: true,
+            },
+            op: MathOp::Add,
+            sub_effects: vec![SubEffectSpec {
+                effect: EffectFn::Cycle {
+                    min: ParamRef::Literal(50.0),
+                    max: ParamRef::Literal(255.0),
+                    duration: EffectDuration::seconds(4.0),
+                    easing: Easing::Linear,
+                },
+                op: MathOp::Replace,
+            }],
+            width: 50.0,
+            ease_param: None,
+        };
+
+        let view = effect_spec_view(&spec, Some("fx1".into()), Some("Sparkle".into()));
+        let j = serde_json::to_value(&view).unwrap();
+        assert_eq!(j["id"], "fx1");
+        assert_eq!(j["name"], "Sparkle");
+        assert_eq!(j["kind"], "random");
+        assert_eq!(j["min"], 0);
+        assert_eq!(j["max"], json!({ "sub_effect": 0 }));
+        assert_eq!(j["duration"], "2b");
+        assert_eq!(j["easing"], "Sine");
+        assert_eq!(j["zero_return"], true);
+        assert_eq!(j["op"], "Add");
+        assert_eq!(j["width"], 50);
+        assert_eq!(j["sub_effects"][0]["kind"], "cycle");
+        assert_eq!(j["sub_effects"][0]["min"], 50);
+        assert_eq!(j["sub_effects"][0]["max"], 255);
+        assert_eq!(j["sub_effects"][0]["op"], "Replace");
     }
 
     #[test]
@@ -566,8 +757,11 @@ mod tests {
             "s2".into(),
             CueList {
                 name: "Second".into(),
+                priority: 80,
                 release_on_advance: true,
                 loop_list: false,
+                ease_in: Some(EffectDuration::seconds(2.0)),
+                ease_out: Some(EffectDuration::seconds(3.0)),
                 override_times: true,
                 cues: vec![CueListStepConfig::Simple("q3".into())],
             },
@@ -576,14 +770,17 @@ mod tests {
             "s1".into(),
             CueList {
                 name: "First".into(),
+                priority: 50,
                 release_on_advance: false,
                 loop_list: true,
+                ease_in: None,
+                ease_out: None,
                 override_times: false,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: Some(EffectDuration::seconds(1.0)),
                     length: Some(EffectDuration::beats(4.0)),
                     ease_out: None,
-                    override_times: true,
+                    override_times: Some(true),
                     cue: "q1".into(),
                 })],
             },
@@ -596,7 +793,10 @@ mod tests {
         );
 
         let j1 = serde_json::to_value(&views[0]).unwrap();
+        assert_eq!(j1["priority"], 50);
         assert_eq!(j1["loop"], true);
+        assert_eq!(j1["ease_in"], Value::Null);
+        assert_eq!(j1["ease_out"], Value::Null);
         assert_eq!(j1["override_times"], false);
         assert_eq!(j1["steps"][0]["cue"], "q1");
         assert_eq!(j1["steps"][0]["ease_in"], "1s");
@@ -605,12 +805,102 @@ mod tests {
         assert_eq!(j1["steps"][0]["override_times"], true);
 
         let j2 = serde_json::to_value(&views[1]).unwrap();
+        assert_eq!(j2["priority"], 80);
         assert_eq!(j2["loop"], false);
+        assert_eq!(j2["ease_in"], "2s");
+        assert_eq!(j2["ease_out"], "3s");
         assert_eq!(j2["override_times"], true);
         assert_eq!(j2["steps"][0]["cue"], "q3");
         assert_eq!(j2["steps"][0]["ease_in"], Value::Null);
         assert_eq!(j2["steps"][0]["length"], Value::Null);
         assert_eq!(j2["steps"][0]["ease_out"], Value::Null);
-        assert_eq!(j2["steps"][0]["override_times"], false);
+        assert_eq!(j2["steps"][0]["override_times"], Value::Null);
+    }
+
+    #[test]
+    fn test_post_phase2_display_and_init_payload() {
+        use crate::param::executor::{Executor, ExecutorType};
+        use crate::store::cue_list_store::CueListStep;
+        use crate::store::preset_store::Preset;
+
+        // 1. Untyped Locate + inline sub_effect + ease_param + envelope CommandRow views
+        let mut presets = seeded_presets();
+        presets.insert(
+            "Locate",
+            Preset::untyped(HashMap::from([("Dimmer".into(), 100.0), ("Red".into(), 100.0)])),
+        );
+
+        let r_locate = command_rows(&parse_with("f1@Locate"), &presets);
+        let jl = serde_json::to_value(&r_locate[0]).unwrap();
+        assert_eq!(jl["kind"], Value::Null);
+        assert_eq!(jl["missing"], false);
+        assert_eq!(jl["value"], "Locate");
+
+        let r_inline = command_rows(&parse_with("f1@fx(cycle, 100/2s, sine, 1:2b)/3s"), &presets);
+        let ji = serde_json::to_value(&r_inline[0]).unwrap();
+        assert_eq!(ji["ease_in"], "3s");
+        assert_eq!(ji["effect_spec"]["kind"], "cycle");
+        assert_eq!(ji["effect_spec"]["max"], json!({ "sub_effect": 0 }));
+        assert_eq!(ji["effect_spec"]["duration"], "0.5b");
+        assert_eq!(ji["effect_spec"]["sub_effects"][0]["kind"], "ease");
+        assert_eq!(ji["effect_spec"]["sub_effects"][0]["to_val"], 100);
+        assert_eq!(ji["effect_spec"]["sub_effects"][0]["duration"], "2s");
+
+        let r_ep = command_rows(&parse_with("f1@fx(cycle, 100, 255, 1s, ease_param=min)/2s"), &presets);
+        let jep = serde_json::to_value(&r_ep[0]).unwrap();
+        assert_eq!(jep["ease_in"], "2s");
+        assert_eq!(jep["effect_spec"]["ease_param"], "min");
+
+        // 2. init_payload check for CueList + Executor ease_in/ease_out (no fade_in/fade_out)
+        let show = Show::default();
+        show.cues.write().unwrap().cues.insert(
+            "q1".into(),
+            Cue::new("First", parse_with("f1@Locate")),
+        );
+        show.cue_lists.write().unwrap().lists.insert(
+            "s1".into(),
+            CueList {
+                name: "Seq1".into(),
+                priority: 75,
+                release_on_advance: true,
+                loop_list: false,
+                ease_in: Some(EffectDuration::seconds(1.5)),
+                ease_out: Some(EffectDuration::seconds(2.5)),
+                override_times: true,
+                cues: vec![CueListStepConfig::Detailed(CueListStep {
+                    ease_in: None,
+                    length: Some(EffectDuration::beats(4.0)),
+                    ease_out: None,
+                    override_times: Some(false),
+                    cue: "q1".into(),
+                })],
+            },
+        );
+        show.executors.write().unwrap().executors.insert(
+            "x1".into(),
+            Executor {
+                name: "Exec 1".into(),
+                exec_type: ExecutorType::Button,
+                on_cmd: Some("go q1".into()),
+                off_cmd: None,
+                ease_in: Some(EffectDuration::seconds(1.0)),
+                ease_out: Some(EffectDuration::seconds(2.0)),
+                priority: 80,
+            },
+        );
+
+        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default());
+        let j = serde_json::to_value(&payload).unwrap();
+        assert_eq!(j["setup"]["cue_lists"][0]["priority"], 75);
+        assert_eq!(j["setup"]["cue_lists"][0]["ease_in"], "1.5s");
+        assert_eq!(j["setup"]["cue_lists"][0]["ease_out"], "2.5s");
+        assert_eq!(j["setup"]["cue_lists"][0]["override_times"], true);
+        assert_eq!(j["setup"]["cue_lists"][0]["steps"][0]["override_times"], false);
+        assert_eq!(j["setup"]["executors"]["x1"]["ease_in"], "1s");
+        assert_eq!(j["setup"]["executors"]["x1"]["ease_out"], "2s");
+        assert_eq!(j["setup"]["executors"]["x1"]["priority"], 80);
+        assert!(j["setup"]["executors"]["x1"].get("fade_in").is_none());
+        assert!(j["setup"]["executors"]["x1"].get("fade_out").is_none());
+        assert!(j.get("state").is_some());
     }
 }

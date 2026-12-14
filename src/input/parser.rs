@@ -16,12 +16,13 @@ pub struct ParserState {
     pub saved_effects: HashMap<String, EffectSpec>,
     pub cue_store: Option<Arc<RwLock<CueStore>>>,
     pub group_store: Option<Arc<RwLock<GroupStore>>>,
+    pub default_time_unit: crate::settings::TimeUnit,
 }
 
 pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
     LazyLock::new(|| Mutex::new(ParserState::default()));
 
-/// Split `s` by `/` only at parenthesis depth 0 (so `fx(cycle,0,255,1/2b)` is not split inside `fx(...)`).
+/// Split `s` by `/` only at parenthesis depth 0 (so inline `fx(cycle, 100/2s, ...)` stays intact).
 fn split_top_level_slashes(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -41,15 +42,21 @@ fn split_top_level_slashes(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Parse activation / command timing slots (1, 2, or 4 slots after the initial value/identifier).
+/// Parse activation / command timing slots (1, 2, or 4 slots after the initial value/identifier),
+/// using `default_unit` for unitless durations.
 /// `slots` are the segments *after* the first `/` (so `slots.len()` is the slash count: 0, 1, 2, or 4).
-pub fn parse_activation_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> {
+pub fn parse_activation_timing_slots_with_unit(
+    slots: &[&str],
+    default_unit: crate::settings::TimeUnit,
+) -> Result<TimingSpec, String> {
     let parse_opt_dur = |s: &str| -> Result<Option<EffectDuration>, String> {
         let s = s.trim();
         if s.is_empty() {
             Ok(None)
         } else {
-            EffectDuration::parse_str(s).map(Some).ok_or_else(|| format!("Invalid duration: {}", s))
+            EffectDuration::parse_str_with_default(s, default_unit)
+                .map(Some)
+                .ok_or_else(|| format!("Invalid duration: {}", s))
         }
     };
 
@@ -59,7 +66,7 @@ pub fn parse_activation_timing_slots(slots: &[&str]) -> Result<TimingSpec, Strin
             // D1: Empty hold slot means UntilRelease (represented as None in TimingSpec so it resolves to UntilRelease)
             Ok(None)
         } else {
-            let dur = EffectDuration::parse_str(s)
+            let dur = EffectDuration::parse_str_with_default(s, default_unit)
                 .ok_or_else(|| format!("Invalid hold duration: {}", s))?;
             Ok(Some(Hold::For(dur)))
         }
@@ -89,14 +96,20 @@ pub fn parse_activation_timing_slots(slots: &[&str]) -> Result<TimingSpec, Strin
     }
 }
 
-/// Parse stop / clear timing slots (`stop q1/out` or `stop q1/hold/out`).
-pub fn parse_release_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> {
+/// Parse stop / clear timing slots (`stop q1/out` or `stop q1/hold/out`),
+/// using `default_unit` for unitless durations.
+pub fn parse_release_timing_slots_with_unit(
+    slots: &[&str],
+    default_unit: crate::settings::TimeUnit,
+) -> Result<TimingSpec, String> {
     let parse_opt_dur = |s: &str| -> Result<Option<EffectDuration>, String> {
         let s = s.trim();
         if s.is_empty() {
             Ok(None)
         } else {
-            EffectDuration::parse_str(s).map(Some).ok_or_else(|| format!("Invalid duration: {}", s))
+            EffectDuration::parse_str_with_default(s, default_unit)
+                .map(Some)
+                .ok_or_else(|| format!("Invalid duration: {}", s))
         }
     };
 
@@ -105,7 +118,7 @@ pub fn parse_release_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> 
         if s.is_empty() {
             Ok(None)
         } else {
-            let dur = EffectDuration::parse_str(s)
+            let dur = EffectDuration::parse_str_with_default(s, default_unit)
                 .ok_or_else(|| format!("Invalid hold duration: {}", s))?;
             Ok(Some(Hold::For(dur)))
         }
@@ -131,8 +144,16 @@ pub fn parse_release_timing_slots(slots: &[&str]) -> Result<TimingSpec, String> 
 
 pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, String> {
     let mut state = PARSER_STATE.lock().unwrap();
+    parse_command_line_with_state(line, &mut state)
+}
+
+pub(crate) fn parse_command_line_with_state(
+    line: &str,
+    state: &mut ParserState,
+) -> Result<Option<Vec<SystemCommand>>, String> {
     let cue_store = state.cue_store.clone();
     let group_store = state.group_store.clone();
+    let default_unit = state.default_time_unit;
     let mut resolver = move |prefix: &str, name: &str| -> String {
         match prefix {
             "g" => group_store
@@ -172,7 +193,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
             "all" => "all".to_string(),
             _ => return Err(format!("Unknown workspace for clear: {}", ws_part)),
         };
-        let timing = parse_release_timing_slots(&slash_parts[1..])?;
+        let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![SystemCommand::ClearWorkspace { workspace, timing }]));
     }
 
@@ -200,7 +221,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         if !slash_parts[0].trim().is_empty() {
             return Err("Unexpected token after go".to_string());
         }
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![SystemCommand::AddCue {
             workspace: "live".to_string(),
             cue: crate::engine::command::CueOrId::Id("blind".to_string()),
@@ -213,7 +234,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         let rest = line[3..].trim();
         let slash_parts = split_top_level_slashes(rest);
         let arg = slash_parts[0].trim().to_string();
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         let cmd = if arg.to_lowercase().starts_with('q') {
             let resolved_id = resolver("q", &arg[1..]);
             SystemCommand::AddCue {
@@ -236,7 +257,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         let rest = line[5..].trim();
         let slash_parts = split_top_level_slashes(rest);
         let list = slash_parts[0].trim().to_string();
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![SystemCommand::NextCueList { list, timing }]));
     }
 
@@ -244,15 +265,28 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         let rest = line[5..].trim();
         let slash_parts = split_top_level_slashes(rest);
         let list = slash_parts[0].trim().to_string();
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![SystemCommand::PrevCueList { list, timing }]));
+    }
+
+    if lower_line.starts_with("pause ") {
+        let rest = line[6..].trim();
+        let slash_parts = split_top_level_slashes(rest);
+        if slash_parts.len() > 1 {
+            return Err("pause does not accept timing slots".to_string());
+        }
+        let list = slash_parts[0].trim().to_string();
+        if list.is_empty() {
+            return Err("Missing cue list name for pause".to_string());
+        }
+        return Ok(Some(vec![SystemCommand::PauseCueList { list }]));
     }
 
     if lower_line.starts_with("stop ") {
         let rest = line[5..].trim();
         let slash_parts = split_top_level_slashes(rest);
         let arg = slash_parts[0].trim().to_string();
-        let timing = parse_release_timing_slots(&slash_parts[1..])?;
+        let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         let cmd = if arg.to_lowercase().starts_with('q') {
             let resolved_id = resolver("q", &arg[1..]);
             SystemCommand::RemoveCue {
@@ -276,21 +310,13 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         return Ok(Some(vec![cmd]));
     }
 
-    if lower_line == "top blind" {
-        return Ok(Some(vec![SystemCommand::RemoveCue {
-            workspace: "live".to_string(),
-            cue: "blind".to_string(),
-            timing: TimingSpec::default(),
-        }]));
-    }
-
     if lower_line.starts_with("add q") {
         let is_blind = lower_line.ends_with('?');
         let rest = line[4..].trim_end_matches('?').trim();
         let slash_parts = split_top_level_slashes(rest);
         let cue_arg = slash_parts[0].trim();
         let cue_id = resolver("q", &cue_arg[1..]);
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::AddCue {
             workspace,
@@ -306,7 +332,7 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         let slash_parts = split_top_level_slashes(rest);
         let cue_arg = slash_parts[0].trim();
         let cue_id = resolver("q", &cue_arg[1..]);
-        let timing = parse_release_timing_slots(&slash_parts[1..])?;
+        let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
         return Ok(Some(vec![SystemCommand::RemoveCue {
             workspace,
@@ -322,10 +348,15 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
         line
     };
 
-    if let Some(cmds) = parse_command(line_to_parse, &mut state, &mut resolver)? {
+    if let Some(cmds) = parse_command(line_to_parse, state, &mut resolver)? {
+        if cmds.is_empty() {
+            return Ok(None);
+        }
         let workspace = if is_delayed { "blind" } else { "pgm" }.to_string();
+        let normalized_raw =
+            normalize_raw_command_line(line_to_parse, &cmds, default_unit);
         let mut cue = Cue::new("CLI", cmds);
-        cue.commands = vec![line.to_string()];
+        cue.commands = vec![normalized_raw];
 
         Ok(Some(vec![SystemCommand::AddCue {
             workspace,
@@ -338,15 +369,141 @@ pub fn parse_command_line(line: &str) -> Result<Option<Vec<SystemCommand>>, Stri
     }
 }
 
+fn is_fx_wave_keyword(s: &str) -> bool {
+    matches!(s.trim().to_lowercase().as_str(), "linear" | "sine" | "step")
+}
+
+fn is_fx_method_keyword(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "absolute" | "replace" | "add" | "sub" | "subtract" | "mul" | "multiply"
+    )
+}
+
+fn is_explicit_duration_token(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && !t.starts_with("fx(")
+        && !t.contains('/')
+        && (t.ends_with(['s', 'S', 'b', 'B']) || t.contains(':'))
+}
+
+fn normalize_duration_token(val: &str, default_unit: crate::settings::TimeUnit) -> String {
+    let val = val.trim();
+    if val.starts_with("fx(") && val.ends_with(')') {
+        return normalize_fx_call(val, default_unit);
+    }
+    if val.ends_with(['s', 'S', 'b', 'B']) {
+        return val.to_string();
+    }
+    if EffectDuration::parse_str_with_default(val, default_unit).is_some() {
+        let suffix = match default_unit {
+            crate::settings::TimeUnit::Seconds => 's',
+            crate::settings::TimeUnit::Beats => 'b',
+        };
+        return format!("{}{}", val, suffix);
+    }
+    val.to_string()
+}
+
+fn normalize_fx_param_token(val: &str, default_unit: crate::settings::TimeUnit) -> String {
+    let val = val.trim();
+    if val.starts_with("fx(") && val.ends_with(')') {
+        normalize_fx_call(val, default_unit)
+    } else if let Some((num, dur)) = val.split_once('/') {
+        format!(
+            "{}/{}",
+            num.trim(),
+            normalize_duration_token(dur, default_unit)
+        )
+    } else {
+        val.to_string()
+    }
+}
+
+fn normalize_fx_call(input: &str, default_unit: crate::settings::TimeUnit) -> String {
+    let trimmed = input.trim();
+    if !trimmed.starts_with("fx(") || !trimmed.ends_with(')') {
+        return trimmed.to_string();
+    }
+    let inner = &trimmed[3..trimmed.len() - 1];
+    let args = split_fx_args(inner);
+    if args.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut out_args = Vec::with_capacity(args.len());
+    out_args.push(args[0].clone());
+    let mut pos_num_count = 0usize;
+    let mut seen_wave_or_method = false;
+    let mut seen_dur = false;
+    for arg in args.iter().skip(1) {
+        if arg.contains('=') && !arg.starts_with("fx(") {
+            let parts: Vec<&str> = arg.splitn(2, '=').collect();
+            let k = parts[0].trim();
+            let v = parts[1].trim();
+            let kl = k.to_lowercase();
+            if kl == "duration" || kl == "speed" || kl == "rate" {
+                out_args.push(format!("{}={}", k, normalize_duration_token(v, default_unit)));
+            } else if kl == "min" || kl == "max" {
+                out_args.push(format!("{}={}", k, normalize_fx_param_token(v, default_unit)));
+            } else if v.starts_with("fx(") && v.ends_with(')') {
+                out_args.push(format!("{}={}", k, normalize_fx_call(v, default_unit)));
+            } else {
+                out_args.push(arg.clone());
+            }
+        } else if is_fx_wave_keyword(arg) || is_fx_method_keyword(arg) {
+            seen_wave_or_method = true;
+            out_args.push(arg.clone());
+        } else if is_explicit_duration_token(arg) && !seen_dur {
+            seen_dur = true;
+            out_args.push(normalize_duration_token(arg, default_unit));
+        } else if !arg.contains('/') && !arg.starts_with("fx(") && !seen_dur && (seen_wave_or_method || pos_num_count >= 2) {
+            seen_dur = true;
+            out_args.push(normalize_duration_token(arg, default_unit));
+        } else {
+            pos_num_count += 1;
+            out_args.push(normalize_fx_param_token(arg, default_unit));
+        }
+    }
+    format!("fx({})", out_args.join(","))
+}
+
+fn normalize_raw_command_line(
+    line_to_parse: &str,
+    cmds: &[TimedCommand],
+    default_unit: crate::settings::TimeUnit,
+) -> String {
+    let trimmed = line_to_parse.trim();
+    let Some((target_part, action_part)) = trimmed.split_once('@') else {
+        return trimmed.to_string();
+    };
+    let slash_parts = split_top_level_slashes(action_part.trim());
+    let raw_val = slash_parts[0].trim();
+    let norm_val = if raw_val.starts_with("fx(") && raw_val.ends_with(')') {
+        normalize_fx_call(raw_val, default_unit)
+    } else {
+        raw_val.to_string()
+    };
+    let suffix = if slash_parts.len() > 1 {
+        cmds.first()
+            .map(|tc| tc.timing.format_cli_suffix())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!("{}@{}{}", target_part.trim(), norm_val, suffix)
+}
+
 pub fn parse_command(
     line: &str,
     state: &mut ParserState,
     resolver: &mut dyn FnMut(&str, &str) -> String,
 ) -> Result<Option<Vec<TimedCommand>>, String> {
-    let line = line.trim();
+    let line = line.trim().trim_end_matches('?').trim();
     if line.is_empty() {
         return Ok(None);
     }
+    let default_unit = state.default_time_unit;
 
     let lower_line = line.to_lowercase();
     if lower_line.starts_with("add q") {
@@ -354,7 +511,7 @@ pub fn parse_command(
         let slash_parts = split_top_level_slashes(rest);
         let cue_arg = slash_parts[0].trim();
         let cue_id = resolver("q", &cue_arg[1..]);
-        let timing = parse_activation_timing_slots(&slash_parts[1..])?;
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![TimedCommand::new(
             Command::IncludeCue { cue: cue_id },
             timing,
@@ -410,19 +567,15 @@ pub fn parse_command(
     }
 
     let (parsed_val, timing) = if val_raw.starts_with("fx(") && val_raw.ends_with(')') {
-        // D7: Timing slots on @fx(...) are a parse error in Phase 1
-        if !timing_slots.is_empty() {
-            return Err("Effect envelopes (@fx(...)/...) are not supported in Phase 1".to_string());
-        }
-        let spec = parse_fx_spec(val_raw).ok_or_else(|| "Invalid fx() specification".to_string())?;
-        (ParsedVal::Effect(spec), TimingSpec::default())
+        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
+        let spec = parse_fx_spec(val_raw, default_unit)
+            .ok_or_else(|| "Invalid fx() specification".to_string())?;
+        (ParsedVal::Effect(spec), timing)
     } else if let Some(saved_spec) = state.saved_effects.get(val_raw) {
-        if !timing_slots.is_empty() {
-            return Err("Effect envelopes are not supported in Phase 1".to_string());
-        }
-        (ParsedVal::Effect(saved_spec.clone()), TimingSpec::default())
+        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
+        (ParsedVal::Effect(saved_spec.clone()), timing)
     } else {
-        let timing = parse_activation_timing_slots(timing_slots)?;
+        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
 
         let mut val_str = if val_raw.ends_with('!') {
             &val_raw[..val_raw.len() - 1]
@@ -727,7 +880,7 @@ fn split_fx_args(input: &str) -> Vec<String> {
     args
 }
 
-fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
+fn parse_fx_spec(input: &str, default_unit: crate::settings::TimeUnit) -> Option<EffectSpec> {
     let input = input.trim();
     if !input.starts_with("fx(") || !input.ends_with(')') {
         return None;
@@ -742,75 +895,141 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
 
     let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
 
-    let parse_param = |val: &str, default: f32, subs: &mut Vec<SubEffectSpec>| -> ParamRef {
-        if val.starts_with("fx(") {
-            if let Some(nested) = parse_fx_spec(val) {
-                let offset = subs.len();
+    let parse_param =
+        |val: &str, default: f32, subs: &mut Vec<SubEffectSpec>| -> Option<ParamRef> {
+            let val = val.trim();
+            if val.starts_with("fx(") {
+                let nested = parse_fx_spec(val, default_unit)?;
                 subs.extend(nested.sub_effects);
                 subs.push(SubEffectSpec {
                     effect: nested.effect,
                     op: nested.op,
                 });
-                return ParamRef::SubEffect(offset + subs.len() - 1 - offset);
+                return Some(ParamRef::SubEffect(subs.len() - 1));
             }
-        }
-        ParamRef::Literal(val.replace('%', "").parse::<f32>().unwrap_or(default))
-    };
+            if let Some((target_str, dur_str)) = val.split_once('/') {
+                if dur_str.contains('/') {
+                    return None;
+                }
+                let target = target_str
+                    .trim()
+                    .replace('%', "")
+                    .parse::<f32>()
+                    .ok()?;
+                let dur = EffectDuration::parse_str_with_default(dur_str, default_unit)?;
+                if dur.is_zero() {
+                    return Some(ParamRef::Literal(target));
+                }
+                subs.push(SubEffectSpec {
+                    effect: EffectFn::Ease {
+                        from_val: Some(0.0),
+                        to_val: target,
+                        duration: dur,
+                        easing: Easing::Linear,
+                    },
+                    op: MathOp::Replace,
+                });
+                return Some(ParamRef::SubEffect(subs.len() - 1));
+            }
+            Some(ParamRef::Literal(
+                val.replace('%', "").parse::<f32>().unwrap_or(default),
+            ))
+        };
 
     let parse_duration_param =
-        |val: &str, subs: &mut Vec<SubEffectSpec>| -> EffectDuration {
+        |val: &str, subs: &mut Vec<SubEffectSpec>| -> Option<EffectDuration> {
+            let val = val.trim();
             if val.starts_with("fx(") {
-                if let Some(nested) = parse_fx_spec(val) {
-                    let offset = subs.len();
-                    subs.extend(nested.sub_effects);
-                    subs.push(SubEffectSpec {
-                        effect: nested.effect,
-                        op: nested.op,
-                    });
-                    return EffectDuration::Seconds(ParamRef::SubEffect(
-                        offset + subs.len() - 1 - offset,
-                    ));
-                }
+                let nested = parse_fx_spec(val, default_unit)?;
+                subs.extend(nested.sub_effects);
+                subs.push(SubEffectSpec {
+                    effect: nested.effect,
+                    op: nested.op,
+                });
+                return Some(EffectDuration::Seconds(ParamRef::SubEffect(
+                    subs.len() - 1,
+                )));
             }
-            EffectDuration::parse_str(val).unwrap_or_else(|| EffectDuration::beats(1.0))
+            Some(
+                EffectDuration::parse_str_with_default(val, default_unit)
+                    .unwrap_or_else(|| EffectDuration::beats(1.0)),
+            )
         };
 
     let mut named_args = HashMap::new();
-    let mut positional = Vec::new();
+    let mut numeric_pos: Vec<String> = Vec::new();
+    let mut pos_dur: Option<String> = None;
+    let mut pos_wave: Option<String> = None;
+    let mut pos_method: Option<String> = None;
 
     for arg in args.iter().skip(1) {
         if arg.contains('=') && !arg.starts_with("fx(") {
             let parts: Vec<&str> = arg.splitn(2, '=').collect();
             named_args.insert(parts[0].trim().to_lowercase(), parts[1].trim().to_string());
+        } else if is_fx_wave_keyword(arg) {
+            if pos_wave.is_none() {
+                pos_wave = Some(arg.clone());
+            }
+        } else if is_fx_method_keyword(arg) {
+            if pos_method.is_none() {
+                pos_method = Some(arg.clone());
+            }
+        } else if is_explicit_duration_token(arg) && pos_dur.is_none() {
+            pos_dur = Some(arg.clone());
+        } else if !arg.contains('/')
+            && !arg.starts_with("fx(")
+            && pos_dur.is_none()
+            && (pos_wave.is_some() || pos_method.is_some() || numeric_pos.len() >= 2)
+        {
+            pos_dur = Some(arg.clone());
         } else {
-            positional.push(arg.clone());
+            numeric_pos.push(arg.clone());
         }
     }
+
+    let (pos_min, pos_max) = match numeric_pos.len() {
+        0 => (None, None),
+        1 => {
+            if named_args.contains_key("max") && !named_args.contains_key("min") {
+                (Some(numeric_pos.remove(0)), None)
+            } else {
+                (None, Some(numeric_pos.remove(0)))
+            }
+        }
+        _ => (
+            Some(numeric_pos[0].clone()),
+            Some(numeric_pos[1].clone()),
+        ),
+    };
 
     let min_str = named_args
         .get("min")
         .cloned()
-        .unwrap_or_else(|| positional.first().cloned().unwrap_or_else(|| "0".to_string()));
+        .or(pos_min)
+        .unwrap_or_else(|| "0".to_string());
     let max_str = named_args
         .get("max")
         .cloned()
-        .unwrap_or_else(|| positional.get(1).cloned().unwrap_or_else(|| "100".to_string()));
+        .or(pos_max)
+        .unwrap_or_else(|| "100".to_string());
     let dur_str = named_args
         .get("duration")
         .or(named_args.get("speed"))
         .or(named_args.get("rate"))
         .cloned()
-        .unwrap_or_else(|| positional.get(2).cloned().unwrap_or_else(|| "1b".to_string()));
+        .or(pos_dur)
+        .unwrap_or_else(|| "1b".to_string());
 
-    let min_val = parse_param(&min_str, 0.0, &mut sub_effects);
-    let max_val = parse_param(&max_str, 100.0, &mut sub_effects);
-    let duration = parse_duration_param(&dur_str, &mut sub_effects);
+    let min_val = parse_param(&min_str, 0.0, &mut sub_effects)?;
+    let max_val = parse_param(&max_str, 100.0, &mut sub_effects)?;
+    let duration = parse_duration_param(&dur_str, &mut sub_effects)?;
 
     let wave_str = named_args
         .get("wave")
         .or(named_args.get("easing"))
         .cloned()
-        .unwrap_or_else(|| positional.get(3).cloned().unwrap_or_else(|| "linear".to_string()));
+        .or(pos_wave)
+        .unwrap_or_else(|| "linear".to_string());
     let easing = match wave_str.to_lowercase().as_str() {
         "sine" => Easing::Sine,
         "step" => Easing::Step,
@@ -821,7 +1040,8 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
         .get("method")
         .or(named_args.get("op"))
         .cloned()
-        .unwrap_or_else(|| positional.get(4).cloned().unwrap_or_else(|| "absolute".to_string()));
+        .or(pos_method)
+        .unwrap_or_else(|| "absolute".to_string());
     let operation = match method_str.to_lowercase().as_str() {
         "add" => MathOp::Add,
         "sub" | "subtract" => MathOp::Subtract,
@@ -835,6 +1055,16 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
         .cloned()
         .unwrap_or_else(|| "100".to_string());
     let width = width_str.replace('%', "").parse::<f32>().unwrap_or(100.0);
+
+    let ease_param = match named_args.get("ease_param").or(named_args.get("ease")) {
+        Some(v) => match v.trim().to_lowercase().as_str() {
+            "max" => Some("max".to_string()),
+            "min" => Some("min".to_string()),
+            "duration" | "speed" | "rate" => Some("duration".to_string()),
+            _ => return None,
+        },
+        None => None,
+    };
 
     let effect = if effect_name == "rnd" {
         EffectFn::Random {
@@ -866,6 +1096,7 @@ fn parse_fx_spec(input: &str) -> Option<EffectSpec> {
         op: operation,
         sub_effects,
         width,
+        ease_param,
     })
 }
 
@@ -941,8 +1172,8 @@ mod tests {
         ));
         assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
 
-        // f1@fx(cycle,0,255,1/2b) -> parses 0.5b inside fx()
-        let tc = parse_one("f1@fx(cycle,0,255,1/2b)").unwrap();
+        // f1@fx(cycle,0,255,1:2b) -> parses 0.5b inside fx()
+        let tc = parse_one("f1@fx(cycle,0,255,1:2b)").unwrap();
         if let Command::At {
             value: AtValue::Effect(spec),
             ..
@@ -957,8 +1188,10 @@ mod tests {
             panic!("Expected At::Effect");
         }
 
-        // D7: f1@fx(cycle,0,255,1b)/2s -> error in Phase 1
-        assert!(parse_one("f1@fx(cycle,0,255,1b)/2s").is_err());
+        // P2-5: f1@fx(cycle,0,255,1b)/2s -> At{Effect} with ease_in = 2s
+        let tc = parse_one("f1@fx(cycle,0,255,1b)/2s").unwrap();
+        assert!(matches!(tc.cmd, Command::At { value: AtValue::Effect(_), .. }));
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
     }
 
     #[test]
@@ -1107,9 +1340,13 @@ mod tests {
         // CP12: 1.green@100 -> Err
         assert!(parse_one("1.green@100").is_err());
 
-        // CP13: D7 on fx for fixture and channel -> Err
-        assert!(parse_one("f1@fx(cycle,0,255,1s)/2s").is_err());
-        assert!(parse_one("1@fx(cycle,0,255,1s)/2s").is_err());
+        // CP13: timing slots on fx for fixture and channel
+        let tc_fx_f = parse_one("f1@fx(cycle,0,255,1s)/2s").unwrap();
+        assert!(matches!(tc_fx_f.cmd, Command::At { value: AtValue::Effect(_), .. }));
+        assert_eq!(tc_fx_f.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+        let tc_fx_c = parse_one("1@fx(cycle,0,255,1s)/2s").unwrap();
+        assert!(matches!(tc_fx_c.cmd, Command::Channel { value: ChannelValue::Effect(_), .. }));
+        assert_eq!(tc_fx_c.timing.ease_in, Some(EffectDuration::seconds(2.0)));
 
         // CP14: 1,f2 then @50 -> reused & split
         let mut st14 = ParserState::default();
@@ -1165,5 +1402,361 @@ mod tests {
 
         let cmds = parse_command_line("prev s1").unwrap().unwrap();
         assert!(matches!(&cmds[0], SystemCommand::PrevCueList { list, .. } if list == "s1"));
+
+        let cmds = parse_command_line("pause s3").unwrap().unwrap();
+        assert!(matches!(&cmds[0], SystemCommand::PauseCueList { list } if list == "s3"));
+        assert!(parse_command_line("pause s3/2s").is_err());
+    }
+
+    #[test]
+    fn test_p2_1_ratio_beat_notation() {
+        use crate::settings::TimeUnit;
+
+        assert_eq!(EffectDuration::parse_str("1:2b"), Some(EffectDuration::beats(0.5)));
+        assert_eq!(EffectDuration::parse_str("1:4b"), Some(EffectDuration::beats(0.25)));
+        assert_eq!(EffectDuration::parse_str("1:16b"), Some(EffectDuration::beats(0.0625)));
+        assert_eq!(EffectDuration::parse_str("3:4b"), Some(EffectDuration::beats(0.75)));
+        assert_eq!(EffectDuration::parse_str("1/2b"), None);
+        assert_eq!(EffectDuration::parse_str("1:0b"), None);
+        assert_eq!(
+            EffectDuration::parse_str_with_default("1:4", TimeUnit::Beats),
+            Some(EffectDuration::beats(0.25))
+        );
+        // Ratios without `b` do not apply to Seconds default
+        assert_eq!(EffectDuration::parse_str_with_default("1:4", TimeUnit::Seconds), None);
+
+        let tc = parse_one("f1@fx(cycle,0,255,1:4b)").unwrap();
+        match tc.cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } => match spec.effect {
+                EffectFn::Cycle { duration, .. } => {
+                    assert_eq!(duration, EffectDuration::beats(0.25));
+                }
+                _ => panic!("Expected Cycle"),
+            },
+            _ => panic!("Expected At::Effect"),
+        }
+    }
+
+    #[test]
+    fn test_p2_1_default_time_unit_and_raw_normalization() {
+        use crate::engine::command::CueOrId;
+        use crate::settings::TimeUnit;
+
+        // 1. Default Seconds: unitless slots normalize with `s` in stored cue commands
+        let mut st_sec = ParserState::default();
+        st_sec.default_time_unit = TimeUnit::Seconds;
+        let cmds = parse_command_line_with_state("f1@full/2/3/4/5", &mut st_sec)
+            .unwrap()
+            .unwrap();
+        let stored_sec = match &cmds[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => {
+                assert_eq!(cue.commands, vec!["f1@full/2s/3s/4s/5s".to_string()]);
+                assert_eq!(cue.parsed_commands[0].timing.delay, Some(EffectDuration::seconds(2.0)));
+                assert_eq!(cue.parsed_commands[0].timing.ease_in, Some(EffectDuration::seconds(3.0)));
+                assert_eq!(cue.parsed_commands[0].timing.hold, Some(Hold::For(EffectDuration::seconds(4.0))));
+                assert_eq!(cue.parsed_commands[0].timing.ease_out, Some(EffectDuration::seconds(5.0)));
+                cue.commands[0].clone()
+            }
+            _ => panic!("Expected AddCue"),
+        };
+
+        let cmds_partial = parse_command_line_with_state("f1@full//2//4", &mut st_sec)
+            .unwrap()
+            .unwrap();
+        match &cmds_partial[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => assert_eq!(cue.commands, vec!["f1@full//2s//4s".to_string()]),
+            _ => panic!("Expected AddCue"),
+        }
+
+        let cmds_fx_sec = parse_command_line_with_state("f1@fx(cycle,0,255,2)", &mut st_sec)
+            .unwrap()
+            .unwrap();
+        match &cmds_fx_sec[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => assert_eq!(cue.commands, vec!["f1@fx(cycle,0,255,2s)".to_string()]),
+            _ => panic!("Expected AddCue"),
+        }
+
+        // 2. Default Beats: unitless slots & fx duration & go/stop default to Beats and normalize with `b`
+        let mut st_beats = ParserState::default();
+        st_beats.default_time_unit = TimeUnit::Beats;
+        let cmds_b = parse_command_line_with_state("f1@full/2/3/4/5", &mut st_beats)
+            .unwrap()
+            .unwrap();
+        match &cmds_b[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => {
+                assert_eq!(cue.commands, vec!["f1@full/2b/3b/4b/5b".to_string()]);
+                assert_eq!(cue.parsed_commands[0].timing.delay, Some(EffectDuration::beats(2.0)));
+                assert_eq!(cue.parsed_commands[0].timing.ease_in, Some(EffectDuration::beats(3.0)));
+                assert_eq!(cue.parsed_commands[0].timing.hold, Some(Hold::For(EffectDuration::beats(4.0))));
+                assert_eq!(cue.parsed_commands[0].timing.ease_out, Some(EffectDuration::beats(5.0)));
+            }
+            _ => panic!("Expected AddCue"),
+        }
+
+        let cmds_ratio = parse_command_line_with_state("f1@full/1:4", &mut st_beats)
+            .unwrap()
+            .unwrap();
+        match &cmds_ratio[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => {
+                assert_eq!(cue.commands, vec!["f1@full/0.25b".to_string()]);
+                assert_eq!(cue.parsed_commands[0].timing.ease_in, Some(EffectDuration::beats(0.25)));
+            }
+            _ => panic!("Expected AddCue"),
+        }
+
+        let cmds_go = parse_command_line_with_state("go q1/2", &mut st_beats)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &cmds_go[0],
+            SystemCommand::AddCue { timing, .. } if timing.ease_in == Some(EffectDuration::beats(2.0))
+        ));
+
+        let cmds_stop = parse_command_line_with_state("stop q1/3", &mut st_beats)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &cmds_stop[0],
+            SystemCommand::RemoveCue { timing, .. } if timing.ease_out == Some(EffectDuration::beats(3.0))
+        ));
+
+        // 3. Changing default_time_unit to Beats does not alter previously normalized `s` command
+        let re_parsed = parse_many(&stored_sec, &mut st_beats).unwrap();
+        assert_eq!(re_parsed[0].timing.delay, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(re_parsed[0].timing.ease_in, Some(EffectDuration::seconds(3.0)));
+        assert_eq!(re_parsed[0].timing.hold, Some(Hold::For(EffectDuration::seconds(4.0))));
+        assert_eq!(re_parsed[0].timing.ease_out, Some(EffectDuration::seconds(5.0)));
+    }
+
+    #[test]
+    fn test_p2_5_fx_envelope_and_inline_param_timing() {
+        use crate::engine::command::CueOrId;
+        use crate::settings::TimeUnit;
+
+        // 1. Full envelope slots on @fx(...)
+        let tc = parse_one("f1@fx(cycle,0,255,1s)/1s/2s/3s/4s").unwrap();
+        assert_eq!(tc.timing.delay, Some(EffectDuration::seconds(1.0)));
+        assert_eq!(tc.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(tc.timing.hold, Some(Hold::For(EffectDuration::seconds(3.0))));
+        assert_eq!(tc.timing.ease_out, Some(EffectDuration::seconds(4.0)));
+
+        // 2. Inline param timing: f1@fx(cycle, 100/2s, sine, 1:2b)
+        let tc2 = parse_one("f1@fx(cycle, 100/2s, sine, 1:2b)").unwrap();
+        match tc2.cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } => {
+                assert_eq!(spec.sub_effects.len(), 1);
+                assert_eq!(
+                    spec.sub_effects[0].effect,
+                    EffectFn::Ease {
+                        from_val: Some(0.0),
+                        to_val: 100.0,
+                        duration: EffectDuration::seconds(2.0),
+                        easing: Easing::Linear,
+                    }
+                );
+                assert_eq!(
+                    spec.effect,
+                    EffectFn::Cycle {
+                        min: ParamRef::Literal(0.0),
+                        max: ParamRef::SubEffect(0),
+                        duration: EffectDuration::beats(0.5),
+                        easing: Easing::Sine,
+                    }
+                );
+            }
+            _ => panic!("Expected At::Effect"),
+        }
+
+        // 3. Two numeric params with inline max timing: f1@fx(cycle, 0, 200/2s, 1:2b)
+        let tc3 = parse_one("f1@fx(cycle, 0, 200/2s, 1:2b)").unwrap();
+        match tc3.cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } => {
+                assert_eq!(spec.sub_effects.len(), 1);
+                assert!(matches!(
+                    spec.effect,
+                    EffectFn::Cycle {
+                        min: ParamRef::Literal(m),
+                        max: ParamRef::SubEffect(0),
+                        ..
+                    } if (m - 0.0).abs() < 1e-4
+                ));
+                assert!(matches!(
+                    spec.sub_effects[0].effect,
+                    EffectFn::Ease { to_val, .. } if (to_val - 200.0).abs() < 1e-4
+                ));
+            }
+            _ => panic!("Expected At::Effect"),
+        }
+
+        // 4. ease_param=min + validation errors
+        let tc4 = parse_one("f1@fx(cycle, 100, 255, 1s, ease_param=min)/2s").unwrap();
+        match tc4.cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } => assert_eq!(spec.ease_param, Some("min".to_string())),
+            _ => panic!("Expected At::Effect"),
+        }
+        assert!(parse_one("f1@fx(cycle, 100, 255, 1s, ease_param=bogus)").is_err());
+        assert!(parse_one("f1@fx(cycle, 0, 100/abc, 1s)").is_err());
+
+        // 5. Normalization of bare unitless inline param & fx duration + envelope slots
+        let mut st_sec = ParserState::default();
+        st_sec.default_time_unit = TimeUnit::Seconds;
+        let cmds_s = parse_command_line_with_state("f1@fx(cycle,0,100/2,1:2b)/3", &mut st_sec)
+            .unwrap()
+            .unwrap();
+        match &cmds_s[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => assert_eq!(cue.commands, vec!["f1@fx(cycle,0,100/2s,1:2b)/3s".to_string()]),
+            _ => panic!("Expected AddCue"),
+        }
+
+        let mut st_beats = ParserState::default();
+        st_beats.default_time_unit = TimeUnit::Beats;
+        let cmds_b = parse_command_line_with_state("f1@fx(cycle,100/2,sine,2)", &mut st_beats)
+            .unwrap()
+            .unwrap();
+        match &cmds_b[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => assert_eq!(cue.commands, vec!["f1@fx(cycle,100/2b,sine,2b)".to_string()]),
+            _ => panic!("Expected AddCue"),
+        }
+    }
+
+    #[test]
+    fn test_post_phase2_cli_and_cue_parsing_parity() {
+        use crate::engine::command::CueOrId;
+        use crate::settings::TimeUnit;
+        use crate::store::cue_list_store::CueListStore;
+        use crate::store::cue_store::CueStore;
+        use crate::store::effect_store::EffectStore;
+        use crate::store::executor_store::ExecutorStore;
+        use crate::store::preset_store::PresetStore;
+
+        // 1. CLI <-> Cue reload parity across Phase 2 additions (normalized raw reloads identically even after unit flip)
+        let cases = [
+            ("f1@Locate", TimeUnit::Seconds, "f1@Locate"),
+            ("f1@full/1:4b", TimeUnit::Seconds, "f1@full/0.25b"),
+            ("f1@fx(cycle, 100/2s, sine, 1:2b)", TimeUnit::Seconds, "f1@fx(cycle,100/2s,sine,1:2b)"),
+            ("f1@fx(cycle, 100, 255, 1s, ease_param=min)/2s", TimeUnit::Seconds, "f1@fx(cycle,100,255,1s,ease_param=min)/2s"),
+            ("1..3@fx(cycle, 0, 200/2, 1:4)/3", TimeUnit::Beats, "1..3@fx(cycle,0,200/2b,1:4b)/3b"),
+            ("f1@50/2?", TimeUnit::Seconds, "f1@50/2s"),
+        ];
+
+        for (raw_cli, unit, expected_norm) in cases {
+            let mut st = ParserState::default();
+            st.default_time_unit = unit;
+            let cmds = parse_command_line_with_state(raw_cli, &mut st)
+                .unwrap()
+                .unwrap();
+            let cli_cue = match &cmds[0] {
+                SystemCommand::AddCue {
+                    workspace,
+                    cue: CueOrId::Cue(c),
+                    ..
+                } => {
+                    if raw_cli.ends_with('?') {
+                        assert_eq!(workspace, "blind");
+                    } else {
+                        assert_eq!(workspace, "pgm");
+                    }
+                    c.clone()
+                }
+                _ => panic!("Expected AddCue(Cue) for {}", raw_cli),
+            };
+            assert_eq!(cli_cue.commands, vec![expected_norm.to_string()]);
+
+            // Reload via Cue::parse_raw_commands_with_id under an opposite default_time_unit -> identical AST!
+            let mut reloaded = Cue::new("reloaded", vec![]);
+            reloaded.commands = cli_cue.commands.clone();
+            reloaded.parse_raw_commands_with_id("reloaded");
+            assert_eq!(reloaded.parsed_commands, cli_cue.parsed_commands, "Parity failed for {}", raw_cli);
+
+            // Also re-parse directly under opposite unit via parse_command
+            let mut st_flip = ParserState::default();
+            st_flip.default_time_unit = if unit == TimeUnit::Seconds {
+                TimeUnit::Beats
+            } else {
+                TimeUnit::Seconds
+            };
+            let direct_flip = parse_many(&cli_cue.commands[0], &mut st_flip).unwrap();
+            assert_eq!(direct_flip, cli_cue.parsed_commands);
+        }
+
+        // 2. Bare target selection sets last_target without pushing an empty Cue into Programmer
+        let mut st_sel = ParserState::default();
+        assert!(parse_command_line_with_state("f1", &mut st_sel).unwrap().is_none());
+        let follow = parse_command_line_with_state("@50", &mut st_sel)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &follow[0],
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(c),
+                ..
+            } if matches!(&c.parsed_commands[0].cmd, Command::At { target: Target::Fixtures(f), value: AtValue::Level(v) } if f == &vec!["F1".to_string()] && (*v - 50.0).abs() < 1e-4)
+        ));
+
+        // 3. New Phase 2 system commands & removed "top blind"
+        assert!(matches!(
+            &parse_command_line("pause s3").unwrap().unwrap()[0],
+            SystemCommand::PauseCueList { list } if list == "s3"
+        ));
+        assert!(matches!(
+            &parse_command_line("next s3/1:2b").unwrap().unwrap()[0],
+            SystemCommand::NextCueList { list, timing }
+                if list == "s3" && timing.ease_in == Some(EffectDuration::beats(0.5))
+        ));
+        assert!(matches!(
+            &parse_command_line("prev s3/1s/2s/3s/4s").unwrap().unwrap()[0],
+            SystemCommand::PrevCueList { list, timing }
+                if list == "s3" && timing.ease_out == Some(EffectDuration::seconds(4.0))
+        ));
+        assert!(matches!(
+            &parse_command_line("stop blind/2s").unwrap().unwrap()[0],
+            SystemCommand::RemoveCue { cue, timing, .. }
+                if cue == "blind" && timing.ease_out == Some(EffectDuration::seconds(2.0))
+        ));
+        assert!(parse_command_line("top blind").is_err());
+
+        // 4. All default config/*.json files load cleanly
+        let _effects = EffectStore::load_from_file("config/effects.json");
+        let cues = CueStore::load_from_file("config/cues.json");
+        assert!(!cues.cues.is_empty());
+        let cue_lists = CueListStore::load_from_file("config/cue_lists.json").unwrap();
+        assert!(!cue_lists.lists.is_empty());
+        let presets = PresetStore::load_from_file("config/presets.json");
+        assert!(presets.get("Locate").is_some());
+        let execs = ExecutorStore::load_from_file("config/executors.json");
+        assert!(execs.executors.contains_key("x1"));
     }
 }

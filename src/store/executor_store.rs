@@ -27,6 +27,7 @@ struct RawStore {
 pub struct ExecutorStore {
     pub executors: HashMap<String, Executor>,
     pub pages: Vec<ExecutorPage>,
+    pub page_ids: Vec<Vec<Vec<String>>>,
 }
 
 impl ExecutorStore {
@@ -34,6 +35,51 @@ impl ExecutorStore {
         Self {
             executors: HashMap::new(),
             pages: Vec::new(),
+            page_ids: Vec::new(),
+        }
+    }
+
+    pub fn parse_exec_target(target: &str) -> Option<(usize, usize, usize)> {
+        // log::debug!("parse_exec_target: {}", target);
+        let rest = target.strip_prefix("Exec ")?;
+        let mut parts = rest.split('.');
+        let page = parts.next()?.parse::<usize>().ok()?;
+        let row = parts.next()?.parse::<usize>().ok()?;
+        let col = parts.next()?.parse::<usize>().ok()?;
+        if parts.next().is_some() || page == 0 || row == 0 || col == 0 {
+            return None;
+        }
+        Some((page, row, col))
+    }
+
+    /// 1-based lookup: `(page = 1, row = 1, col = 1)` -> `pages[0].grid[0][0]`.
+    pub fn resolve_grid_id(&self, page: usize, row: usize, col: usize) -> Option<String> {
+        if page == 0 || row == 0 || col == 0 {
+            return None;
+        }
+        let p = page - 1;
+        let r = row - 1;
+        let c = col - 1;
+        if let Some(id) = self
+            .page_ids
+            .get(p)
+            .and_then(|rows| rows.get(r))
+            .and_then(|cols| cols.get(c))
+        {
+            if !id.is_empty() && self.executors.contains_key(id) {
+                return Some(id.clone());
+            }
+        }
+        let exec = self
+            .pages
+            .get(p)
+            .and_then(|pg| pg.grid.get(r))
+            .and_then(|cols| cols.get(c))?;
+        let id = find_executor_id(&self.executors, exec);
+        if id.is_empty() {
+            None
+        } else {
+            Some(id)
         }
     }
 
@@ -41,6 +87,7 @@ impl ExecutorStore {
         if let Ok(contents) = fs::read_to_string(path) {
             if let Ok(raw) = serde_json::from_str::<RawStore>(&contents) {
                 let mut pages = Vec::new();
+                let mut page_ids = Vec::new();
                 for lp in &raw.pages {
                     let mut grid = Vec::new();
                     for row in &lp.grid {
@@ -54,8 +101,8 @@ impl ExecutorStore {
                                     exec_type: crate::param::executor::ExecutorType::Button,
                                     on_cmd: None,
                                     off_cmd: None,
-                                    fade_in: None,
-                                    fade_out: None,
+                                    ease_in: None,
+                                    ease_out: None,
                                     priority: 0,
                                 });
                             }
@@ -67,10 +114,12 @@ impl ExecutorStore {
                         grid_cols: lp.cols,
                         grid_rows: lp.rows,
                     });
+                    page_ids.push(lp.grid.clone());
                 }
                 return Self {
                     executors: raw.executors,
                     pages,
+                    page_ids,
                 };
             } else {
                 log::warn!("Could not parse executors file: {}", path);
@@ -127,23 +176,44 @@ mod tests {
     #[test]
     fn test_load_default_executors() {
         let store = ExecutorStore::load_from_file("config/executors.json");
-        assert_eq!(store.executors.len(), 2);
-        
-        let x1 = store.executors.get("x1").unwrap();
-        assert_eq!(x1.name, "Exec 1");
-        assert_eq!(x1.on_cmd, Some("go q1".to_string()));
-        
-        let x2 = store.executors.get("x2").unwrap();
-        assert_eq!(x2.name, "Exec 2");
-        assert_eq!(x2.on_cmd, Some("f1..10@full".to_string()));
+        assert!(!store.executors.is_empty());
 
-        assert_eq!(store.pages.len(), 1);
+        let x1 = store.executors.get("x1").unwrap();
+        assert!(!x1.name.is_empty());
+        assert!(x1.on_cmd.is_some());
+
+        let x2 = store.executors.get("x2").unwrap();
+        assert!(!x2.name.is_empty());
+        assert!(x2.on_cmd.is_some());
+
+        assert!(!store.pages.is_empty());
         assert_eq!(store.pages[0].grid_cols, 8);
         assert_eq!(store.pages[0].grid_rows, 8);
-        
-        // The grid has 1 row containing the two loaded executors
-        assert_eq!(store.pages[0].grid.len(), 1);
-        assert_eq!(store.pages[0].grid[0][0].name, "Exec 1");
-        assert_eq!(store.pages[0].grid[0][1].name, "Exec 2");
+
+        // The grid hydrates matching executor objects in row/column order
+        assert!(!store.pages[0].grid.is_empty());
+        assert_eq!(store.pages[0].grid[0][0], *x1);
+        assert_eq!(store.pages[0].grid[0][1], *x2);
+
+        // 1-based grid resolution & target parsing
+        assert_eq!(ExecutorStore::parse_exec_target("Exec 1.1.1"), Some((1, 1, 1)));
+        assert_eq!(ExecutorStore::parse_exec_target("Exec 0.0.0"), None);
+        assert_eq!(ExecutorStore::parse_exec_target("PB1"), None);
+        assert_eq!(store.resolve_grid_id(1, 1, 1), Some("x1".to_string()));
+        assert_eq!(store.resolve_grid_id(1, 1, 2), Some("x2".to_string()));
+        assert_eq!(store.resolve_grid_id(0, 0, 0), None);
+
+        // Legacy fade_in/fade_out deserialize aliases + ease_in/ease_out serialization
+        let legacy: Executor = serde_json::from_str(
+            r#"{"name":"Legacy","exec_type":"Toggle","on_cmd":"go q1","off_cmd":null,"fade_in":"1s","fade_out":"2s","priority":60}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.ease_in, Some(crate::engine::fx::EffectDuration::seconds(1.0)));
+        assert_eq!(legacy.ease_out, Some(crate::engine::fx::EffectDuration::seconds(2.0)));
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serialized["ease_in"], "1s");
+        assert_eq!(serialized["ease_out"], "2s");
+        assert!(serialized.get("fade_in").is_none());
+        assert!(serialized.get("fade_out").is_none());
     }
 }

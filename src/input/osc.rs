@@ -79,8 +79,9 @@ fn handle_packet(packet: OscPacket, input_tx: &tokio::sync::mpsc::UnboundedSende
                     }
                     (6, "Executor") => {
                         let OscType::Float(on) = msg.args[0] else { return; };
+                        // debug!("Exec: {:?}={:?}", addr, on);
                         let _ = input_tx.send(InputCommand::SetButton {
-                            target: format!("Exec {}.{}.{}", addr[3], addr[4], addr[5]),
+                            target: format!("Exec {}.{}.{}", addr[3], addr[5], addr[4]), // note: LS sends page/col/row but we expect page/row/col
                             pressed: on == 1.0,
                             source: InputTriggerSource::Osc,
                         });

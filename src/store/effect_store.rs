@@ -23,10 +23,15 @@ impl EffectStore {
     pub fn load_from_file(path: &str) -> Self {
         if let Ok(contents) = fs::read_to_string(path) {
             if let Ok(mut store) = serde_json::from_str::<EffectStore>(&contents) {
+                let default_time_unit = PARSER_STATE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .default_time_unit;
                 // Always re-interpret from raw strings
                 for (_id, effect) in store.effects.iter_mut() {
                     if !effect.raw.is_empty() {
                         let mut state = ParserState::default();
+                        state.default_time_unit = default_time_unit;
                         let dummy_cmd = format!("1@{}", effect.raw);
                         let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
 

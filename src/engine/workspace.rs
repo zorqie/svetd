@@ -756,12 +756,6 @@ impl LiveWorkspace {
         seq
     }
 
-    pub fn winner_origin(&self, pid: ParamId) -> Option<&Origin> {
-        self.param_states
-            .get(&pid)
-            .map(|s| s.current_winner().0)
-    }
-
     /// Return the highest `(priority, seq)` non-Default static source on `pid`
     /// across `Activating`, `Active`, and `Releasing` states (if any).
     pub fn controlling_static(&self, pid: ParamId) -> Option<(&Origin, u8, u64)> {

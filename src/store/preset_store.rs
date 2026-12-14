@@ -206,6 +206,16 @@ impl PresetStore {
                 HashMap::from([("Zoom".to_string(), 100.0)]),
             ),
         );
+        store.insert(
+            "Locate",
+            Preset::untyped(HashMap::from([
+                ("Dimmer".to_string(), 100.0),
+                ("Red".to_string(), 100.0),
+                ("Green".to_string(), 100.0),
+                ("Blue".to_string(), 100.0),
+                ("White".to_string(), 100.0),
+            ])),
+        );
 
         store.save_to_file(path);
         store
@@ -307,12 +317,19 @@ mod tests {
     #[test]
     fn test_ps6_load_config_presets_json() {
         let store = PresetStore::load_from_file("config/presets.json");
-        assert_eq!(store.len(), 32);
+        assert_eq!(store.len(), 33);
         assert_eq!(store.get("Orange").unwrap().kind, Some(PresetKind::Color));
         assert_eq!(store.get("Left").unwrap().kind, Some(PresetKind::Position));
         assert_eq!(store.get("Flood").unwrap().kind, Some(PresetKind::Beam));
         assert_eq!(store.get("LampOn").unwrap().kind, Some(PresetKind::Other));
         assert!(store.get("Gobo 1").is_some());
+        let locate = store.get("Locate").unwrap();
+        assert_eq!(locate.kind, None);
+        assert_eq!(locate.params.get("Dimmer"), Some(&100.0));
+        assert_eq!(locate.params.get("Red"), Some(&100.0));
+        assert_eq!(locate.params.get("Green"), Some(&100.0));
+        assert_eq!(locate.params.get("Blue"), Some(&100.0));
+        assert_eq!(locate.params.get("White"), Some(&100.0));
     }
 
     #[test]

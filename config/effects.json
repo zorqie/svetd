@@ -17,13 +17,13 @@
     },
     "fx1": {
       "name": "Random",
-      "raw": "fx(rnd,0,200,2b,sine,absolute)",
+      "raw": "fx(rnd,0,250,1:2b,sine,absolute)",
       "params": {
         "Random": {
           "min_val": 0.0,
-          "max_val": 510.0,
+          "max_val": 255.0,
           "duration": {
-            "Tempo": 2.0
+            "Tempo": 0.5
           },
           "easing": "Sine",
           "method": "Absolute"

@@ -211,6 +211,9 @@ pub enum SystemCommand {
         #[serde(default)]
         timing: TimingSpec,
     },
+    PauseCueList {
+        list: String,
+    },
     StopCueList {
         list: String,
         playback: Option<String>,
@@ -240,4 +243,8 @@ pub enum SystemCommand {
         id: Option<String>,
     },
     SwapWorkspaces,
+    TriggerExecutor {
+        id: String,
+        pressed: bool,
+    },
 }

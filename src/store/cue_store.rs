@@ -92,13 +92,13 @@ impl Cue {
         if !self.commands.is_empty() {
             self.parsed_commands.clear();
             let mut state = ParserState::default();
-            state.saved_effects = {
-                crate::input::parser::PARSER_STATE
+            {
+                let global = crate::input::parser::PARSER_STATE
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .saved_effects
-                    .clone()
-            };
+                    .unwrap_or_else(|e| e.into_inner());
+                state.saved_effects = global.saved_effects.clone();
+                state.default_time_unit = global.default_time_unit;
+            }
             for raw in &self.commands {
                 let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
                 match parse_command(raw, &mut state, &mut dummy_resolver) {

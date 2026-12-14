@@ -30,7 +30,7 @@ pub struct Playback {
     pub cue_list: Option<String>,
     pub min: f32,
     pub max: f32,
-    pub priority: usize,
+    pub priority: u8,
     pub fader_param: Arc<FloatParam>,   // Physical fader level (0..255)
     pub value_param: Arc<FloatParam>,   // Mapped output value (min..max)
 
@@ -51,7 +51,7 @@ impl Playback {
         cue_list: Option<String>,
         min: f32,
         max: f32,
-        priority: usize,
+        priority: u8,
         at_min: Option<PlayCommand>,
         above_min: Option<PlayCommand>,
         at_max: Option<PlayCommand>,

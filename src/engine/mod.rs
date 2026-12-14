@@ -64,6 +64,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(settings: crate::settings::Settings) -> Self {
+        {
+            let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+            state.default_time_unit = settings.default.time_unit;
+        }
         let show = Arc::new(Show::load_from_settings(&settings.store));
 
         let mut fixtures: HashMap<String, Arc<Fixture>> = HashMap::new();
@@ -239,6 +243,7 @@ impl Engine {
         crate::input::midi::start_midi_thread(self.settings.midi.clone(), bus.clone());
         let sys_tx_input = bus.commands.clone();
         let sync_tx_input = bus.sync.clone();
+        let show_input = self.show.clone();
 
         thread::spawn(move || {
             let route_playback =
@@ -260,6 +265,11 @@ impl Engine {
                                     list: list_name.clone(),
                                     playback: Some(pb_name.to_string()),
                                     timing: crate::engine::command::TimingSpec::default(),
+                                }]
+                            }
+                            crate::param::playback::PlayCommand::Pause => {
+                                vec![SystemCommand::PauseCueList {
+                                    list: list_name.clone(),
                                 }]
                             }
                             _ => vec![],
@@ -310,6 +320,20 @@ impl Engine {
                                     }
                                 }
                             }
+                        } else if let Some((page, row, col)) =
+                            crate::store::executor_store::ExecutorStore::parse_exec_target(&target)
+                        {
+                            let exec_id = show_input
+                                .executors
+                                .read()
+                                .unwrap()
+                                .resolve_grid_id(page, row, col);
+                            if let Some(id) = exec_id {
+                                let _ = sys_tx_input.send(vec![SystemCommand::TriggerExecutor {
+                                    id,
+                                    pressed,
+                                }]);
+                            }
                         }
                         let _ = sync_tx_input.send(crate::input::SyncEvent::Button {
                             target: target.clone(),
@@ -327,7 +351,6 @@ impl Engine {
             self.effect_engine.clone(),
             self.show.clone(),
             Some(self.timing.clone()),
-            self.settings.store.cues.clone(),
             self.settings.default.easing,
         );
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());

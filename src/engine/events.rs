@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::engine::fx::ParamId;
-use crate::engine::playback::PlaybackManager;
+use crate::engine::playback::{PlaybackManager, SequencePhase};
 use crate::engine::workspace::{LiveWorkspace, Origin, SrcState};
 use crate::input::display::CommandRow;
 
@@ -270,15 +270,28 @@ impl LifecycleTracker {
                 })
                 .unwrap_or(LifecycleState::Inactive);
 
-            let (new_list_state, new_list_step) = if is_running {
-                let st = if list.state != LifecycleState::Active
-                    && current_step_state == LifecycleState::Activating
-                {
-                    LifecycleState::Activating
-                } else {
-                    LifecycleState::Active
-                };
-                (st, active_step_idx)
+            let (new_list_state, new_list_step) = if let Some(active) = active_entry {
+                match active.seq_phase {
+                    SequencePhase::Releasing => (LifecycleState::Releasing, None),
+                    SequencePhase::Activating => {
+                        let st = if list.state == LifecycleState::Active {
+                            LifecycleState::Active
+                        } else {
+                            LifecycleState::Activating
+                        };
+                        (st, active_step_idx)
+                    }
+                    SequencePhase::Active => {
+                        let st = if list.state != LifecycleState::Active
+                            && current_step_state == LifecycleState::Activating
+                        {
+                            LifecycleState::Activating
+                        } else {
+                            LifecycleState::Active
+                        };
+                        (st, active_step_idx)
+                    }
+                }
             } else {
                 let origin_state = origin_states
                     .get(&list.origin)
@@ -291,6 +304,22 @@ impl LifecycleTracker {
                 };
                 (st, None)
             };
+
+            if is_running
+                && active_entry.map(|a| a.seq_phase) == Some(SequencePhase::Releasing)
+            {
+                for (_, _, st, changed) in &mut step_updates {
+                    if *st == LifecycleState::Active || *st == LifecycleState::Activating {
+                        let prev_st = *st;
+                        *st = LifecycleState::Releasing;
+                        *changed = prev_st != LifecycleState::Releasing
+                            || list
+                                .steps
+                                .iter()
+                                .any(|(_, s)| s.state != LifecycleState::Releasing);
+                    }
+                }
+            }
 
             if (new_list_state, new_list_step) != (list.state, list.step) {
                 events.push(EngineEvent::CueListState {

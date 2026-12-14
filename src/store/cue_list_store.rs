@@ -12,13 +12,9 @@ pub struct CueListStep {
     pub length: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "out", alias = "ease_out", alias = "fade_out")]
     pub ease_out: Option<EffectDuration>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub override_times: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_times: Option<bool>,
     pub cue: String,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 impl CueListStep {
@@ -61,10 +57,10 @@ impl CueListStepConfig {
         }
     }
 
-    pub fn override_times(&self) -> bool {
+    pub fn override_times(&self, list_override: bool) -> bool {
         match self {
-            CueListStepConfig::Simple(_) => false,
-            CueListStepConfig::Detailed(d) => d.override_times,
+            CueListStepConfig::Simple(_) => list_override,
+            CueListStepConfig::Detailed(d) => d.override_times.unwrap_or(list_override),
         }
     }
 }
@@ -73,13 +69,27 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn default_priority() -> u8 {
+    50
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CueList {
     pub name: String,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
     #[serde(default = "default_true")]
     pub release_on_advance: bool,
     #[serde(default = "default_true", rename = "loop")]
     pub loop_list: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "in", alias = "ease_in", alias = "fade_in")]
+    pub ease_in: Option<EffectDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "out", alias = "ease_out", alias = "fade_out")]
+    pub ease_out: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub override_times: bool,
     pub cues: Vec<CueListStepConfig>,
@@ -117,6 +127,21 @@ mod tests {
             .expect("config/cue_lists.json should deserialize");
         assert!(!store.lists["s1"].override_times);
         assert!(store.lists["s2"].override_times);
+        assert_eq!(store.lists["s1"].priority, 50);
+
+        let with_prio: CueList = serde_json::from_str(
+            r#"{"name":"High","priority":80,"in":"2s","out":"3s","cues":["q1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_prio.priority, 80);
+        assert_eq!(with_prio.ease_in, Some(EffectDuration::seconds(2.0)));
+        assert_eq!(with_prio.ease_out, Some(EffectDuration::seconds(3.0)));
+
+        // Step inherits CueList.override_times when None, overrides when Some(false)
+        assert!(store.lists["s2"].cues[0].override_times(store.lists["s2"].override_times));
+        let explicit_false: CueListStepConfig =
+            serde_json::from_str(r#"{"cue":"q1","override_times":false}"#).unwrap();
+        assert!(!explicit_false.override_times(true));
 
         let s1_json = serde_json::to_string(&store.lists["s1"]).unwrap();
         assert!(!s1_json.contains("override_times"));

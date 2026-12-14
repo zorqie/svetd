@@ -16,11 +16,18 @@ pub struct Executor {
     pub on_cmd: Option<String>, // what to do when pressed, whether momentarily (Button) or when activated (Toggle)
     pub off_cmd: Option<String>, // what to do when released. If none, then on_cmd is "undone"
 
-    pub fade_in: Option<EffectDuration>, 
-    pub fade_out: Option<EffectDuration>, 
+    #[serde(default, alias = "fade_in")]
+    pub ease_in: Option<EffectDuration>,
+    #[serde(default, alias = "fade_out")]
+    pub ease_out: Option<EffectDuration>,
 
-    pub priority: usize,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
 
+}
+
+fn default_priority() -> u8 {
+    50
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

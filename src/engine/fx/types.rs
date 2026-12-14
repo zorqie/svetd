@@ -136,7 +136,7 @@ impl ParamRef {
     pub fn resolve(&self, registry: &super::registry::ParamRegistry) -> f32 {
         match self {
             ParamRef::Literal(v) => *v,
-            ParamRef::Param(id) => registry.load(*id),
+            ParamRef::Param(id) => registry.load_computed(*id),
             ParamRef::SubEffect(idx) => {
                 panic!("Unresolved SubEffect({}) reached runtime — must be resolved at bind time", idx)
             }
@@ -188,37 +188,66 @@ impl EffectDuration {
         }
     }
 
-    /// Parse a simple literal duration string like "2s", "4b", "1/2b", "0", "1.5".
+    /// Parse a simple literal duration string like `"2s"`, `"4b"`, `"1:2b"`, `"0"`, `"1.5"`,
+    /// using `TimeUnit::Seconds` when the unit is omitted.
     pub fn parse_str(s: &str) -> Option<Self> {
+        Self::parse_str_with_default(s, crate::settings::TimeUnit::Seconds)
+    }
+
+    /// Parse a duration string like `"2s"`, `"4b"`, `"1:2b"`, or unitless `"2"` / `"1:4"`,
+    /// applying `default_unit` when `s`/`b` is omitted.
+    pub fn parse_str_with_default(
+        s: &str,
+        default_unit: crate::settings::TimeUnit,
+    ) -> Option<Self> {
         let s = s.trim();
         if s.is_empty() {
             return None;
         }
-        if let Some(num_str) = s.strip_suffix('b').or_else(|| s.strip_suffix('B')) {
-            if num_str.contains('/') {
-                let parts: Vec<&str> = num_str.splitn(2, '/').collect();
-                if let (Ok(num), Ok(den)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-                    if den != 0.0 && num >= 0.0 && den > 0.0 {
-                        return Some(EffectDuration::beats(num / den));
+
+        let parse_ratio_or_float = |num_str: &str| -> Option<f32> {
+            let num_str = num_str.trim();
+            if num_str.contains(':') {
+                let parts: Vec<&str> = num_str.splitn(2, ':').collect();
+                if let (Ok(num), Ok(den)) = (parts[0].trim().parse::<f32>(), parts[1].trim().parse::<f32>()) {
+                    if num >= 0.0 && den > 0.0 {
+                        return Some(num / den);
                     }
                 }
+                None
             } else if let Ok(val) = num_str.parse::<f32>() {
                 if val >= 0.0 {
-                    return Some(EffectDuration::beats(val));
+                    Some(val)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+
+        if let Some(num_str) = s.strip_suffix('b').or_else(|| s.strip_suffix('B')) {
+            parse_ratio_or_float(num_str).map(EffectDuration::beats)
         } else if let Some(num_str) = s.strip_suffix('s').or_else(|| s.strip_suffix('S')) {
-            if let Ok(val) = num_str.parse::<f32>() {
-                if val >= 0.0 {
-                    return Some(EffectDuration::seconds(val));
-                }
-            }
-        } else if let Ok(val) = s.parse::<f32>() {
+            let val = num_str.trim().parse::<f32>().ok()?;
             if val >= 0.0 {
-                return Some(EffectDuration::seconds(val));
+                Some(EffectDuration::seconds(val))
+            } else {
+                None
+            }
+        } else {
+            match default_unit {
+                crate::settings::TimeUnit::Beats => parse_ratio_or_float(s).map(EffectDuration::beats),
+                crate::settings::TimeUnit::Seconds => {
+                    let val = s.parse::<f32>().ok()?;
+                    if val >= 0.0 {
+                        Some(EffectDuration::seconds(val))
+                    } else {
+                        None
+                    }
+                }
             }
         }
-        None
     }
 }
 
@@ -259,14 +288,6 @@ impl<'de> Deserialize<'de> for EffectDuration {
         enum Helper {
             Str(String),
             Num(f32),
-            LegacyTime {
-                #[serde(alias = "Time")]
-                time: f32,
-            },
-            LegacyTempo {
-                #[serde(alias = "Tempo")]
-                tempo: f32,
-            },
             FullSeconds {
                 #[serde(rename = "Seconds")]
                 seconds: ParamRef,
@@ -281,8 +302,6 @@ impl<'de> Deserialize<'de> for EffectDuration {
             Helper::Str(s) => EffectDuration::parse_str(&s)
                 .ok_or_else(|| serde::de::Error::custom(format!("invalid duration: {}", s))),
             Helper::Num(n) => Ok(EffectDuration::seconds(n)),
-            Helper::LegacyTime { time } => Ok(EffectDuration::seconds(time)),
-            Helper::LegacyTempo { tempo } => Ok(EffectDuration::beats(tempo)),
             Helper::FullSeconds { seconds } => Ok(EffectDuration::Seconds(seconds)),
             Helper::FullBeats { beats } => Ok(EffectDuration::Beats(beats)),
         }
@@ -309,6 +328,24 @@ pub struct EffectSpec {
     pub sub_effects: Vec<SubEffectSpec>,
     #[serde(default = "default_width")]
     pub width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease_param: Option<String>,
+}
+
+impl EffectSpec {
+    pub fn default_ease_param(&self) -> Option<&'static str> {
+        match &self.effect {
+            super::instance::EffectFn::Cycle { .. }
+            | super::instance::EffectFn::Random { .. } => Some("max"),
+            _ => None,
+        }
+    }
+
+    pub fn effective_ease_param(&self) -> Option<&str> {
+        self.ease_param
+            .as_deref()
+            .or_else(|| self.default_ease_param())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

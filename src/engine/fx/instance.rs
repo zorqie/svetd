@@ -108,9 +108,11 @@ pub struct TickContext {
 }
 
 impl EffectInstance {
-    pub fn is_playback_master(&self) -> bool {
-        matches!(self.origin, Origin::Playback(_))
-            && matches!(self.effect, EffectFn::Follow { .. })
+    pub fn is_origin_master(&self) -> bool {
+        matches!(
+            self.origin,
+            Origin::Playback(_) | Origin::CueList(_) | Origin::Executor(_)
+        ) && matches!(self.effect, EffectFn::Follow { .. })
             && self.operation == MathOp::Multiply
     }
 
@@ -127,13 +129,13 @@ impl EffectInstance {
         let frames_back = (secs * 50.0) as usize; // assuming ~50fps history
 
         let mut source_val = if frames_back == 0 {
-            registry.load(source)
+            registry.load_computed(source)
         } else if let Some(hist) = history.get(frames_back) {
             hist.get(source.0 as usize).copied().unwrap_or(0.0)
         } else if let Some(oldest) = history.back() {
             oldest.get(source.0 as usize).copied().unwrap_or(0.0)
         } else {
-            registry.load(source)
+            registry.load_computed(source)
         };
 
         if let Some(s) = scale {

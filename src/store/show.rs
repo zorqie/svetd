@@ -21,6 +21,7 @@ pub struct Show {
     pub layout: Arc<RwLock<LayoutStore>>,
     pub playbacks: Arc<RwLock<PlaybackStore>>,
     pub executors: Arc<RwLock<ExecutorStore>>,
+    paths: Option<StoreSettings>,
 }
 
 impl Default for Show {
@@ -35,6 +36,7 @@ impl Default for Show {
             layout: Arc::new(RwLock::new(LayoutStore::default())),
             playbacks: Arc::new(RwLock::new(PlaybackStore::new())),
             executors: Arc::new(RwLock::new(ExecutorStore::new())),
+            paths: None,
         }
     }
 }
@@ -66,6 +68,13 @@ impl Show {
             layout: Arc::new(RwLock::new(layout)),
             playbacks: Arc::new(RwLock::new(playbacks)),
             executors: Arc::new(RwLock::new(executors)),
+            paths: Some(store.clone()),
+        }
+    }
+
+    pub fn save_cues(&self) {
+        if let Some(ref paths) = self.paths {
+            self.cues.read().unwrap().save_to_file(&paths.cues);
         }
     }
 }
