@@ -1,11 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::engine::command::{Envelope, Hold, TimedCommand, TimingSpec};
+use crate::engine::command::{AtValue, ChannelValue, Command, Envelope, Hold, TimedCommand, TimingSpec};
 use crate::engine::fx::{Easing, EffectDuration, ParamId, ParamRef};
+use crate::engine::target::{ChannelList, Target};
 use crate::param::FloatParam;
 use crate::store::cue_store::CueStore;
+use crate::store::preset_store::PresetStore;
 
 use serde::{Deserialize, Serialize};
 
@@ -972,6 +974,172 @@ impl LiveWorkspace {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Level,
+    Preset,
+    Effect,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ParamSet {
+    Known(BTreeSet<String>),
+    UnknownPreset(String),
+}
+
+#[derive(Clone)]
+enum TargetElem {
+    Fixture(String),
+    Group(String),
+    Parameter(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TargetKey {
+    Fixture(String),
+    Group(String),
+    Parameter(String),
+}
+
+impl TargetElem {
+    fn key(&self) -> TargetKey {
+        match self {
+            TargetElem::Fixture(s) => TargetKey::Fixture(s.to_lowercase()),
+            TargetElem::Group(s) => TargetKey::Group(s.to_lowercase()),
+            TargetElem::Parameter(s) => TargetKey::Parameter(s.to_lowercase()),
+        }
+    }
+}
+
+fn collect_target_elems(target: &Target, out: &mut Vec<TargetElem>) {
+    match target {
+        Target::Fixtures(fxs) => out.extend(fxs.iter().cloned().map(TargetElem::Fixture)),
+        Target::Groups(gs) => out.extend(gs.iter().cloned().map(TargetElem::Group)),
+        Target::Parameters(ps) => out.extend(ps.iter().cloned().map(TargetElem::Parameter)),
+        Target::Mixed(items) => {
+            for item in items {
+                collect_target_elems(item, out);
+            }
+        }
+        Target::WithParameters(inner, _) => collect_target_elems(inner, out),
+        Target::Channels(_) => {}
+    }
+}
+
+fn extract_target_parts(target: &Target) -> (Vec<TargetElem>, Option<Vec<String>>) {
+    let mut elems = Vec::new();
+    match target {
+        Target::WithParameters(inner, ps) => {
+            collect_target_elems(inner, &mut elems);
+            (elems, Some(ps.clone()))
+        }
+        _ => {
+            collect_target_elems(target, &mut elems);
+            (elems, None)
+        }
+    }
+}
+
+fn build_target(elems: Vec<TargetElem>, params: Option<Vec<String>>) -> Option<Target> {
+    if elems.is_empty() {
+        return None;
+    }
+    let mut fixtures = Vec::new();
+    let mut groups = Vec::new();
+    let mut parameters = Vec::new();
+    for elem in elems {
+        match elem {
+            TargetElem::Fixture(s) => fixtures.push(s),
+            TargetElem::Group(s) => groups.push(s),
+            TargetElem::Parameter(s) => parameters.push(s),
+        }
+    }
+    let mut buckets = Vec::new();
+    if !fixtures.is_empty() {
+        buckets.push(Target::Fixtures(fixtures));
+    }
+    if !groups.is_empty() {
+        buckets.push(Target::Groups(groups));
+    }
+    if !parameters.is_empty() {
+        buckets.push(Target::Parameters(parameters));
+    }
+    let base = match buckets.len() {
+        0 => return None,
+        1 => buckets.into_iter().next().unwrap(),
+        _ => Target::Mixed(buckets),
+    };
+    Some(match params {
+        Some(ps) if !ps.is_empty() => Target::WithParameters(Box::new(base), ps),
+        _ => base,
+    })
+}
+
+fn value_kind_of_at(value: &AtValue) -> ValueKind {
+    match value {
+        AtValue::Level(_) => ValueKind::Level,
+        AtValue::Preset(_) => ValueKind::Preset,
+        AtValue::Effect(_) => ValueKind::Effect,
+    }
+}
+
+fn param_set_of_at(target: &Target, value: &AtValue, presets: &PresetStore) -> ParamSet {
+    if let Target::WithParameters(_, ps) = target {
+        return ParamSet::Known(ps.iter().map(|s| s.to_lowercase()).collect());
+    }
+    match value {
+        AtValue::Level(_) | AtValue::Effect(_) => {
+            ParamSet::Known(BTreeSet::from(["dimmer".to_string()]))
+        }
+        AtValue::Preset(name) => {
+            if let Some(preset) = presets.get(name) {
+                if !preset.params.is_empty() {
+                    return ParamSet::Known(
+                        preset.params.keys().map(|k| k.to_lowercase()).collect(),
+                    );
+                }
+            }
+            ParamSet::UnknownPreset(name.to_lowercase())
+        }
+    }
+}
+
+fn is_param_subset(a: &ParamSet, b: &ParamSet) -> bool {
+    match (a, b) {
+        (ParamSet::Known(sa), ParamSet::Known(sb)) => sa.is_subset(sb),
+        (ParamSet::UnknownPreset(pa), ParamSet::UnknownPreset(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+fn can_inherit_timing(kind_a: ValueKind, p_a: &ParamSet, kind_b: ValueKind, p_b: &ParamSet) -> bool {
+    match (kind_a, kind_b) {
+        (ValueKind::Level, ValueKind::Level) => true,
+        (ValueKind::Effect, ValueKind::Effect) => true,
+        (ValueKind::Preset, ValueKind::Preset) => p_a == p_b,
+        _ => false,
+    }
+}
+
+fn merge_inherited_timing(slot: Option<TimingSpec>, older: &TimingSpec) -> TimingSpec {
+    match slot {
+        Some(prev) => prev.overridden(older),
+        None => older.clone(),
+    }
+}
+
+fn collect_target_channels(target: &Target, out: &mut HashSet<u16>) {
+    match target {
+        Target::Channels(chs) => out.extend(&chs.0),
+        Target::Mixed(items) => {
+            for item in items {
+                collect_target_channels(item, out);
+            }
+        }
+        Target::Fixtures(_) | Target::Groups(_) | Target::Parameters(_) | Target::WithParameters(_, _) => {}
+    }
+}
+
 pub struct ProgrammerWorkspace {
     pub commands: Vec<TimedCommand>,
     pub raw_commands: Vec<String>,
@@ -987,11 +1155,414 @@ impl ProgrammerWorkspace {
         }
     }
 
-    /// A10 / Z1: Remove `IncludeCue { cue }` from `commands` and its matching `add <cue>[/...]`
-    /// entry from `raw_commands`.
+    pub fn rebuild_raw_commands(&mut self) {
+        self.raw_commands = self.commands.iter().map(TimedCommand::format_cli).collect();
+    }
+
+    pub fn apply_command(&mut self, incoming: TimedCommand, presets: &PresetStore) {
+        let mut new_commands = Vec::with_capacity(self.commands.len() + 1);
+        let timing_b = incoming.timing.clone();
+
+        match &incoming.cmd {
+            Command::Channel {
+                channels: chs_b,
+                value: val_b,
+            } => {
+                let kind_b = match val_b {
+                    ChannelValue::Level(_) => ValueKind::Level,
+                    ChannelValue::Effect(_) => ValueKind::Effect,
+                };
+                let b_set: HashSet<u16> = chs_b.0.iter().copied().collect();
+                let mut inherited: HashMap<u16, TimingSpec> = HashMap::new();
+
+                for tc_a in self.commands.drain(..) {
+                    if let Command::Channel {
+                        channels: ref chs_a,
+                        value: ref val_a,
+                    } = tc_a.cmd
+                    {
+                        if chs_a.0.iter().any(|ch| b_set.contains(ch)) {
+                            let kind_a = match val_a {
+                                ChannelValue::Level(_) => ValueKind::Level,
+                                ChannelValue::Effect(_) => ValueKind::Effect,
+                            };
+                            let mut remaining = Vec::with_capacity(chs_a.0.len());
+                            for &ch in &chs_a.0 {
+                                if b_set.contains(&ch) {
+                                    if kind_a == kind_b {
+                                        let merged =
+                                            merge_inherited_timing(inherited.remove(&ch), &tc_a.timing);
+                                        inherited.insert(ch, merged);
+                                    } else {
+                                        inherited.remove(&ch);
+                                    }
+                                } else {
+                                    remaining.push(ch);
+                                }
+                            }
+                            if !remaining.is_empty() {
+                                new_commands.push(TimedCommand::new(
+                                    Command::Channel {
+                                        channels: ChannelList(remaining),
+                                        value: val_a.clone(),
+                                    },
+                                    tc_a.timing,
+                                ));
+                            }
+                        } else {
+                            new_commands.push(tc_a);
+                        }
+                    } else {
+                        new_commands.push(tc_a);
+                    }
+                }
+
+                let mut seen_ch = HashSet::new();
+                let mut buckets: Vec<(TimingSpec, Vec<u16>)> = Vec::new();
+                for &ch in &chs_b.0 {
+                    if !seen_ch.insert(ch) {
+                        continue;
+                    }
+                    let eff = inherited
+                        .get(&ch)
+                        .map(|inh| inh.overridden(&timing_b))
+                        .unwrap_or_else(|| timing_b.clone());
+                    if let Some((_, list)) = buckets.iter_mut().find(|(t, _)| *t == eff) {
+                        list.push(ch);
+                    } else {
+                        buckets.push((eff, vec![ch]));
+                    }
+                }
+
+                for (eff, chs) in buckets {
+                    new_commands.push(TimedCommand::new(
+                        Command::Channel {
+                            channels: ChannelList(chs),
+                            value: val_b.clone(),
+                        },
+                        eff,
+                    ));
+                }
+            }
+            Command::At {
+                target: target_b,
+                value: val_b,
+            } => {
+                let (raw_elems_b, params_b) = extract_target_parts(target_b);
+                let mut seen_b = HashSet::new();
+                let mut elems_b = Vec::with_capacity(raw_elems_b.len());
+                for elem in raw_elems_b {
+                    if seen_b.insert(elem.key()) {
+                        elems_b.push(elem);
+                    }
+                }
+                let kind_b = value_kind_of_at(val_b);
+                let pset_b = param_set_of_at(target_b, val_b, presets);
+                let mut inherited: HashMap<TargetKey, TimingSpec> = HashMap::new();
+
+                for tc_a in self.commands.drain(..) {
+                    if let Command::At {
+                        target: ref target_a,
+                        value: ref val_a,
+                    } = tc_a.cmd
+                    {
+                        let (elems_a, params_a) = extract_target_parts(target_a);
+                        if !elems_a.iter().any(|e| seen_b.contains(&e.key())) {
+                            new_commands.push(tc_a);
+                            continue;
+                        }
+
+                        let kind_a = value_kind_of_at(val_a);
+                        let pset_a = param_set_of_at(target_a, val_a, presets);
+
+                        if is_param_subset(&pset_a, &pset_b) {
+                            let mut remaining = Vec::with_capacity(elems_a.len());
+                            let inherit_allowed =
+                                can_inherit_timing(kind_a, &pset_a, kind_b, &pset_b);
+                            for elem in elems_a {
+                                let key = elem.key();
+                                if seen_b.contains(&key) {
+                                    if inherit_allowed {
+                                        let merged =
+                                            merge_inherited_timing(inherited.remove(&key), &tc_a.timing);
+                                        inherited.insert(key, merged);
+                                    } else {
+                                        inherited.remove(&key);
+                                    }
+                                } else {
+                                    remaining.push(elem);
+                                }
+                            }
+                            if let Some(rem_target) = build_target(remaining, params_a) {
+                                new_commands.push(TimedCommand::new(
+                                    Command::At {
+                                        target: rem_target,
+                                        value: val_a.clone(),
+                                    },
+                                    tc_a.timing,
+                                ));
+                            }
+                        } else if let (Some(ps_a), ParamSet::Known(kb)) =
+                            (params_a.as_ref().filter(|p| p.len() > 1), &pset_b)
+                        {
+                            let remaining_ps: Vec<String> = ps_a
+                                .iter()
+                                .filter(|p| !kb.contains(&p.to_lowercase()))
+                                .cloned()
+                                .collect();
+                            if !remaining_ps.is_empty() && remaining_ps.len() < ps_a.len() {
+                                let mut non_overlap = Vec::new();
+                                let mut overlap = Vec::new();
+                                for elem in elems_a {
+                                    let key = elem.key();
+                                    if seen_b.contains(&key) {
+                                        if kind_a == kind_b && kind_a != ValueKind::Preset {
+                                            let merged = merge_inherited_timing(
+                                                inherited.remove(&key),
+                                                &tc_a.timing,
+                                            );
+                                            inherited.insert(key, merged);
+                                        } else {
+                                            inherited.remove(&key);
+                                        }
+                                        overlap.push(elem);
+                                    } else {
+                                        non_overlap.push(elem);
+                                    }
+                                }
+                                if let Some(t) = build_target(non_overlap, Some(ps_a.clone())) {
+                                    new_commands.push(TimedCommand::new(
+                                        Command::At {
+                                            target: t,
+                                            value: val_a.clone(),
+                                        },
+                                        tc_a.timing.clone(),
+                                    ));
+                                }
+                                if let Some(t) = build_target(overlap, Some(remaining_ps)) {
+                                    new_commands.push(TimedCommand::new(
+                                        Command::At {
+                                            target: t,
+                                            value: val_a.clone(),
+                                        },
+                                        tc_a.timing,
+                                    ));
+                                }
+                            } else {
+                                new_commands.push(tc_a);
+                            }
+                        } else {
+                            new_commands.push(tc_a);
+                        }
+                    } else {
+                        new_commands.push(tc_a);
+                    }
+                }
+
+                let mut buckets: Vec<(TimingSpec, Vec<TargetElem>)> = Vec::new();
+                for elem in elems_b {
+                    let eff = inherited
+                        .get(&elem.key())
+                        .map(|inh| inh.overridden(&timing_b))
+                        .unwrap_or_else(|| timing_b.clone());
+                    if let Some((_, list)) = buckets.iter_mut().find(|(t, _)| *t == eff) {
+                        list.push(elem);
+                    } else {
+                        buckets.push((eff, vec![elem]));
+                    }
+                }
+
+                for (eff, elems) in buckets {
+                    if let Some(target) = build_target(elems, params_b.clone()) {
+                        new_commands.push(TimedCommand::new(
+                            Command::At {
+                                target,
+                                value: val_b.clone(),
+                            },
+                            eff,
+                        ));
+                    }
+                }
+            }
+            _ => {
+                new_commands.extend(self.commands.drain(..).filter(|x| x != &incoming));
+                new_commands.push(incoming);
+            }
+        }
+
+        self.commands = new_commands;
+        self.rebuild_raw_commands();
+    }
+
+    /// B031: Remove explicitly referenced targets (or specific dot-params) from `commands`
+    /// without splitting groups (`G31`). Returns `true` if any entry changed.
+    pub fn remove_target(&mut self, target: &Target, presets: &PresetStore) -> bool {
+        let mut sub_channels = HashSet::new();
+        collect_target_channels(target, &mut sub_channels);
+        let (sub_elems_vec, sub_params_opt) = extract_target_parts(target);
+        let sub_elems: HashSet<TargetKey> = sub_elems_vec.iter().map(TargetElem::key).collect();
+        let sub_params: Option<BTreeSet<String>> =
+            sub_params_opt.map(|ps| ps.into_iter().map(|s| s.to_lowercase()).collect());
+
+        let mut changed = false;
+        let mut new_commands = Vec::with_capacity(self.commands.len());
+
+        for tc_a in self.commands.drain(..) {
+            match tc_a.cmd {
+                Command::Channel {
+                    channels: chs_a,
+                    value: val_a,
+                } if !sub_channels.is_empty() && sub_params.is_none() => {
+                    let remaining: Vec<u16> = chs_a
+                        .0
+                        .iter()
+                        .copied()
+                        .filter(|ch| !sub_channels.contains(ch))
+                        .collect();
+                    if remaining.len() < chs_a.0.len() {
+                        changed = true;
+                        if !remaining.is_empty() {
+                            new_commands.push(TimedCommand::new(
+                                Command::Channel {
+                                    channels: ChannelList(remaining),
+                                    value: val_a,
+                                },
+                                tc_a.timing,
+                            ));
+                        }
+                    } else {
+                        new_commands.push(TimedCommand::new(
+                            Command::Channel {
+                                channels: chs_a,
+                                value: val_a,
+                            },
+                            tc_a.timing,
+                        ));
+                    }
+                }
+                Command::At {
+                    target: target_a,
+                    value: val_a,
+                } if !sub_elems.is_empty() => {
+                    let (elems_a, params_a) = extract_target_parts(&target_a);
+                    if !elems_a.iter().any(|e| sub_elems.contains(&e.key())) {
+                        new_commands.push(TimedCommand::new(
+                            Command::At {
+                                target: target_a,
+                                value: val_a,
+                            },
+                            tc_a.timing,
+                        ));
+                        continue;
+                    }
+
+                    match &sub_params {
+                        None => {
+                            changed = true;
+                            let remaining: Vec<TargetElem> = elems_a
+                                .into_iter()
+                                .filter(|e| !sub_elems.contains(&e.key()))
+                                .collect();
+                            if let Some(rem_target) = build_target(remaining, params_a) {
+                                new_commands.push(TimedCommand::new(
+                                    Command::At {
+                                        target: rem_target,
+                                        value: val_a,
+                                    },
+                                    tc_a.timing,
+                                ));
+                            }
+                        }
+                        Some(ps_sub) => {
+                            let pset_a = param_set_of_at(&target_a, &val_a, presets);
+                            if is_param_subset(&pset_a, &ParamSet::Known(ps_sub.clone())) {
+                                changed = true;
+                                let remaining: Vec<TargetElem> = elems_a
+                                    .into_iter()
+                                    .filter(|e| !sub_elems.contains(&e.key()))
+                                    .collect();
+                                if let Some(rem_target) = build_target(remaining, params_a) {
+                                    new_commands.push(TimedCommand::new(
+                                        Command::At {
+                                            target: rem_target,
+                                            value: val_a,
+                                        },
+                                        tc_a.timing,
+                                    ));
+                                }
+                            } else if let Some(ps_a) = params_a.filter(|p| p.len() > 1) {
+                                let remaining_ps: Vec<String> = ps_a
+                                    .iter()
+                                    .filter(|p| !ps_sub.contains(&p.to_lowercase()))
+                                    .cloned()
+                                    .collect();
+                                if !remaining_ps.is_empty() && remaining_ps.len() < ps_a.len() {
+                                    changed = true;
+                                    let mut non_overlap = Vec::new();
+                                    let mut overlap = Vec::new();
+                                    for elem in elems_a {
+                                        if sub_elems.contains(&elem.key()) {
+                                            overlap.push(elem);
+                                        } else {
+                                            non_overlap.push(elem);
+                                        }
+                                    }
+                                    if let Some(t) = build_target(non_overlap, Some(ps_a)) {
+                                        new_commands.push(TimedCommand::new(
+                                            Command::At {
+                                                target: t,
+                                                value: val_a.clone(),
+                                            },
+                                            tc_a.timing.clone(),
+                                        ));
+                                    }
+                                    if let Some(t) = build_target(overlap, Some(remaining_ps)) {
+                                        new_commands.push(TimedCommand::new(
+                                            Command::At {
+                                                target: t,
+                                                value: val_a,
+                                            },
+                                            tc_a.timing,
+                                        ));
+                                    }
+                                } else {
+                                    new_commands.push(TimedCommand::new(
+                                        Command::At {
+                                            target: target_a,
+                                            value: val_a,
+                                        },
+                                        tc_a.timing,
+                                    ));
+                                }
+                            } else {
+                                new_commands.push(TimedCommand::new(
+                                    Command::At {
+                                        target: target_a,
+                                        value: val_a,
+                                    },
+                                    tc_a.timing,
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    new_commands.push(TimedCommand::new(other, tc_a.timing));
+                }
+            }
+        }
+
+        self.commands = new_commands;
+        if changed {
+            self.rebuild_raw_commands();
+        }
+        changed
+    }
+
+    /// A10 / Z1: Remove `IncludeCue { cue }` from `commands` and rebuild `raw_commands`.
     pub fn remove_origin(&mut self, resolved_id: &str, cue_store: &CueStore) {
         self.commands.retain(|tc| {
-            if let crate::engine::command::Command::IncludeCue { cue } = &tc.cmd {
+            if let Command::IncludeCue { cue } = &tc.cmd {
                 let target_id = cue_store
                     .resolve_id_by_name(cue)
                     .unwrap_or_else(|| cue.clone());
@@ -1000,23 +1571,7 @@ impl ProgrammerWorkspace {
                 true
             }
         });
-
-        self.raw_commands.retain(|raw| {
-            let trimmed = raw.trim().trim_end_matches('?').trim();
-            let lower = trimmed.to_lowercase();
-            if lower.starts_with("add q") || lower.starts_with("add ") {
-                let rest = trimmed[4..].trim();
-                let arg = rest.split('/').next().unwrap_or("").trim();
-                let stripped = arg.strip_prefix('q').or_else(|| arg.strip_prefix('Q')).unwrap_or(arg);
-                let target_id = cue_store
-                    .resolve_id_by_name(arg)
-                    .or_else(|| cue_store.resolve_id_by_name(stripped))
-                    .unwrap_or_else(|| arg.to_string());
-                !target_id.eq_ignore_ascii_case(resolved_id)
-            } else {
-                true
-            }
-        });
+        self.rebuild_raw_commands();
     }
 
     pub fn clear(&mut self) {

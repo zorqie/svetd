@@ -192,16 +192,34 @@
       "profile": "generic_rgb",
       "mode": 0
     },
-    "M1": {
+    "F101": {
       "name": "MH 1",
       "address": 200,
       "profile": "generic_moving_head",
       "mode": 0
     },
-    "M2": {
+    "F102": {
       "name": "MH 2",
       "address": 206,
       "profile": "generic_moving_head",
+      "mode": 0
+    },
+    "F201": {
+      "name": "SR Wash 1",
+      "address": 400,
+      "profile": "stage_wash_7x12w",
+      "mode": 0
+    },
+    "F202": {
+      "name": "SR Wash 2",
+      "address": 410,
+      "profile": "stage_wash_7x12w",
+      "mode": 0
+    },
+    "F301": {
+      "name": "Pix Bar",
+      "address": 300,
+      "profile": "3in1_pixel_bar",
       "mode": 0
     }
   }

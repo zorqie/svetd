@@ -71,6 +71,8 @@ pub struct CommandProcessor {
     #[allow(dead_code)] // unused until G7 (generic param command, e.g. global.tempo)
     pub timing: Option<Arc<RwLock<Timer>>>,
     pub default_easing: Easing,
+    pub programmer_priority: u8,
+    pub blind_priority: u8,
     lifecycle: LifecycleTracker,
     event_tx: Option<tokio::sync::broadcast::Sender<EngineEvent>>,
     state_snapshot: Arc<RwLock<EngineSnapshot>>,
@@ -94,12 +96,47 @@ pub fn is_fixture_param_easeable(fix: &Fixture, param_name: &str) -> bool {
         return true;
     }
     if let Some(ch_def) = fix.profile.available_channels.get(param_name) {
-        let ct = ch_def.channel_type.to_lowercase();
-        if ct == "intensity" || ct == "pan" || ct == "tilt" || ct == "single color" {
+        if ch_def.is_easeable_type() {
             return true;
         }
     }
+    if fix.profile.is_template_param_easeable(param_name) {
+        return true;
+    }
     false
+}
+
+struct ResolvedFixtureTarget {
+    fixture: Arc<Fixture>,
+    cells: Option<Vec<String>>,
+    param_filter: Option<Vec<String>>,
+}
+
+impl ResolvedFixtureTarget {
+    fn resolve_at(
+        &self,
+        value: &AtValue,
+        presets: &crate::store::preset_store::PresetStore,
+    ) -> Vec<(Arc<FloatParam>, f32)> {
+        if let Some(ref cell_keys) = self.cells {
+            let mut resolved = Vec::new();
+            for ck in cell_keys {
+                if let Some(cell) = self.fixture.cells.get(ck) {
+                    resolved.extend(cell.resolve_at(
+                        value,
+                        self.param_filter.as_deref(),
+                        &self.fixture.presets,
+                        presets,
+                        true,
+                    ));
+                }
+            }
+            resolved
+        } else {
+            self.fixture
+                .resolve_at(value, self.param_filter.as_deref(), presets)
+        }
+    }
 }
 
 impl CommandProcessor {
@@ -111,6 +148,8 @@ impl CommandProcessor {
         show: Arc<Show>,
         timing: Option<Arc<RwLock<Timer>>>,
         default_easing: Easing,
+        programmer_priority: u8,
+        blind_priority: u8,
     ) -> Self {
         let mut live_workspace = LiveWorkspace::new();
 
@@ -122,6 +161,23 @@ impl CommandProcessor {
                     let easeable = is_fixture_param_easeable(fix, param_name);
                     let default_val = param.load_base();
                     live_workspace.register_param(pid, param.clone(), easeable, default_val);
+                }
+            }
+            for cell_key in &fix.cell_order {
+                if let Some(cell) = fix.cells.get(cell_key) {
+                    for (param_name, param) in &cell.parameters {
+                        let p_addr = Arc::as_ptr(param) as usize;
+                        if let Some(&pid) = ptr_to_param_id.get(&p_addr) {
+                            let easeable = is_fixture_param_easeable(fix, param_name);
+                            let default_val = param.load_base();
+                            live_workspace.register_param(
+                                pid,
+                                param.clone(),
+                                easeable,
+                                default_val,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -150,6 +206,8 @@ impl CommandProcessor {
             show,
             timing,
             default_easing,
+            programmer_priority,
+            blind_priority,
             lifecycle: LifecycleTracker::default(),
             event_tx: None,
             state_snapshot: Arc::new(RwLock::new(EngineSnapshot::default())),
@@ -353,6 +411,7 @@ impl CommandProcessor {
                     workspace == "pgm" || workspace == "all"
                 }
                 SystemCommand::RemoveCue { workspace, .. }
+                | SystemCommand::RemoveTarget { workspace, .. }
                 | SystemCommand::AddCue { workspace, .. } => workspace == "pgm",
                 _ => false,
             };
@@ -573,7 +632,7 @@ impl CommandProcessor {
                     );
                     let _ = self.activate_flat_commands_into(
                         &pgm_orig,
-                        255,
+                        self.programmer_priority,
                         &flat,
                         &mut update,
                         now,
@@ -645,7 +704,7 @@ impl CommandProcessor {
                                         pid,
                                         param,
                                         pgm_orig.clone(),
-                                        255,
+                                        self.programmer_priority,
                                         *val,
                                         env.clone(),
                                         now,
@@ -686,6 +745,104 @@ impl CommandProcessor {
                         self.apply_workspace_updates(update, now, current_beat, bpm);
                     }
                 }
+                SystemCommand::RemoveTarget {
+                    workspace,
+                    target,
+                    timing,
+                } => {
+                    if workspace == "pgm" {
+                        let flat_before = self.flatten_commands(
+                            &self.programmer.commands,
+                            &TimingSpec::default(),
+                            false,
+                        );
+                        let (before_vals, before_fx) = self.collect_covered_state(&flat_before);
+                        let before_pids: HashSet<ParamId> = before_vals
+                            .keys()
+                            .copied()
+                            .chain(before_fx.iter().copied())
+                            .collect();
+
+                        let changed = {
+                            let presets = self.show.presets.read().unwrap();
+                            self.programmer.remove_target(&target, &presets)
+                        };
+
+                        if changed && !before_pids.is_empty() {
+                            let flat_after = self.flatten_commands(
+                                &self.programmer.commands,
+                                &TimingSpec::default(),
+                                false,
+                            );
+                            let (after_vals, after_fx) = self.collect_covered_state(&flat_after);
+
+                            let to_release: HashSet<ParamId> = before_pids
+                                .iter()
+                                .copied()
+                                .filter(|pid| {
+                                    !after_vals.contains_key(pid) && !after_fx.contains(pid)
+                                })
+                                .collect();
+                            let fx_to_release: HashSet<ParamId> = before_fx
+                                .iter()
+                                .copied()
+                                .filter(|pid| !after_fx.contains(pid))
+                                .collect();
+
+                            let pgm_orig = Origin::Cue("pgm".to_string());
+                            let mut update = WorkspaceUpdate::default();
+                            if !fx_to_release.is_empty() {
+                                self.release_timed_effects_for_origins(
+                                    |o| o == &pgm_orig,
+                                    Some(&fx_to_release),
+                                    CancelScheduled::None,
+                                    &timing,
+                                    now,
+                                    current_beat,
+                                    bpm,
+                                );
+                            }
+                            if !to_release.is_empty() {
+                                update.extend(self.live_workspace.release_origin(
+                                    &pgm_orig,
+                                    Some(&to_release),
+                                    CancelScheduled::None,
+                                    &timing,
+                                    now,
+                                    current_beat,
+                                    bpm,
+                                ));
+                            }
+
+                            for pid in before_pids {
+                                if let Some((param, val, env)) = after_vals.get(&pid) {
+                                    let val_changed = before_vals
+                                        .get(&pid)
+                                        .map(|(_, prev_v, _)| (*prev_v - *val).abs() > 1e-4)
+                                        .unwrap_or(true);
+                                    if before_fx.contains(&pid) || val_changed {
+                                        update.extend(self.live_workspace.activate(
+                                            pid,
+                                            param,
+                                            pgm_orig.clone(),
+                                            self.programmer_priority,
+                                            *val,
+                                            env.clone(),
+                                            now,
+                                            current_beat,
+                                            bpm,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            self.apply_workspace_updates(update, now, current_beat, bpm);
+                        }
+                    } else if workspace == "blind" {
+                        let presets = self.show.presets.read().unwrap();
+                        self.blind.remove_target(&target, &presets);
+                    }
+                }
                 SystemCommand::AddCue {
                     workspace,
                     cue: cue_or_id,
@@ -700,7 +857,7 @@ impl CommandProcessor {
                             let flat = self.flatten_commands(&cmds, &cli_timing, false);
                             let (update, _) = self.activate_flat_commands(
                                 &blind_orig,
-                                255,
+                                self.blind_priority,
                                 &flat,
                                 now,
                                 current_beat,
@@ -731,12 +888,7 @@ impl CommandProcessor {
                                         self.programmer.remove_origin(&resolved_id, &store);
                                     }
                                     self.programmer.commands.push(inc_cmd);
-                                    let raw_str = format!(
-                                        "add {}{}",
-                                        resolved_id,
-                                        cli_timing.format_cli_suffix()
-                                    );
-                                    self.programmer.raw_commands.push(raw_str);
+                                    self.programmer.rebuild_raw_commands();
 
                                     let effective_cue_timing =
                                         cue.timing_spec().overridden(&cli_timing);
@@ -748,7 +900,7 @@ impl CommandProcessor {
                                     );
                                     let (update, touched) = self.activate_flat_commands(
                                         &pgm_orig,
-                                        255,
+                                        self.programmer_priority,
                                         &flat,
                                         now,
                                         current_beat,
@@ -767,14 +919,9 @@ impl CommandProcessor {
                                         let store = self.show.cues.read().unwrap();
                                         self.blind.remove_origin(&resolved_id, &store);
                                     }
-                                    let raw_str = format!(
-                                        "add {}{}",
-                                        resolved_id,
-                                        cli_timing.format_cli_suffix()
-                                    );
                                     let covered = self.collect_covered_params(&[inc_cmd.clone()]);
                                     self.blind.commands.push(inc_cmd);
-                                    self.blind.raw_commands.push(raw_str);
+                                    self.blind.rebuild_raw_commands();
                                     self.blind.cue_params.insert(resolved_id, covered);
                                 } else {
                                     // Live activation: use Cue ID as Origin so `stop qN` always matches (#4)
@@ -810,13 +957,11 @@ impl CommandProcessor {
                         }
                         CueOrId::Cue(cue) => {
                             if workspace == "pgm" {
-                                for cmd in &cue.parsed_commands {
-                                    self.programmer.commands.retain(|x| x != cmd);
-                                    self.programmer.commands.push(cmd.clone());
-                                }
-                                for raw in &cue.commands {
-                                    self.programmer.raw_commands.retain(|x| x != raw);
-                                    self.programmer.raw_commands.push(raw.clone());
+                                {
+                                    let presets = self.show.presets.read().unwrap();
+                                    for cmd in &cue.parsed_commands {
+                                        self.programmer.apply_command(cmd.clone(), &presets);
+                                    }
                                 }
                                 let pgm_orig = Origin::Cue("pgm".to_string());
                                 let effective_timing = cue.timing_spec().overridden(&cli_timing);
@@ -827,7 +972,7 @@ impl CommandProcessor {
                                 );
                                 let (update, _) = self.activate_flat_commands(
                                     &pgm_orig,
-                                    255,
+                                    self.programmer_priority,
                                     &flat,
                                     now,
                                     current_beat,
@@ -835,13 +980,9 @@ impl CommandProcessor {
                                 );
                                 self.apply_workspace_updates(update, now, current_beat, bpm);
                             } else if workspace == "blind" {
+                                let presets = self.show.presets.read().unwrap();
                                 for cmd in &cue.parsed_commands {
-                                    self.blind.commands.retain(|x| x != cmd);
-                                    self.blind.commands.push(cmd.clone());
-                                }
-                                for raw in &cue.commands {
-                                    self.blind.raw_commands.retain(|x| x != raw);
-                                    self.blind.raw_commands.push(raw.clone());
+                                    self.blind.apply_command(cmd.clone(), &presets);
                                 }
                             } else {
                                 let origin = match &playback {
@@ -1219,6 +1360,104 @@ impl CommandProcessor {
                         self.apply_workspace_updates(update, now, current_beat, bpm);
                     }
                 }
+                SystemCommand::RemoveTarget {
+                    workspace,
+                    target,
+                    timing,
+                } => {
+                    if workspace == "pgm" {
+                        let flat_before = self.flatten_commands(
+                            &self.programmer.commands,
+                            &TimingSpec::default(),
+                            false,
+                        );
+                        let (before_vals, before_fx) = self.collect_covered_state(&flat_before);
+                        let before_pids: HashSet<ParamId> = before_vals
+                            .keys()
+                            .copied()
+                            .chain(before_fx.iter().copied())
+                            .collect();
+
+                        let changed = {
+                            let presets = self.show.presets.read().unwrap();
+                            self.programmer.remove_target(&target, &presets)
+                        };
+
+                        if changed && !before_pids.is_empty() {
+                            let flat_after = self.flatten_commands(
+                                &self.programmer.commands,
+                                &TimingSpec::default(),
+                                false,
+                            );
+                            let (after_vals, after_fx) = self.collect_covered_state(&flat_after);
+
+                            let to_release: HashSet<ParamId> = before_pids
+                                .iter()
+                                .copied()
+                                .filter(|pid| {
+                                    !after_vals.contains_key(pid) && !after_fx.contains(pid)
+                                })
+                                .collect();
+                            let fx_to_release: HashSet<ParamId> = before_fx
+                                .iter()
+                                .copied()
+                                .filter(|pid| !after_fx.contains(pid))
+                                .collect();
+
+                            let pgm_orig = Origin::Cue("pgm".to_string());
+                            let mut update = WorkspaceUpdate::default();
+                            if !fx_to_release.is_empty() {
+                                self.release_timed_effects_for_origins(
+                                    |o| o == &pgm_orig,
+                                    Some(&fx_to_release),
+                                    CancelScheduled::None,
+                                    &timing,
+                                    now,
+                                    current_beat,
+                                    bpm,
+                                );
+                            }
+                            if !to_release.is_empty() {
+                                update.extend(self.live_workspace.release_origin(
+                                    &pgm_orig,
+                                    Some(&to_release),
+                                    CancelScheduled::None,
+                                    &timing,
+                                    now,
+                                    current_beat,
+                                    bpm,
+                                ));
+                            }
+
+                            for pid in before_pids {
+                                if let Some((param, val, env)) = after_vals.get(&pid) {
+                                    let val_changed = before_vals
+                                        .get(&pid)
+                                        .map(|(_, prev_v, _)| (*prev_v - *val).abs() > 1e-4)
+                                        .unwrap_or(true);
+                                    if before_fx.contains(&pid) || val_changed {
+                                        update.extend(self.live_workspace.activate(
+                                            pid,
+                                            param,
+                                            pgm_orig.clone(),
+                                            self.programmer_priority,
+                                            *val,
+                                            env.clone(),
+                                            now,
+                                            current_beat,
+                                            bpm,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            self.apply_workspace_updates(update, now, current_beat, bpm);
+                        }
+                    } else if workspace == "blind" {
+                        let presets = self.show.presets.read().unwrap();
+                        self.blind.remove_target(&target, &presets);
+                    }
+                }
                 SystemCommand::AddCue {
                     cue: CueOrId::Cue(cue),
                     timing: cli_timing,
@@ -1547,16 +1786,16 @@ impl CommandProcessor {
             .unwrap_or_else(|| name_or_id.to_string())
     }
 
-    /// Flatten `IncludeCue` / `ExcludeCue` and resolve timings from innermost command to outermost cue.
+    /// Flatten `IncludeCue` and resolve timings from innermost command to outermost cue.
     fn flatten_commands(
         &self,
         commands: &[TimedCommand],
         outer_timing: &TimingSpec,
         outer_override: bool,
     ) -> Vec<(Command, TimingSpec)> {
-        let mut flat: Vec<(Command, TimingSpec, Option<String>)> = Vec::new();
-        self.flatten_inner(commands, outer_timing, outer_override, None, &mut flat);
-        flat.into_iter().map(|(c, t, _)| (c, t)).collect()
+        let mut flat = Vec::new();
+        self.flatten_inner(commands, outer_timing, outer_override, &mut flat);
+        flat
     }
 
     fn flatten_inner(
@@ -1564,8 +1803,7 @@ impl CommandProcessor {
         commands: &[TimedCommand],
         layer_timing: &TimingSpec,
         layer_override: bool,
-        source_cue_id: Option<String>,
-        out: &mut Vec<(Command, TimingSpec, Option<String>)>,
+        out: &mut Vec<(Command, TimingSpec)>,
     ) {
         for tc in commands {
             match &tc.cmd {
@@ -1588,22 +1826,17 @@ impl CommandProcessor {
                             &nested.parsed_commands,
                             &nested_timing,
                             nested.override_times,
-                            Some(resolved_id),
                             &mut nested_out,
                         );
-                        for (c, t, tag) in nested_out {
+                        for (c, t) in nested_out {
                             let merged_t = t.apply_outer(layer_timing, layer_override);
-                            out.push((c, merged_t, tag));
+                            out.push((c, merged_t));
                         }
                     }
                 }
-                Command::ExcludeCue { cue: cue_id } => {
-                    let resolved_id = self.resolve_cue_id(cue_id);
-                    out.retain(|(_, _, tag)| tag.as_deref() != Some(resolved_id.as_str()));
-                }
                 other => {
                     let eff_timing = tc.timing.apply_outer(layer_timing, layer_override);
-                    out.push((other.clone(), eff_timing, source_cue_id.clone()));
+                    out.push((other.clone(), eff_timing));
                 }
             }
         }
@@ -1637,8 +1870,8 @@ impl CommandProcessor {
                 Command::At { target, value } => match value {
                     AtValue::Level(_) | AtValue::Preset(_) => {
                         let (targeted_fixtures, _) = self.resolve_fixture_targets(target);
-                        for (fix, param_filter) in &targeted_fixtures {
-                            for (p, v) in fix.resolve_at(value, param_filter.as_deref(), &presets) {
+                        for rt in &targeted_fixtures {
+                            for (p, v) in rt.resolve_at(value, &presets) {
                                 if let Some(&pid) =
                                     self.ptr_to_param_id.get(&(Arc::as_ptr(&p) as usize))
                                 {
@@ -1701,39 +1934,112 @@ impl CommandProcessor {
     fn resolve_fixture_targets(
         &self,
         target: &Target,
-    ) -> (Vec<(Arc<Fixture>, Option<Vec<String>>)>, Vec<Arc<FloatParam>>) {
+    ) -> (Vec<ResolvedFixtureTarget>, Vec<Arc<FloatParam>>) {
         let mut fixtures = Vec::new();
         let mut effect_params = Vec::new();
         self.resolve_fixture_target_inner(target, None, &mut fixtures, &mut effect_params);
         (fixtures, effect_params)
     }
 
+    fn find_fixture_by_id(&self, id: &str) -> Option<&Arc<Fixture>> {
+        self.fixtures.get(id).or_else(|| {
+            self.fixtures
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                .map(|(_, v)| v)
+        })
+    }
+
     fn resolve_fixture_target_inner(
         &self,
         t: &Target,
         param_filter: Option<&[String]>,
-        fixtures: &mut Vec<(Arc<Fixture>, Option<Vec<String>>)>,
+        fixtures: &mut Vec<ResolvedFixtureTarget>,
         effect_params: &mut Vec<Arc<FloatParam>>,
     ) {
-        let mut push_fixture = |fix: Arc<Fixture>| {
-            if let Some(p_names) = param_filter {
-                for p_name in p_names {
-                    if let Some(p) = fix.parameters.get(p_name) {
-                        effect_params.push(p.clone());
+        let mut push_fixture_token = |token: &str| {
+            if let Some(fix) = self.fixtures.get(token) {
+                let fix = fix.clone();
+                if let Some(p_names) = param_filter {
+                    for p_name in p_names {
+                        if let Some(p) = fix.find_param(p_name) {
+                            effect_params.push(p.clone());
+                        }
+                        for cell_key in &fix.cell_order {
+                            if let Some(cell) = fix.cells.get(cell_key) {
+                                if let Some(p) = cell.find_param(p_name) {
+                                    effect_params.push(p.clone());
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(p) = fix.parameters.get("Dimmer") {
+                    effect_params.push(p.clone());
+                } else {
+                    for cell_key in &fix.cell_order {
+                        if let Some(cell) = fix.cells.get(cell_key) {
+                            if let Some(p) = cell.parameters.get("Dimmer") {
+                                effect_params.push(p.clone());
+                            }
+                        }
                     }
                 }
-            } else if let Some(p) = fix.parameters.get("Dimmer") {
-                effect_params.push(p.clone());
+                fixtures.push(ResolvedFixtureTarget {
+                    fixture: fix,
+                    cells: None,
+                    param_filter: param_filter.map(|p| p.to_vec()),
+                });
+                return;
             }
-            fixtures.push((fix, param_filter.map(|p| p.to_vec())));
+            if let Some((fix_id, sub_key)) = token.split_once('.') {
+                if let Some(fix) = self.find_fixture_by_id(fix_id) {
+                    let cell_keys: Vec<String> = if let Some(ck) = fix
+                        .cell_order
+                        .iter()
+                        .find(|k| k.eq_ignore_ascii_case(sub_key))
+                    {
+                        vec![ck.clone()]
+                    } else if let Some((_, group_cells)) = fix
+                        .cell_groups
+                        .iter()
+                        .find(|(g, _)| g.eq_ignore_ascii_case(sub_key))
+                    {
+                        group_cells.clone()
+                    } else {
+                        return;
+                    };
+
+                    for ck in &cell_keys {
+                        if let Some(cell) = fix.cells.get(ck) {
+                            if let Some(p_names) = param_filter {
+                                for p_name in p_names {
+                                    if let Some(p) = cell.find_param(p_name) {
+                                        effect_params.push(p.clone());
+                                    }
+                                }
+                            } else if let Some(p) = cell.parameters.get("Dimmer") {
+                                effect_params.push(p.clone());
+                            } else if cell.parameters.len() == 1 {
+                                if let Some(p) = cell.parameters.values().next() {
+                                    effect_params.push(p.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    fixtures.push(ResolvedFixtureTarget {
+                        fixture: fix.clone(),
+                        cells: Some(cell_keys),
+                        param_filter: param_filter.map(|p| p.to_vec()),
+                    });
+                }
+            }
         };
 
         match t {
             Target::Fixtures(fxs) => {
                 for f in fxs {
-                    if let Some(fix) = self.fixtures.get(f) {
-                        push_fixture(fix.clone());
-                    }
+                    push_fixture_token(f);
                 }
             }
             Target::Groups(groups) => {
@@ -1752,9 +2058,7 @@ impl CommandProcessor {
                         }
                     }
                     for fx_name in found_heads {
-                        if let Some(fix) = self.fixtures.get(&fx_name) {
-                            push_fixture(fix.clone());
-                        }
+                        push_fixture_token(&fx_name);
                     }
                 }
             }
@@ -1805,6 +2109,11 @@ impl CommandProcessor {
             fix.parameters
                 .get("Dimmer")
                 .map_or(false, |dim_p| Arc::ptr_eq(dim_p, p))
+                || fix.cells.values().any(|cell| {
+                    cell.parameters
+                        .get("Dimmer")
+                        .map_or(false, |dim_p| Arc::ptr_eq(dim_p, p))
+                })
         })
     }
 
@@ -1983,18 +2292,14 @@ impl CommandProcessor {
                                 let found = presets.get(name).is_some()
                                     || targeted_fixtures
                                         .iter()
-                                        .any(|(f, _)| f.presets.get(name).is_some());
+                                        .any(|rt| rt.fixture.presets.get(name).is_some());
                                 if !found && warned_missing.insert(name.to_lowercase()) {
                                     log::warn!("Unknown preset '{}' in command", name);
                                 }
                             }
                             let mut vals = Vec::new();
-                            for (fix, param_filter) in &targeted_fixtures {
-                                vals.extend(fix.resolve_at(
-                                    value,
-                                    param_filter.as_deref(),
-                                    &presets,
-                                ));
+                            for rt in &targeted_fixtures {
+                                vals.extend(rt.resolve_at(value, &presets));
                             }
                             vals
                         };
@@ -2992,32 +3297,24 @@ mod tests {
             let mut avail = HashMap::new();
             avail.insert(
                 "Red".to_string(),
-                OflChannel {
-                    channel_type: "Single Color".to_string(),
-                    color: Some("Red".to_string()),
-                },
+                OflChannel::single("ColorIntensity", Some("Red".to_string())),
             );
             avail.insert(
                 "Green".to_string(),
-                OflChannel {
-                    channel_type: "Single Color".to_string(),
-                    color: Some("Green".to_string()),
-                },
+                OflChannel::single("ColorIntensity", Some("Green".to_string())),
             );
             avail.insert(
                 "Blue".to_string(),
-                OflChannel {
-                    channel_type: "Single Color".to_string(),
-                    color: Some("Blue".to_string()),
-                },
+                OflChannel::single("ColorIntensity", Some("Blue".to_string())),
             );
             let profile = Arc::new(OflProfile {
                 name: "TestRGB".to_string(),
                 available_channels: avail.clone(),
-                modes: vec![OflMode {
-                    name: "3ch".to_string(),
-                    channels: vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()],
-                }],
+                modes: vec![OflMode::from_names(
+                    "3ch",
+                    vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()],
+                )],
+                ..Default::default()
             });
 
             let f1 = Arc::new(Fixture::new("F1", 1, profile.clone(), 0));
@@ -3046,31 +3343,26 @@ mod tests {
             let mut avail3 = avail;
             avail3.insert(
                 "Dimmer".to_string(),
-                OflChannel {
-                    channel_type: "Intensity".to_string(),
-                    color: None,
-                },
+                OflChannel::single("Intensity", None),
             );
             avail3.insert(
                 "Gobo".to_string(),
-                OflChannel {
-                    channel_type: "Gobo".to_string(),
-                    color: None,
-                },
+                OflChannel::single("Gobo", None),
             );
             let profile3 = Arc::new(OflProfile {
                 name: "TestDimmerRGB".to_string(),
                 available_channels: avail3,
-                modes: vec![OflMode {
-                    name: "5ch".to_string(),
-                    channels: vec![
+                modes: vec![OflMode::from_names(
+                    "5ch",
+                    vec![
                         "Dimmer".to_string(),
                         "Red".to_string(),
                         "Green".to_string(),
                         "Blue".to_string(),
                         "Gobo".to_string(),
                     ],
-                }],
+                )],
+                ..Default::default()
             });
             let f3 = Arc::new(Fixture::new("F3", 104, profile3, 0));
             for (p_name, param) in &f3.parameters {
@@ -3177,6 +3469,8 @@ mod tests {
                 show,
                 timing,
                 Easing::Linear,
+                255,
+                255,
             );
 
             Self {
@@ -6218,7 +6512,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, rows } => {
-                assert_eq!(commands, &vec!["f1@100".to_string()]);
+                assert_eq!(commands, &vec!["F1@100".to_string()]);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].target, "F1");
             }
@@ -6232,7 +6526,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, rows } => {
-                assert_eq!(commands, &vec!["f1@100".to_string(), "add q3".to_string()]);
+                assert_eq!(commands, &vec!["F1@100".to_string(), "add q3".to_string()]);
                 assert_eq!(rows.len(), 2);
             }
             other => panic!("unexpected event: {:?}", other),
@@ -6244,7 +6538,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, .. } => {
-                assert_eq!(commands, &vec!["f1@100".to_string()]);
+                assert_eq!(commands, &vec!["F1@100".to_string()]);
             }
             other => panic!("unexpected event: {:?}", other),
         }
@@ -6950,7 +7244,7 @@ mod tests {
 
         trigger(&mut rig, "x2", true);
         // Programmer must stay untouched
-        assert_eq!(rig.proc.programmer.raw_commands, vec!["f1@white", "f2@red"]);
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["F1@white", "F2@red"]);
         assert_eq!(rig.dmx(1), 0, "Frame 0 under ease_in=2s must stay dark (no flash)");
         assert_eq!(rig.dmx(4), 0);
 
@@ -7162,5 +7456,1029 @@ mod tests {
         assert_eq!(rig_off.dmx(2), 200);
         trigger(&mut rig_off, "x_off", false);
         assert_eq!(rig_off.dmx(2), 0, "off_cmd 'stop qb' must stop qb on release");
+    }
+
+    #[test]
+    fn test_b027_configurable_programmer_and_blind_priority() {
+        // 1. Default behavior (255): Programmer beats prio-80 cue
+        let mut rig_default = TestRig::new();
+        let mut q80 = Cue::new("q80", vec![]);
+        q80.priority = 80;
+        q80.commands = vec!["1@240".into()];
+        rig_default.add_cue("q80", q80);
+
+        rig_default.exec("1@180");
+        rig_default.exec("go q80");
+        assert_eq!(rig_default.dmx(1), 180, "default prio 255 Programmer beats prio 80 cue");
+
+        // 2. Custom programmer_priority (60) and blind_priority (70)
+        let mut rig = TestRig::new();
+        rig.proc.programmer_priority = 60;
+        rig.proc.blind_priority = 70;
+
+        let mut q50 = Cue::new("q50", vec![]);
+        q50.priority = 50;
+        q50.commands = vec!["1@100".into()];
+        rig.add_cue("q50", q50);
+
+        let mut q80 = Cue::new("q80", vec![]);
+        q80.priority = 80;
+        q80.commands = vec!["1@240".into()];
+        rig.add_cue("q80", q80);
+
+        rig.exec("go q50");
+        assert_eq!(rig.dmx(1), 100);
+
+        rig.exec("1@180");
+        assert_eq!(rig.dmx(1), 180, "programmer (60) beats q50 (50)");
+
+        rig.exec("go q80");
+        assert_eq!(rig.dmx(1), 240, "q80 (80) beats programmer (60)");
+
+        rig.exec("stop q80");
+        assert_eq!(rig.dmx(1), 180, "stopping q80 reveals programmer (60)");
+
+        // Blind go uses blind_priority (70): beats programmer (60), loses to q80 (80)
+        rig.exec("1@200?");
+        assert_eq!(rig.dmx(1), 180, "editing in blind does not affect live");
+
+        rig.exec("go");
+        assert_eq!(rig.dmx(1), 200, "blind go (70) beats programmer (60)");
+
+        rig.exec("go q80");
+        assert_eq!(rig.dmx(1), 240, "q80 (80) beats blind (70)");
+
+        rig.exec("stop q80");
+        assert_eq!(rig.dmx(1), 200, "stopping q80 reveals blind (70)");
+    }
+
+    #[test]
+    fn test_b029_programmer_and_blind_normalization() {
+        let exec_seq = |rig: &mut TestRig, lines: &[&str]| {
+            let mut st = crate::input::parser::ParserState::default();
+            st.cue_store = Some(rig.proc.show.cues.clone());
+            st.group_store = Some(rig.proc.show.groups.clone());
+            for line in lines {
+                let cmds = crate::input::parser::parse_command_line_with_state(line, &mut st)
+                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                    .unwrap_or_default();
+                rig.proc.handle(cmds, rig.now, rig.beat, rig.bpm);
+            }
+        };
+
+        // 1. q303 walkthrough (10 commands -> 3 commands, no timing inherited across Level -> Effect)
+        let mut rig_q303 = TestRig::new();
+        exec_seq(
+            &mut rig_q303,
+            &[
+                "f1..32@fx(cycle,0,255,2s)",
+                "@blue",
+                "f1..32@fx(cycle,0,255,1s)",
+                "@full",
+                "@0/2s",
+                "f1..32@fx(cycle,0,255,0.5s)",
+                "@white",
+                "@red",
+                "@green",
+                "f1..32.red@fx(cycle,0,255,1s)",
+            ],
+        );
+        assert_eq!(
+            rig_q303.proc.programmer.raw_commands,
+            vec![
+                "F1..32@fx(cycle,0,255,0.5s)",
+                "F1..32@green",
+                "F1..32.Red@fx(cycle,0,255,1s)",
+            ]
+        );
+
+        // 2. q304 walkthrough (27 commands -> 6 channel groups)
+        let mut rig_q304 = TestRig::new();
+        exec_seq(
+            &mut rig_q304,
+            &[
+                "1@127",
+                "1@255",
+                "2@127",
+                "5@127",
+                "5@255",
+                "6@127",
+                "9@127",
+                "9@255",
+                "7@127",
+                "1,10,19,28,37,46,55,64,73,82,91@0",
+                "1,10,19,28,37,46,55,64,73,82,91@127",
+                "1,10,19,28,37,46,55,64,73,82,91@255",
+                "2,11,20,29,38,47,56,65,74,83,92@255",
+                "2,11,20,29,38,47,56,65,74,83,92@0",
+                "2,11,20,29,38,47,56,65,74,83,92@127",
+                "5,14,23,32,41,50,59,68,77,86,95@0",
+                "5,14,23,32,41,50,59,68,77,86,95@127",
+                "5,14,23,32,41,50,59,68,77,86,95@255",
+                "6,15,24,33,42,51,60,69,78,87,96@255",
+                "6,15,24,33,42,51,60,69,78,87,96@0",
+                "6,15,24,33,42,51,60,69,78,87,96@127",
+                "9,18,27,36,45,54,63,72,81,90@0",
+                "9,18,27,36,45,54,63,72,81,90@127",
+                "9,18,27,36,45,54,63,72,81,90@255",
+                "7,16,25,34,43,52,61,70,79,88@0",
+                "7,16,25,34,43,52,61,70,79,88@127",
+                "7,16,25,34,43,52,61,70,79,88@255",
+            ],
+        );
+        assert_eq!(
+            rig_q304.proc.programmer.raw_commands,
+            vec![
+                "1,10,19,28,37,46,55,64,73,82,91@255",
+                "2,11,20,29,38,47,56,65,74,83,92@127",
+                "5,14,23,32,41,50,59,68,77,86,95@255",
+                "6,15,24,33,42,51,60,69,78,87,96@127",
+                "9,18,27,36,45,54,63,72,81,90@255",
+                "7,16,25,34,43,52,61,70,79,88@255",
+            ]
+        );
+
+        // 3. Timing inheritance & partial slot overrides
+        let mut rig_timing = TestRig::new();
+        exec_seq(&mut rig_timing, &["1@100", "@50/2s", "@100/3s/2s//5s"]);
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["1@100/3s/2s//5s"]);
+
+        rig_timing.exec("clear");
+        for l in ["f1@10", "f1@20", "f1@30/2s", "f1@40"] {
+            rig_timing.exec(l);
+        }
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@40/2s"]);
+
+        rig_timing.exec("clear");
+        rig_timing.exec("f1@50/1s/2s/3s/4s");
+        rig_timing.exec("f1@80/5s");
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@80/1s/5s/3s/4s"]);
+
+        rig_timing.exec("clear");
+        rig_timing.exec("f1@blue/2s");
+        rig_timing.exec("f1@red");
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@red/2s"]);
+
+        // 4. Partial target splits (stripping earlier A and splitting incoming B)
+        let mut rig_split = TestRig::new();
+        rig_split.exec("f1..100@50/3s");
+        rig_split.exec("f14@80");
+        assert_eq!(
+            rig_split.proc.programmer.raw_commands,
+            vec!["F1..13,F15..100@50/3s", "F14@80/3s"]
+        );
+
+        rig_split.exec("clear");
+        rig_split.exec("f1@50/3s");
+        rig_split.exec("f1..4@80");
+        assert_eq!(
+            rig_split.proc.programmer.raw_commands,
+            vec!["F1@80/3s", "F2..4@80"]
+        );
+
+        // 5. Explicit multi-param filter split
+        let mut rig_params = TestRig::new();
+        rig_params.exec("f1.red.green@50");
+        rig_params.exec("f1.red@100");
+        assert_eq!(
+            rig_params.proc.programmer.raw_commands,
+            vec!["F1.Green@50", "F1.Red@100"]
+        );
+
+        // 6. Groups unsplit & append-at-end ordering
+        let mut rig_grp = TestRig::new();
+        {
+            let mut gs = rig_grp.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "g1".to_string(),
+                crate::store::group_store::Group {
+                    name: "Top".to_string(),
+                    heads: vec!["F1".to_string(), "F2".to_string()],
+                },
+            );
+        }
+        rig_grp.exec("f1@50");
+        rig_grp.exec("gTop@100");
+        rig_grp.exec("f1@80");
+        assert_eq!(
+            rig_grp.proc.programmer.raw_commands,
+            vec!["g1@100", "F1@80"]
+        );
+
+        rig_grp.exec("clear");
+        rig_grp.exec("gTop@50");
+        rig_grp.exec("f1@80");
+        assert_eq!(
+            rig_grp.proc.programmer.raw_commands,
+            vec!["g1@50", "F1@80"]
+        );
+
+        // 7. Blind normalization -> swap -> save -> reload parity
+        let mut rig_blind = TestRig::new();
+        for line in ["f1@10?", "f1@30/2s?", "f1@80?", "f1@blue?", "f1@red?"] {
+            rig_blind.exec(line);
+        }
+        assert_eq!(
+            rig_blind.proc.blind.raw_commands,
+            vec!["F1@80/2s", "F1@red"]
+        );
+        assert!(rig_blind.proc.programmer.raw_commands.is_empty());
+
+        rig_blind.exec("swap");
+        assert_eq!(
+            rig_blind.proc.programmer.raw_commands,
+            vec!["F1@80/2s", "F1@red"]
+        );
+        assert!(rig_blind.proc.blind.raw_commands.is_empty());
+
+        rig_blind.proc.handle(
+            vec![SystemCommand::SaveProgrammer {
+                name: "Norm".into(),
+                id: Some("q_norm".into()),
+            }],
+            rig_blind.now,
+            rig_blind.beat,
+            rig_blind.bpm,
+        );
+        let saved = rig_blind.proc.show.cues.read().unwrap().cues["q_norm"].clone();
+        let mut reloaded = Cue::new("NormReloaded", vec![]);
+        reloaded.commands = saved.commands.clone();
+        reloaded.parse_raw_commands();
+        assert_eq!(reloaded.parsed_commands, saved.parsed_commands);
+    }
+
+    #[test]
+    fn test_b030_drop_persisted_exclude_cue() {
+        let mut q101 = Cue::new("test2", vec![]);
+        q101.commands = vec!["add q11".into(), "add q12".into(), "sub q11".into()];
+        q101.parse_raw_commands_with_id("q101");
+        assert_eq!(
+            q101.parsed_commands,
+            vec![
+                TimedCommand::untimed(Command::IncludeCue { cue: "q11".into() }),
+                TimedCommand::untimed(Command::IncludeCue { cue: "q12".into() }),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_b031_sub_explicit_targets_in_pgm_and_blind() {
+        use crate::engine::events::EngineEvent;
+
+        // 1. gTop,f5,f6,f8@red + sub f3 (no split), sub f5, sub gTop
+        let mut rig = TestRig::new();
+        {
+            let mut gs = rig.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "g1".to_string(),
+                crate::store::group_store::Group {
+                    name: "Top".to_string(),
+                    heads: vec!["F1".to_string(), "F2".to_string(), "F3".to_string()],
+                },
+            );
+        }
+        rig.exec("gTop@full");
+        rig.exec("gTop,f5,f6,f8@red");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1@255", "F5,F6,F8,g1@red"]
+        );
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
+
+        rig.exec("sub f3");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1@255", "F5,F6,F8,g1@red"],
+            "sub f3 must leave group g1 unsplit (Phase 1)"
+        );
+
+        rig.exec("sub f5");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1@255", "F6,F8,g1@red"]
+        );
+
+        rig.exec("sub gTop");
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["F6,F8@red"]);
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [0, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+
+        // 2. DMX release & underlying cue reveal + /out fade timing
+        let mut rig_fade = TestRig::new();
+        let mut q50 = Cue::new("q50", vec![]);
+        q50.priority = 50;
+        q50.commands = vec!["1@100".into()];
+        rig_fade.add_cue("q50", q50);
+
+        rig_fade.exec("go q50");
+        assert_eq!(rig_fade.dmx(1), 100);
+        rig_fade.exec("1..4@255");
+        assert_eq!(
+            [rig_fade.dmx(1), rig_fade.dmx(2), rig_fade.dmx(3), rig_fade.dmx(4)],
+            [255, 255, 255, 255]
+        );
+
+        rig_fade.exec("sub 1..2/1s");
+        assert_eq!(rig_fade.proc.programmer.raw_commands, vec!["3..4@255"]);
+        rig_fade.step_to(0.5);
+        assert!((rig_fade.dmx(1) as i32 - 177).abs() <= 4, "ch1 midpoint got {}", rig_fade.dmx(1));
+        assert!((rig_fade.dmx(2) as i32 - 127).abs() <= 4, "ch2 midpoint got {}", rig_fade.dmx(2));
+        assert_eq!(rig_fade.dmx(3), 255);
+        assert_eq!(rig_fade.dmx(4), 255);
+        rig_fade.step_to(1.05);
+        assert_eq!(
+            [rig_fade.dmx(1), rig_fade.dmx(2), rig_fade.dmx(3), rig_fade.dmx(4)],
+            [100, 0, 255, 255]
+        );
+
+        // 3. Dot-param removal (`sub f1.red`) & underlying group reveal (`sub f1`) + event emission
+        let mut rig_dot = TestRig::new();
+        {
+            let mut gs = rig_dot.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "g1".to_string(),
+                crate::store::group_store::Group {
+                    name: "Top".to_string(),
+                    heads: vec!["F1".to_string(), "F2".to_string()],
+                },
+            );
+        }
+        let mut rx = attach_events(&mut rig_dot.proc);
+        rig_dot.exec("f1@full");
+        rig_dot.exec("f1.red.green@100");
+        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [100, 100, 0]);
+        let _ = drain_events(&mut rx);
+
+        rig_dot.exec("sub f1.red");
+        assert_eq!(
+            rig_dot.proc.programmer.raw_commands,
+            vec!["F1@255", "F1.Green@100"]
+        );
+        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [0, 100, 0]);
+        let evs = drain_events(&mut rx);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            EngineEvent::ProgrammerChanged { commands, .. }
+                if commands == &vec!["F1@255".to_string(), "F1.Green@100".to_string()]
+        ));
+
+        rig_dot.exec("clear");
+        rig_dot.exec("gTop@full");
+        rig_dot.exec("gTop@red");
+        rig_dot.exec("f1@blue");
+        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [0, 0, 255]);
+        rig_dot.exec("sub f1");
+        assert_eq!(
+            rig_dot.proc.programmer.raw_commands,
+            vec!["g1@255", "g1@red"]
+        );
+        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [255, 0, 0]);
+
+        // 4. Blind `sub f5?` edits Blind without touching Live or emitting pgm event
+        let mut rig_blind = TestRig::new();
+        rig_blind.exec("f5,f6@100?");
+        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["F5,F6@100"]);
+        rig_blind.exec("sub f5?");
+        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["F6@100"]);
+        assert_eq!(rig_blind.dmx(10), 0);
+    }
+
+    #[test]
+    fn test_b035_matrix_fixture_processor_registration_and_isolation() {
+        let mut ee = EffectEngine::new();
+        let mut ptr_to_param_id = HashMap::new();
+        let mut fixtures = HashMap::new();
+
+        let profile = Arc::new(
+            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+                .expect("3in1_pixel_bar.json should load"),
+        );
+        let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
+        for (p_name, param) in &f4.parameters {
+            let pid = ee.registry.register(
+                format!("F4.{}", p_name),
+                param.clone(),
+                ParamCategory::Fixture,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+        }
+        for ck in &f4.cell_order {
+            if let Some(cell) = f4.cells.get(ck) {
+                for (p_name, param) in &cell.parameters {
+                    let pid = ee.registry.register(
+                        format!("F4.{}.{}", ck, p_name),
+                        param.clone(),
+                        ParamCategory::Fixture,
+                    );
+                    ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+                }
+            }
+        }
+        fixtures.insert("F4".to_string(), f4);
+
+        let mut raw_channels = Vec::with_capacity(512);
+        for i in 0..512 {
+            let rc = Arc::new(FloatParam::new_with_time(0.0, 0));
+            let pid = ee.registry.register(
+                format!("ch.{}", i + 1),
+                rc.clone(),
+                ParamCategory::Channel,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(&rc) as usize, pid);
+            raw_channels.push(rc);
+        }
+
+        let show = Arc::new(Show::default());
+        {
+            let mut ps = show.presets.write().unwrap();
+            ps.insert(
+                "Red",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".to_string(), 100.0),
+                        ("Green".to_string(), 0.0),
+                        ("Blue".to_string(), 0.0),
+                        ("White".to_string(), 0.0),
+                    ]),
+                ),
+            );
+            ps.insert(
+                "White",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".to_string(), 100.0),
+                        ("Green".to_string(), 100.0),
+                        ("Blue".to_string(), 100.0),
+                        ("White".to_string(), 100.0),
+                    ]),
+                ),
+            );
+            ps.insert(
+                "Warm_White",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([("Warm_White".to_string(), 100.0)]),
+                ),
+            );
+        }
+
+        let mut proc = CommandProcessor::new(
+            Arc::new(fixtures),
+            Arc::new(raw_channels),
+            Arc::new(ptr_to_param_id),
+            Arc::new(RwLock::new(ee)),
+            show,
+            None,
+            Easing::Linear,
+            255,
+            255,
+        );
+
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut beat = 0.0_f32;
+        let bpm = 120.0_f32;
+
+        let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
+            let cmds = {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                parse_command_line(line).unwrap().unwrap_or_default()
+            };
+            proc.handle(cmds, now, beat, bpm);
+        };
+        let step_to = |proc: &mut CommandProcessor,
+                       target_secs: f32,
+                       now: &mut Instant,
+                       beat: &mut f32| {
+            let target = t0 + Duration::from_secs_f32(target_secs);
+            while *now < target {
+                let next = (*now + Duration::from_millis(50)).min(target);
+                let dt = next.duration_since(*now).as_secs_f32();
+                *now = next;
+                *beat += dt * (bpm / 60.0);
+                proc.effect_engine.write().unwrap().tick_at(*now, *beat, bpm);
+                proc.advance(*now, *beat, bpm);
+            }
+        };
+        let render = |proc: &CommandProcessor| {
+            let mut out = [0u8; 512];
+            crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+            out
+        };
+
+        // 1. f4@full -> master Dimmer (DMX ch 1) = 255; Beams/W/RGB stay 0
+        exec_line(&mut proc, "f4@full", now, beat);
+        let dmx = render(&proc);
+        assert_eq!(dmx[0], 255);
+        assert!(dmx[2..75].iter().all(|&v| v == 0));
+
+        // 2. f4@Warm_White/1s -> eases Beam_1..12 (DMX ch 3..=14) without touching W1..13 or P1..16
+        exec_line(&mut proc, "f4@Warm_White/1s", now, beat);
+        step_to(&mut proc, 0.5, &mut now, &mut beat);
+        let dmx_mid = render(&proc);
+        for ch in 2..14 {
+            assert!(
+                (120..=135).contains(&dmx_mid[ch]),
+                "Beam ch {} midpoint expected ~128, got {}",
+                ch + 1,
+                dmx_mid[ch]
+            );
+        }
+        assert!(dmx_mid[14..75].iter().all(|&v| v == 0));
+
+        step_to(&mut proc, 1.0, &mut now, &mut beat);
+        let dmx_ww = render(&proc);
+        assert!(dmx_ww[2..14].iter().all(|&v| v == 255));
+        assert!(dmx_ww[14..75].iter().all(|&v| v == 0));
+
+        // 3. f4@Red -> P1..16 Red = 255, G/B = 0, W1..13 = 0, Beam_1..12 stay 255
+        exec_line(&mut proc, "f4@Red", now, beat);
+        let dmx_red = render(&proc);
+        assert!(dmx_red[2..14].iter().all(|&v| v == 255));
+        assert!(dmx_red[14..27].iter().all(|&v| v == 0));
+        for p in 0..16 {
+            let base = 27 + p * 3;
+            assert_eq!(dmx_red[base], 255);
+            assert_eq!(dmx_red[base + 1], 0);
+            assert_eq!(dmx_red[base + 2], 0);
+        }
+
+        // 4. f4@White -> W1..13 = 255 and P1..16 RGB = 255; Beam_1..12 still untouched (255)
+        exec_line(&mut proc, "f4@White", now, beat);
+        let dmx_w = render(&proc);
+        assert!(dmx_w[2..14].iter().all(|&v| v == 255));
+        assert!(dmx_w[14..75].iter().all(|&v| v == 255));
+
+        // 5. f4.warm_white@100 -> Beam_1..12 = 100 (case-insensitive parent param filter)
+        exec_line(&mut proc, "f4.warm_white@100", now, beat);
+        let dmx_param = render(&proc);
+        assert!(dmx_param[2..14].iter().all(|&v| v == 100));
+        assert!(dmx_param[14..75].iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn test_b036_cell_targeting_normalization_sub_and_rgb_chase() {
+        let mut ee = EffectEngine::new();
+        let mut ptr_to_param_id = HashMap::new();
+        let mut fixtures = HashMap::new();
+
+        let profile = Arc::new(
+            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+                .expect("3in1_pixel_bar.json should load"),
+        );
+        let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
+        for (p_name, param) in &f4.parameters {
+            let pid = ee.registry.register(
+                format!("F4.{}", p_name),
+                param.clone(),
+                ParamCategory::Fixture,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+        }
+        for ck in &f4.cell_order {
+            if let Some(cell) = f4.cells.get(ck) {
+                for (p_name, param) in &cell.parameters {
+                    let pid = ee.registry.register(
+                        format!("F4.{}.{}", ck, p_name),
+                        param.clone(),
+                        ParamCategory::Fixture,
+                    );
+                    ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+                }
+            }
+        }
+        fixtures.insert("F4".to_string(), f4);
+
+        let mut raw_channels = Vec::with_capacity(512);
+        for i in 0..512 {
+            let rc = Arc::new(FloatParam::new_with_time(0.0, 0));
+            let pid = ee.registry.register(
+                format!("ch.{}", i + 1),
+                rc.clone(),
+                ParamCategory::Channel,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(&rc) as usize, pid);
+            raw_channels.push(rc);
+        }
+
+        let show = Arc::new(Show::default());
+        {
+            let mut ps = show.presets.write().unwrap();
+            ps.insert(
+                "Red",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".to_string(), 100.0),
+                        ("Green".to_string(), 0.0),
+                        ("Blue".to_string(), 0.0),
+                        ("White".to_string(), 0.0),
+                    ]),
+                ),
+            );
+            ps.insert(
+                "Green",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".to_string(), 0.0),
+                        ("Green".to_string(), 100.0),
+                        ("Blue".to_string(), 0.0),
+                        ("White".to_string(), 0.0),
+                    ]),
+                ),
+            );
+            ps.insert(
+                "Warm_White",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([("Warm_White".to_string(), 100.0)]),
+                ),
+            );
+        }
+
+        let mut proc = CommandProcessor::new(
+            Arc::new(fixtures),
+            Arc::new(raw_channels),
+            Arc::new(ptr_to_param_id),
+            Arc::new(RwLock::new(ee)),
+            show,
+            None,
+            Easing::Linear,
+            255,
+            255,
+        );
+
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut beat = 0.0_f32;
+        let bpm = 120.0_f32;
+
+        let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
+            let cmds = {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_cells = {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    let prev = std::mem::take(&mut state.fixture_cells);
+                    state.set_fixture_cells(&proc.fixtures);
+                    prev
+                };
+                let parsed = parse_command_line(line)
+                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                    .unwrap_or_default();
+                {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    state.fixture_cells = prev_cells;
+                }
+                parsed
+            };
+            proc.handle(cmds, now, beat, bpm);
+        };
+        let step_to = |proc: &mut CommandProcessor,
+                       target_secs: f32,
+                       now: &mut Instant,
+                       beat: &mut f32| {
+            let target = t0 + Duration::from_secs_f32(target_secs);
+            while *now < target {
+                let next = (*now + Duration::from_millis(50)).min(target);
+                let dt = next.duration_since(*now).as_secs_f32();
+                *now = next;
+                *beat += dt * (bpm / 60.0);
+                proc.effect_engine.write().unwrap().tick_at(*now, *beat, bpm);
+                proc.advance(*now, *beat, bpm);
+            }
+        };
+        let render = |proc: &CommandProcessor| {
+            let mut out = [0u8; 512];
+            crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+            out
+        };
+
+        // 1. Cell-range + single cell override + Programmer normalization
+        exec_line(&mut proc, "f4.p1..16@red", now, beat);
+        exec_line(&mut proc, "f4.p3@green", now, beat);
+        assert_eq!(
+            proc.programmer.raw_commands,
+            vec!["F4.P1,F4.P2,F4.P4..16@red", "F4.P3@green"]
+        );
+        let dmx = render(&proc);
+        assert!(dmx[2..27].iter().all(|&v| v == 0));
+        for p in 1..=16usize {
+            let base = 27 + (p - 1) * 3;
+            if p == 3 {
+                assert_eq!(&dmx[base..base + 3], &[0, 255, 0], "P3 must be Green");
+            } else {
+                assert_eq!(&dmx[base..base + 3], &[255, 0, 0], "P{} must be Red", p);
+            }
+        }
+
+        // 2. `sub f4.p3` clears only P3
+        exec_line(&mut proc, "sub f4.p3", now, beat);
+        assert_eq!(
+            proc.programmer.raw_commands,
+            vec!["F4.P1,F4.P2,F4.P4..16@red"]
+        );
+        let dmx_sub = render(&proc);
+        let p3_base = 27 + 2 * 3;
+        let p4_base = 27 + 3 * 3;
+        assert_eq!(&dmx_sub[p3_base..p3_base + 3], &[0, 0, 0]);
+        assert_eq!(&dmx_sub[p4_base..p4_base + 3], &[255, 0, 0]);
+
+        // 3. Parent precedence + `sub f4.p3` reveals underlying parent color
+        exec_line(&mut proc, "clear", now, beat);
+        exec_line(&mut proc, "f4@red", now, beat);
+        exec_line(&mut proc, "f4.p3@green", now, beat);
+        assert_eq!(
+            proc.programmer.raw_commands,
+            vec!["F4@red", "F4.P3@green"]
+        );
+        let dmx_ovr = render(&proc);
+        assert_eq!(&dmx_ovr[p3_base..p3_base + 3], &[0, 255, 0]);
+        exec_line(&mut proc, "sub f4.p3", now, beat);
+        assert_eq!(proc.programmer.raw_commands, vec!["F4@red"]);
+        let dmx_rev = render(&proc);
+        assert_eq!(&dmx_rev[p3_base..p3_base + 3], &[255, 0, 0]);
+
+        // 4. Direct cell parameter targeting + cell group targeting + single-param cell level
+        exec_line(&mut proc, "clear", now, beat);
+        exec_line(&mut proc, "f4.p3.red@100", now, beat);
+        let dmx_p3r = render(&proc);
+        assert_eq!(&dmx_p3r[p3_base..p3_base + 3], &[100, 0, 0]);
+
+        exec_line(&mut proc, "clear", now, beat);
+        exec_line(&mut proc, "f4.beams@Warm_White", now, beat);
+        let dmx_beams = render(&proc);
+        assert!(dmx_beams[2..14].iter().all(|&v| v == 255));
+        assert!(dmx_beams[14..75].iter().all(|&v| v == 0));
+
+        exec_line(&mut proc, "clear", now, beat);
+        exec_line(&mut proc, "f4.beam_1@100", now, beat);
+        let dmx_b1 = render(&proc);
+        assert_eq!(dmx_b1[2], 100);
+        assert!(dmx_b1[3..14].iter().all(|&v| v == 0));
+
+        // 5. Render-level chase spread across F4.RGB and F4.Beams
+        exec_line(&mut proc, "clear", now, beat);
+        exec_line(&mut proc, "f4.rgb.red@fx(cycle,0,255,1s)", now, beat);
+        exec_line(&mut proc, "f4.beams@fx(cycle,0,255,1s)", now, beat);
+        step_to(&mut proc, 0.25, &mut now, &mut beat);
+        let dmx_fx = render(&proc);
+
+        let rgb_reds: std::collections::HashSet<u8> =
+            (0..16).map(|p| dmx_fx[27 + p * 3]).collect();
+        assert!(
+            rgb_reds.len() >= 4,
+            "F4.RGB chase should spread across cells, got {:?}",
+            rgb_reds
+        );
+
+        let beam_vals: std::collections::HashSet<u8> = dmx_fx[2..14].iter().copied().collect();
+        assert!(
+            beam_vals.len() >= 4,
+            "F4.Beams chase should spread across cells, got {:?}",
+            beam_vals
+        );
+    }
+
+    #[test]
+    fn test_b037_e2e_stage_wash_and_3in1_pixel_bar() {
+        let mut ee = EffectEngine::new();
+        let mut ptr_to_param_id = HashMap::new();
+        let mut fixtures = HashMap::new();
+
+        let sw_profile = Arc::new(
+            crate::engine::profile::OflProfile::load("profiles/stage_wash_7x12w.json")
+                .expect("stage_wash_7x12w.json should load"),
+        );
+        let f1 = Arc::new(Fixture::new("F1", 1, sw_profile, 1));
+        for (p_name, param) in &f1.parameters {
+            let pid = ee.registry.register(
+                format!("F1.{}", p_name),
+                param.clone(),
+                ParamCategory::Fixture,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+        }
+        fixtures.insert("F1".to_string(), f1);
+
+        let bar_profile = Arc::new(
+            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+                .expect("3in1_pixel_bar.json should load"),
+        );
+        let f2 = Arc::new(Fixture::new("F2", 21, bar_profile, 0));
+        for (p_name, param) in &f2.parameters {
+            let pid = ee.registry.register(
+                format!("F2.{}", p_name),
+                param.clone(),
+                ParamCategory::Fixture,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+        }
+        for ck in &f2.cell_order {
+            if let Some(cell) = f2.cells.get(ck) {
+                for (p_name, param) in &cell.parameters {
+                    let pid = ee.registry.register(
+                        format!("F2.{}.{}", ck, p_name),
+                        param.clone(),
+                        ParamCategory::Fixture,
+                    );
+                    ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+                }
+            }
+        }
+        fixtures.insert("F2".to_string(), f2);
+
+        let mut raw_channels = Vec::with_capacity(512);
+        for i in 0..512 {
+            let rc = Arc::new(FloatParam::new_with_time(0.0, 0));
+            let pid = ee.registry.register(
+                format!("ch.{}", i + 1),
+                rc.clone(),
+                ParamCategory::Channel,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(&rc) as usize, pid);
+            raw_channels.push(rc);
+        }
+
+        let show = Arc::new(Show::default());
+        {
+            let loaded =
+                crate::store::preset_store::PresetStore::load_from_file("config/presets.json");
+            let mut ps = show.presets.write().unwrap();
+            *ps = loaded;
+            ps.insert(
+                "Warm_White",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([("Warm_White".to_string(), 100.0)]),
+                ),
+            );
+        }
+
+        let mut proc = CommandProcessor::new(
+            Arc::new(fixtures),
+            Arc::new(raw_channels),
+            Arc::new(ptr_to_param_id),
+            Arc::new(RwLock::new(ee)),
+            show,
+            None,
+            Easing::Linear,
+            255,
+            255,
+        );
+
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut beat = 0.0_f32;
+        let bpm = 120.0_f32;
+
+        let add_cue = |proc: &CommandProcessor, id: &str, commands: Vec<String>| {
+            let mut cue = Cue::new(id, vec![]);
+            cue.commands = commands;
+            {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_cells = {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    let prev = std::mem::take(&mut state.fixture_cells);
+                    state.set_fixture_cells(&proc.fixtures);
+                    prev
+                };
+                cue.parse_raw_commands_with_id(id);
+                crate::input::parser::PARSER_STATE.lock().unwrap().fixture_cells = prev_cells;
+            }
+            proc.show.cues.write().unwrap().cues.insert(id.to_string(), cue);
+        };
+
+        let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
+            let cmds = {
+                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_cells = {
+                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
+                    let prev = std::mem::take(&mut state.fixture_cells);
+                    state.set_fixture_cells(&proc.fixtures);
+                    prev
+                };
+                let parsed = parse_command_line(line)
+                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                    .unwrap_or_default();
+                crate::input::parser::PARSER_STATE.lock().unwrap().fixture_cells = prev_cells;
+                parsed
+            };
+            proc.handle(cmds, now, beat, bpm);
+        };
+
+        let step_to = |proc: &mut CommandProcessor,
+                       target_secs: f32,
+                       now: &mut Instant,
+                       beat: &mut f32| {
+            let target = t0 + Duration::from_secs_f32(target_secs);
+            while *now < target {
+                let next = (*now + Duration::from_millis(50)).min(target);
+                let dt = next.duration_since(*now).as_secs_f32();
+                *now = next;
+                *beat += dt * (bpm / 60.0);
+                proc.effect_engine.write().unwrap().tick_at(*now, *beat, bpm);
+                proc.advance(*now, *beat, bpm);
+            }
+        };
+
+        let render = |proc: &CommandProcessor| {
+            let mut out = [0u8; 512];
+            crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+            out
+        };
+
+        // Part A: stage_wash_7x12w (15ch 16-bit Pan/Tilt + defaultValue + cue fade + release)
+        let dmx0 = render(&proc);
+        assert_eq!(&dmx0[0..4], &[128, 0, 128, 0]);
+        assert_eq!(dmx0[6], 0);
+        assert_eq!(&dmx0[8..12], &[0, 0, 0, 0]);
+
+        add_cue(
+            &proc,
+            "q1",
+            vec![
+                "f1.pan@255/1s".into(),
+                "f1@full".into(),
+                "f1@Red".into(),
+            ],
+        );
+        exec_line(&mut proc, "go q1", now, beat);
+
+        step_to(&mut proc, 0.25, &mut now, &mut beat);
+        let dmx_a = render(&proc);
+        let pan_a = u16::from_be_bytes([dmx_a[0], dmx_a[1]]);
+        assert_eq!(dmx_a[6], 255);
+        assert_eq!(&dmx_a[8..12], &[255, 0, 0, 0]);
+
+        step_to(&mut proc, 0.30, &mut now, &mut beat);
+        let dmx_b = render(&proc);
+        let pan_b = u16::from_be_bytes([dmx_b[0], dmx_b[1]]);
+        assert!(
+            pan_a > 32768 && pan_b > pan_a && pan_b < 65535,
+            "Expected smooth 16-bit Pan ramp: pan_a={}, pan_b={}",
+            pan_a,
+            pan_b
+        );
+
+        step_to(&mut proc, 1.0, &mut now, &mut beat);
+        let dmx_end = render(&proc);
+        assert_eq!(&dmx_end[0..4], &[255, 255, 128, 0]);
+
+        exec_line(&mut proc, "stop q1/1s", now, beat);
+        step_to(&mut proc, 2.0, &mut now, &mut beat);
+        let dmx_rel = render(&proc);
+        assert_eq!(&dmx_rel[0..4], &[128, 0, 128, 0]);
+        assert_eq!(dmx_rel[6], 0);
+        assert_eq!(&dmx_rel[8..12], &[0, 0, 0, 0]);
+
+        // Part B: 3in1_pixel_bar (75ch map + cell/range/group cue + chase spread + isolation)
+        add_cue(
+            &proc,
+            "qbar",
+            vec![
+                "f2@full".into(),
+                "f2.beams@Warm_White".into(),
+                "f2.white@White".into(),
+                "f2.p1..16@Red".into(),
+                "f2.p8@Green".into(),
+            ],
+        );
+        exec_line(&mut proc, "go qbar", now, beat);
+        let dmx_bar = render(&proc);
+        assert_eq!(dmx_bar[20], 255);
+        assert_eq!(dmx_bar[21], 0);
+        assert!(dmx_bar[22..34].iter().all(|&v| v == 255));
+        assert!(dmx_bar[34..47].iter().all(|&v| v == 255));
+        for p in 1..=16usize {
+            let base = 47 + (p - 1) * 3;
+            if p == 8 {
+                assert_eq!(&dmx_bar[base..base + 3], &[0, 255, 0]);
+            } else {
+                assert_eq!(&dmx_bar[base..base + 3], &[255, 0, 0]);
+            }
+        }
+        // F1 remains completely unaffected
+        assert_eq!(&dmx_bar[0..4], &[128, 0, 128, 0]);
+        assert_eq!(dmx_bar[6], 0);
+
+        exec_line(&mut proc, "f2.rgb.blue@fx(cycle,0,255,1s)", now, beat);
+        step_to(&mut proc, 2.25, &mut now, &mut beat);
+        let dmx_chase = render(&proc);
+        let blue_vals: std::collections::HashSet<u8> =
+            (0..16).map(|p| dmx_chase[47 + p * 3 + 2]).collect();
+        assert!(
+            blue_vals.len() >= 4,
+            "F2.RGB blue chase should spread sequentially across cells, got {:?}",
+            blue_vals
+        );
+        assert_eq!(dmx_chase[69], 255, "P8 Green must remain untouched");
+        assert_eq!(dmx_chase[47], 255, "P1 Red must remain untouched");
+        assert!(dmx_chase[22..34].iter().all(|&v| v == 255));
+        assert!(dmx_chase[34..47].iter().all(|&v| v == 255));
     }
 }

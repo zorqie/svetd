@@ -62,6 +62,45 @@ pub struct Engine {
     pub settings: crate::settings::Settings,
 }
 
+fn hydrate_fixtures(
+    patch_store: &crate::engine::patch::PatchStore,
+    profiles_dir: &str,
+) -> HashMap<String, Arc<Fixture>> {
+    let mut fixtures: HashMap<String, Arc<Fixture>> = HashMap::new();
+    let mut profiles: HashMap<String, Option<Arc<OflProfile>>> = HashMap::new();
+
+    for (id, entry) in &patch_store.fixtures {
+        let profile_path = format!("{}/{}.json", profiles_dir, entry.profile);
+
+        let profile_opt = profiles
+            .entry(entry.profile.clone())
+            .or_insert_with(|| OflProfile::load(&profile_path).map(Arc::new))
+            .clone();
+
+        let Some(profile) = profile_opt else {
+            log::warn!(
+                "Skipping fixture '{}' ({}): failed to load profile '{}'",
+                id,
+                entry.name,
+                profile_path
+            );
+            continue;
+        };
+
+        fixtures.insert(
+            id.clone(),
+            Arc::new(Fixture::new(
+                &entry.name,
+                entry.address,
+                profile,
+                entry.mode,
+            )),
+        );
+    }
+
+    fixtures
+}
+
 impl Engine {
     pub fn new(settings: crate::settings::Settings) -> Self {
         {
@@ -70,34 +109,19 @@ impl Engine {
         }
         let show = Arc::new(Show::load_from_settings(&settings.store));
 
-        let mut fixtures: HashMap<String, Arc<Fixture>> = HashMap::new();
-        let mut profiles: HashMap<String, Arc<OflProfile>> = HashMap::new();
+        let fixtures = {
+            let patch_store = show.patch.read().unwrap();
+            hydrate_fixtures(&patch_store, &settings.store.profiles_dir)
+        };
 
         {
-            let patch_store = show.patch.read().unwrap();
-            for (id, entry) in &patch_store.fixtures {
-                let profile_path =
-                    format!("{}/{}.json", settings.store.profiles_dir, entry.profile);
-
-                let profile = profiles
-                    .entry(entry.profile.clone())
-                    .or_insert_with(|| {
-                        Arc::new(
-                            OflProfile::load(&profile_path)
-                                .expect(&format!("Failed to load profile: {}", profile_path)),
-                        )
-                    })
-                    .clone();
-
-                fixtures.insert(
-                    id.clone(),
-                    Arc::new(Fixture::new(
-                        &entry.name,
-                        entry.address,
-                        profile,
-                        entry.mode,
-                    )),
-                );
+            crate::input::parser::PARSER_STATE
+                .lock()
+                .unwrap()
+                .set_fixture_cells(&fixtures);
+            let mut cues = show.cues.write().unwrap();
+            for (id, cue) in &mut cues.cues {
+                cue.parse_raw_commands_with_id(id);
             }
         }
 
@@ -141,6 +165,19 @@ impl Engine {
                     crate::engine::fx::ParamCategory::Fixture,
                 );
                 ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+            }
+            for cell_key in &fix.cell_order {
+                if let Some(cell) = fix.cells.get(cell_key) {
+                    for (param_name, param) in &cell.parameters {
+                        let name = format!("{}.{}.{}", fix_id, cell_key, param_name);
+                        let pid = effect_engine.registry.register(
+                            name,
+                            param.clone(),
+                            crate::engine::fx::ParamCategory::Fixture,
+                        );
+                        ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+                    }
+                }
             }
         }
 
@@ -352,6 +389,8 @@ impl Engine {
             self.show.clone(),
             Some(self.timing.clone()),
             self.settings.default.easing,
+            self.settings.default.programmer_priority,
+            self.settings.default.blind_priority,
         );
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
 
@@ -423,5 +462,60 @@ impl Engine {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::patch::{PatchEntry, PatchStore};
+    use std::fs;
+
+    #[test]
+    fn test_hydrate_fixtures_skips_missing_and_corrupt_profiles() {
+        let dir = std::env::temp_dir().join(format!("svetd_hydrate_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::copy("profiles/generic_rgb.json", dir.join("generic_rgb.json")).unwrap();
+        fs::write(dir.join("corrupt.json"), "{ invalid json").unwrap();
+
+        let mut patch = PatchStore::default();
+        patch.fixtures.insert(
+            "F1".into(),
+            PatchEntry {
+                name: "Valid RGB".into(),
+                address: 1,
+                profile: "generic_rgb".into(),
+                mode: 0,
+            },
+        );
+        patch.fixtures.insert(
+            "F2".into(),
+            PatchEntry {
+                name: "Corrupt Fixture".into(),
+                address: 10,
+                profile: "corrupt".into(),
+                mode: 0,
+            },
+        );
+        patch.fixtures.insert(
+            "F3".into(),
+            PatchEntry {
+                name: "Missing Fixture".into(),
+                address: 20,
+                profile: "does_not_exist".into(),
+                mode: 0,
+            },
+        );
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let fixtures = hydrate_fixtures(&patch, &dir_str);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(fixtures.len(), 1);
+        assert!(fixtures.contains_key("F1"));
+        assert!(!fixtures.contains_key("F2"));
+        assert!(!fixtures.contains_key("F3"));
     }
 }

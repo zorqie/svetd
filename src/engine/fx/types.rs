@@ -20,15 +20,6 @@ impl MathOp {
             MathOp::Replace => effect_output,
         }
     }
-
-    pub fn to_u8(&self) -> u8 {
-        match self {
-            MathOp::Add => 1,
-            MathOp::Subtract => 2,
-            MathOp::Multiply => 3,
-            MathOp::Replace => 4,
-        }
-    }
 }
 
 /// Easing function for oscillating effects and one-shot transitions.
@@ -346,6 +337,162 @@ impl EffectSpec {
             .as_deref()
             .or_else(|| self.default_ease_param())
     }
+
+    pub fn format_cli(&self) -> String {
+        format_effect_fn(
+            &self.effect,
+            self.op,
+            self.width,
+            self.ease_param.as_deref(),
+            &self.sub_effects,
+        )
+    }
+}
+
+pub(crate) fn format_f32(val: f32) -> String {
+    let v = if val.abs() < 1e-5 { 0.0 } else { val };
+    if v.fract().abs() < 1e-5 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{}", v)
+    }
+}
+
+fn format_fx_duration(d: &EffectDuration, subs: &[SubEffectSpec]) -> (String, bool) {
+    match d {
+        EffectDuration::Seconds(ParamRef::Literal(v)) => (format!("{}s", format_f32(*v)), false),
+        EffectDuration::Beats(ParamRef::Literal(v)) => (format!("{}b", format_f32(*v)), false),
+        EffectDuration::Seconds(ParamRef::SubEffect(idx))
+        | EffectDuration::Beats(ParamRef::SubEffect(idx)) => {
+            if let Some(sub) = subs.get(*idx) {
+                (
+                    format_effect_fn(&sub.effect, sub.op, 100.0, None, subs),
+                    true,
+                )
+            } else {
+                ("0s".to_string(), false)
+            }
+        }
+        EffectDuration::Seconds(ParamRef::Param(id))
+        | EffectDuration::Beats(ParamRef::Param(id)) => (format!("p{}", id.0), false),
+    }
+}
+
+fn format_param_ref(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
+    match p {
+        ParamRef::Literal(v) => format_f32(*v),
+        ParamRef::SubEffect(idx) => {
+            if let Some(sub) = subs.get(*idx) {
+                if let SubEffectSpec {
+                    effect:
+                        super::instance::EffectFn::Ease {
+                            from_val: Some(f),
+                            to_val,
+                            duration,
+                            easing: Easing::Linear,
+                        },
+                    op: MathOp::Replace,
+                } = sub
+                {
+                    if f.abs() < 1e-5 {
+                        return format!(
+                            "{}/{}",
+                            format_f32(*to_val),
+                            format_fx_duration(duration, subs).0
+                        );
+                    }
+                }
+                format_effect_fn(&sub.effect, sub.op, 100.0, None, subs)
+            } else {
+                "0".to_string()
+            }
+        }
+        ParamRef::Param(id) => format!("p{}", id.0),
+    }
+}
+
+fn format_effect_fn(
+    effect: &super::instance::EffectFn,
+    op: MathOp,
+    width: f32,
+    ease_param: Option<&str>,
+    subs: &[SubEffectSpec],
+) -> String {
+    use super::instance::EffectFn;
+
+    let (name, min, max, duration, easing) = match effect {
+        EffectFn::Cycle {
+            min,
+            max,
+            duration,
+            easing,
+        } => ("cycle", min, max, duration, *easing),
+        EffectFn::Random {
+            min,
+            max,
+            duration,
+            easing,
+            zero_return,
+        } => (
+            if *zero_return { "rnd0" } else { "rnd" },
+            min,
+            max,
+            duration,
+            *easing,
+        ),
+        EffectFn::Static { value } => return format_f32(*value),
+        EffectFn::Ease {
+            from_val,
+            to_val,
+            duration,
+            ..
+        } => {
+            return format!(
+                "fx(ease,{},{},{})",
+                from_val
+                    .map(format_f32)
+                    .unwrap_or_else(|| "current".to_string()),
+                format_f32(*to_val),
+                format_fx_duration(duration, subs).0
+            );
+        }
+        EffectFn::Follow { .. } => return "fx(follow)".to_string(),
+    };
+
+    let mut args = Vec::with_capacity(8);
+    args.push(name.to_string());
+    args.push(format_param_ref(min, subs));
+    args.push(format_param_ref(max, subs));
+
+    let (dur_str, is_sub) = format_fx_duration(duration, subs);
+    if is_sub {
+        args.push(format!("duration={}", dur_str));
+    } else {
+        args.push(dur_str);
+    }
+
+    match easing {
+        Easing::Linear => {}
+        Easing::Sine => args.push("sine".to_string()),
+        Easing::Step => args.push("step".to_string()),
+    }
+
+    match op {
+        MathOp::Replace => {}
+        MathOp::Add => args.push("add".to_string()),
+        MathOp::Subtract => args.push("sub".to_string()),
+        MathOp::Multiply => args.push("mul".to_string()),
+    }
+
+    if (width - 100.0).abs() >= 1e-5 {
+        args.push(format!("width={}", format_f32(width)));
+    }
+
+    if let Some(ep) = ease_param {
+        args.push(format!("ease_param={}", ep));
+    }
+
+    format!("fx({})", args.join(","))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

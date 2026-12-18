@@ -52,13 +52,32 @@ pub enum TimeUnit {
     Beats,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+fn default_255() -> u8 {
+    255
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct DefaultSettings {
     #[serde(default)]
     pub easing: Easing,
     /// Used for commands that don't specify either `s` or `b`, e.g. `f1@100/2`.
     #[serde(default)]
     pub time_unit: TimeUnit,
+    #[serde(default = "default_255")]
+    pub programmer_priority: u8,
+    #[serde(default = "default_255")]
+    pub blind_priority: u8,
+}
+
+impl Default for DefaultSettings {
+    fn default() -> Self {
+        Self {
+            easing: Easing::default(),
+            time_unit: TimeUnit::default(),
+            programmer_priority: 255,
+            blind_priority: 255,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -93,6 +112,8 @@ impl Settings {
             .set_default("store.executors", "config/executors.json")?
             .set_default("default.easing", "Linear")?
             .set_default("default.time_unit", "seconds")?
+            .set_default("default.programmer_priority", 255)?
+            .set_default("default.blind_priority", 255)?
             .set_default("artnet.target_ip", "2.0.0.1")?
             .set_default("artnet.universe", 0)?
             .set_default("midi.device_name", "MC-707")?
@@ -114,6 +135,63 @@ mod tests {
         assert_eq!(settings.store.cue_lists, "config/cue_lists.json");
         assert_eq!(settings.default.easing, Easing::Linear);
         assert_eq!(settings.default.time_unit, TimeUnit::Seconds);
+        assert_eq!(settings.default.programmer_priority, 255);
+        assert_eq!(settings.default.blind_priority, 255);
+        assert_eq!(DefaultSettings::default().programmer_priority, 255);
+        assert_eq!(DefaultSettings::default().blind_priority, 255);
+    }
+
+    #[test]
+    fn default_priorities_override_and_fallback() {
+        let base = Config::builder()
+            .set_default("web.bind_address", "0.0.0.0:8080")
+            .unwrap()
+            .set_default("osc.bind_address", "127.0.0.1")
+            .unwrap()
+            .set_default("osc.port", 8001)
+            .unwrap()
+            .set_default("store.patch", "config/patch.json")
+            .unwrap()
+            .set_default("store.profiles_dir", "profiles")
+            .unwrap()
+            .set_default("store.cues", "config/cues.json")
+            .unwrap()
+            .set_default("store.presets", "config/presets.json")
+            .unwrap()
+            .set_default("store.groups", "config/groups.json")
+            .unwrap()
+            .set_default("store.layout", "config/layout.json")
+            .unwrap()
+            .set_default("store.effects", "config/effects.json")
+            .unwrap()
+            .set_default("store.cue_lists", "config/cue_lists.json")
+            .unwrap()
+            .set_default("store.playbacks", "config/playbacks.json")
+            .unwrap()
+            .set_default("store.executors", "config/executors.json")
+            .unwrap()
+            .set_default("artnet.target_ip", "2.0.0.1")
+            .unwrap()
+            .set_default("artnet.universe", 0)
+            .unwrap()
+            .set_default("midi.device_name", "MC-707")
+            .unwrap();
+
+        let fallback: Settings = base.clone().build().unwrap().try_deserialize().unwrap();
+        assert_eq!(fallback.default.programmer_priority, 255);
+        assert_eq!(fallback.default.blind_priority, 255);
+
+        let custom: Settings = base
+            .set_default("default.programmer_priority", 60)
+            .unwrap()
+            .set_default("default.blind_priority", 70)
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(custom.default.programmer_priority, 60);
+        assert_eq!(custom.default.blind_priority, 70);
     }
 
     #[test]

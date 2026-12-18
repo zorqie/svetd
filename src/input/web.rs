@@ -4,10 +4,12 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use socketioxide::{SocketIo, extract::SocketRef};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tower_http::cors::CorsLayer;
 
 
@@ -79,6 +81,96 @@ fn parse_socket_input(path: &str, value: f32) -> Option<crate::input::InputComma
     }
 }
 
+const DMX_ROOM_U0: &str = "dmx:0";
+
+fn parse_dmx_room(room: &str) -> Option<u16> {
+    room.trim().strip_prefix("dmx:")?.parse::<u16>().ok()
+}
+
+struct DmxSubscriptionGate {
+    count: AtomicUsize,
+    wake: Notify,
+}
+
+impl DmxSubscriptionGate {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            wake: Notify::new(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    fn increment(&self) -> usize {
+        let prev = self.count.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.wake.notify_one();
+        }
+        prev + 1
+    }
+
+    fn decrement(&self) -> usize {
+        let prev = self
+            .count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(1)))
+            .unwrap_or(0);
+        prev.saturating_sub(1)
+    }
+
+    async fn wait_for_subscribers(&self) {
+        loop {
+            let notified = self.wake.notified();
+            if self.count.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SocketSubscriptions {
+    rooms: Mutex<HashSet<String>>,
+}
+
+impl SocketSubscriptions {
+    fn subscribe(&self, room: &str, gate: &DmxSubscriptionGate) -> Option<&'static str> {
+        if parse_dmx_room(room) == Some(0) {
+            let inserted = self
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(DMX_ROOM_U0.to_string());
+            if inserted {
+                let _ = gate.increment();
+            }
+            Some(DMX_ROOM_U0)
+        } else {
+            None
+        }
+    }
+
+    fn unsubscribe(&self, room: &str, gate: &DmxSubscriptionGate) -> Option<&'static str> {
+        if parse_dmx_room(room) == Some(0) && self.rooms.lock().unwrap().remove(DMX_ROOM_U0) {
+            let _ = gate.decrement();
+            Some(DMX_ROOM_U0)
+        } else {
+            None
+        }
+    }
+
+    fn clear_on_disconnect(&self, gate: &DmxSubscriptionGate) {
+        let mut guard = self.rooms.lock().unwrap();
+        if guard.remove(DMX_ROOM_U0) {
+            let _ = gate.decrement();
+        }
+        guard.clear();
+    }
+}
+
 pub fn start_web_server(
     settings: crate::settings::WebSettings,
     show: Arc<Show>,
@@ -93,6 +185,8 @@ pub fn start_web_server(
             let show_ns = show.clone();
             let fixtures_ns = fixtures.clone();
             let bus_ns = bus.clone();
+            let dmx_gate = Arc::new(DmxSubscriptionGate::new());
+            let dmx_gate_ns = dmx_gate.clone();
 
             io.ns("/", async move |socket: SocketRef| {
                 let init_msg = {
@@ -102,8 +196,40 @@ pub fn start_web_server(
 
                 let _ = socket.emit("init", &init_msg);
 
-                let snapshot = Bytes::copy_from_slice(&bus_ns.dmx.read().unwrap());
-                let _ = socket.emit("update", &snapshot);
+                let subs = Arc::new(SocketSubscriptions::default());
+
+                let subs_sub = subs.clone();
+                let gate_sub = dmx_gate_ns.clone();
+                let dmx_sub = bus_ns.dmx.clone();
+                socket.on(
+                    "subscribe",
+                    async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
+                        if let Some(canonical_room) = subs_sub.subscribe(&room, &gate_sub) {
+                            socket.join(canonical_room);
+                            let snapshot = Bytes::copy_from_slice(&dmx_sub.read().unwrap());
+                            let _ = socket.emit("dmx", &snapshot);
+                        } else {
+                            log::warn!("Ignoring unknown subscribe room '{}'", room);
+                        }
+                    },
+                );
+
+                let subs_unsub = subs.clone();
+                let gate_unsub = dmx_gate_ns.clone();
+                socket.on(
+                    "unsubscribe",
+                    async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
+                        if let Some(canonical_room) = subs_unsub.unsubscribe(&room, &gate_unsub) {
+                            socket.leave(canonical_room);
+                        }
+                    },
+                );
+
+                let subs_disc = subs.clone();
+                let gate_disc = dmx_gate_ns.clone();
+                socket.on_disconnect(async move |_socket: SocketRef| {
+                    subs_disc.clear_on_disconnect(&gate_disc);
+                });
 
                 // Setup raw WebSocket input triggers
                 let input_tx_inner = bus_ns.inputs.clone();
@@ -150,24 +276,37 @@ pub fn start_web_server(
                 }
             });
 
-            // Broadcast DMX universe at ~30 Hz as a binary frame, only when changed
+            // Broadcast DMX universe at ~30 Hz as a binary frame to "dmx:0", only when subscribed and changed
             let io_dmx = io.clone();
             let dmx_data_broadcast = bus.dmx.clone();
+            let dmx_gate_broadcast = dmx_gate.clone();
             tokio::spawn(async move {
                 let mut last_sent = Bytes::new();
-                let mut interval = tokio::time::interval(Duration::from_millis(33));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    if dmx_gate_broadcast.count() == 0 {
+                        last_sent = Bytes::new();
+                        dmx_gate_broadcast.wait_for_subscribers().await;
+                    }
+
+                    let mut interval = tokio::time::interval(Duration::from_millis(33));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     interval.tick().await;
-                    let snapshot = {
-                        let guard = dmx_data_broadcast.read().unwrap();
-                        if !last_sent.is_empty() && guard.as_slice() == last_sent.as_ref() {
-                            continue;
+
+                    while dmx_gate_broadcast.count() > 0 {
+                        interval.tick().await;
+                        if dmx_gate_broadcast.count() == 0 {
+                            break;
                         }
-                        Bytes::copy_from_slice(&guard)
-                    };
-                    let _ = io_dmx.emit("update", &snapshot).await;
-                    last_sent = snapshot;
+                        let snapshot = {
+                            let guard = dmx_data_broadcast.read().unwrap();
+                            if !last_sent.is_empty() && guard.as_slice() == last_sent.as_ref() {
+                                continue;
+                            }
+                            Bytes::copy_from_slice(&guard)
+                        };
+                        let _ = io_dmx.within(DMX_ROOM_U0).emit("dmx", &snapshot).await;
+                        last_sent = snapshot;
+                    }
                 }
             });
 
@@ -264,5 +403,68 @@ mod tests {
             InputCommand::SetButton { target, pressed: true, .. } if target == "DBO"
         ));
         assert_eq!(sync_button_path("DBO"), "DBO");
+    }
+
+    #[test]
+    fn test_dmx_room_parsing_and_subscription_gate() {
+        assert_eq!(parse_dmx_room("dmx:0"), Some(0));
+        assert_eq!(parse_dmx_room(" dmx:0 "), Some(0));
+        assert_eq!(parse_dmx_room("dmx:1"), Some(1));
+        assert_eq!(parse_dmx_room("dmx:"), None);
+        assert_eq!(parse_dmx_room("other"), None);
+
+        let gate = DmxSubscriptionGate::new();
+        assert_eq!(gate.count(), 0);
+
+        let s1 = SocketSubscriptions::default();
+        let s2 = SocketSubscriptions::default();
+
+        // Subscribing twice on the same socket only increments once
+        assert_eq!(s1.subscribe("dmx:0", &gate), Some("dmx:0"));
+        assert_eq!(gate.count(), 1);
+        assert_eq!(s1.subscribe("dmx:0", &gate), Some("dmx:0"));
+        assert_eq!(gate.count(), 1);
+
+        // Unknown / unimplemented rooms are ignored
+        assert_eq!(s1.subscribe("dmx:1", &gate), None);
+        assert_eq!(s1.subscribe("foo", &gate), None);
+        assert_eq!(gate.count(), 1);
+
+        // Second socket increments count to 2
+        assert_eq!(s2.subscribe("dmx:0", &gate), Some("dmx:0"));
+        assert_eq!(gate.count(), 2);
+
+        // Unsubscribing s1 decrements to 1; duplicate unsubscribe is a no-op
+        assert_eq!(s1.unsubscribe("dmx:0", &gate), Some("dmx:0"));
+        assert_eq!(gate.count(), 1);
+        assert_eq!(s1.unsubscribe("dmx:0", &gate), None);
+        assert_eq!(gate.count(), 1);
+
+        // Disconnecting s2 drains room and decrements to 0
+        s2.clear_on_disconnect(&gate);
+        assert_eq!(gate.count(), 0);
+        // Repeated disconnect cleanup never underflows
+        s2.clear_on_disconnect(&gate);
+        assert_eq!(gate.count(), 0);
+
+        // Async wake on 0 -> 1 transition
+        let gate_arc = Arc::new(DmxSubscriptionGate::new());
+        let gate_wait = gate_arc.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let waiter = tokio::spawn(async move {
+                gate_wait.wait_for_subscribers().await;
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(gate_arc.increment(), 1);
+            tokio::time::timeout(Duration::from_millis(200), waiter)
+                .await
+                .expect("wait_for_subscribers should wake promptly on 0 -> 1")
+                .unwrap();
+            assert_eq!(gate_arc.decrement(), 0);
+        });
     }
 }

@@ -1,0 +1,145 @@
+{
+  "$schema": "https://raw.githubusercontent.com/OpenLightingProject/open-fixture-library/master/schemas/fixture.json",
+  "name": "3in1 RGB Pixel Light Bar",
+  "categories": ["Effect", "Color Changer"],
+  "meta": {
+    "authors": ["Ilian"],
+    "createDate": "2026-12-16",
+    "lastModifyDate": "2026-12-16"
+  },
+  "links": {
+    "productPage": [
+      "https://www.lalucenatzonline.com/products/lalucenatz-100w-12-led-3in1-rgb-stage-light-bar-aluminum-alloy-dj-beam-lights-free-shipping-to-us"
+    ],
+    "video": [
+      "https://www.lalucenatzonline.com/cdn/shop/videos/c/vp/98e53cd3960c4b0b86366b3f3ac80590/98e53cd3960c4b0b86366b3f3ac80590.SD-480p-1.5Mbps-51817493.mp4?v=0"
+    ]
+  },
+  "physical": {
+    "dimensions": [1050, 70, 130],
+    "weight": 3.5,
+    "power": 150,
+    "DMXconnector": "3-pin",
+    "bulb": {
+      "type": "LED"
+    }
+  },
+  "matrix": {
+    "pixelKeys": [
+      [
+        ["P1",null,"P2",null,"P3",null,"P4",null,"P5",null,"P6",null,"P7",null,"P8",null,"P9",null,"P10",null,"P11",null,"P12",null,"P13",null,"P14",null,"P15",null,"P16"],
+        [null,null,null,"W1","Beam 1","W2","Beam 2","W3","Beam 3","W4","Beam 4","W5","Beam 5","W6","Beam 6","W7","Beam 7","W8","Beam 8","W9","Beam 9","W10","Beam 10","W11","Beam 11","W12","Beam 12","W13",null,null,null]
+      ]
+    ],
+    "pixelGroups": {
+      "Master" : "all",
+      "Beams": { "name": ["^Beam \\d+$"] },
+      "RGB": { "name": ["^P\\d+$"] },
+      "White":  { "name": ["^W\\d+$"] }
+    }
+  },
+  "templateChannels": {
+    "$pixelKey Red": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Red"
+      }
+    },
+    "$pixelKey Green": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Green"
+      }
+    },
+    "$pixelKey Blue": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Blue"
+      }
+    },
+    "$pixelKey White": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "White"
+      }
+    },
+    "$pixelKey": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Warm White"
+      }
+    }
+  },
+  "availableChannels": {
+    "Dimmer": {
+      "highlightValue": 255,
+      "capability": {
+        "type": "Intensity"
+      }
+    },
+    "Strobe": {
+      "defaultValue": 0,
+      "capabilities": [
+        {
+          "dmxRange": [0, 0],
+          "type": "ShutterStrobe",
+          "shutterEffect": "Open"
+        },
+        {
+          "dmxRange": [1, 255],
+          "type": "ShutterStrobe",
+          "shutterEffect": "Strobe",
+          "speedStart": "0Hz",
+          "speedEnd": "20Hz"
+        }
+      ]
+    }
+  },
+  "modes": [
+    {
+      "name": "75-channel",
+      "shortName": "75ch",
+      "channels": [
+        "Dimmer",
+        "Strobe",
+        "Beam 1",
+        "Beam 2",
+        "Beam 3",
+        "Beam 4",
+        "Beam 5",
+        "Beam 6",
+        "Beam 7",
+        "Beam 8",
+        "Beam 9",
+        "Beam 10",
+        "Beam 11",
+        "Beam 12",
+        {
+          "insert": "matrixChannels",
+          "repeatFor": [
+            "W1","W2","W3","W4","W5","W6","W7","W8","W9","W10","W11","W12","W13"
+          ],
+          "channelOrder": "perPixel",
+          "templateChannels": [
+            "$pixelKey White"
+          ]
+        },
+        {
+          "insert": "matrixChannels",
+          "repeatFor": [
+            "P1","P2","P3","P4","P5","P6","P7","P8","P9","P10","P11","P12","P13","P14","P15","P16"
+          ],
+          "channelOrder": "perPixel",
+          "templateChannels": [
+            "$pixelKey Red",
+            "$pixelKey Green",
+            "$pixelKey Blue"
+          ]
+        }
+      ]
+    }
+  ],
+  "fixtureKey": "3in1-pixel-light-bar",
+  "manufacturerKey": "lalucenatz",
+  "oflURL": "https://open-fixture-library.org/lalucenatz/3in1-rgb-stage-light-bar"
+}

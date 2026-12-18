@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
     },
 };
 
@@ -44,7 +44,7 @@ static NEXT_UPDATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub struct FloatParam {
     base_val: AtomicU32,
     fx_val: AtomicU32,
-    fx_method: AtomicU8, // 0=None, 1=Add, 2=Subtract, 3=Multiply, 4=Absolute
+    has_fx: AtomicBool,
     last_updated: std::sync::atomic::AtomicU64,
 }
 
@@ -58,7 +58,7 @@ impl FloatParam {
         Self {
             base_val: AtomicU32::new(as_u32),
             fx_val: AtomicU32::new(0),
-            fx_method: AtomicU8::new(0),
+            has_fx: AtomicBool::new(false),
             last_updated: std::sync::atomic::AtomicU64::new(time),
         }
     }
@@ -95,13 +95,13 @@ impl FloatParam {
         self.last_updated.store(0, Ordering::SeqCst);
     }
 
-    pub fn set_fx(&self, fx_value: f32, method: u8) {
+    pub fn set_fx(&self, fx_value: f32) {
         self.fx_val.store(fx_value.to_bits(), Ordering::SeqCst);
-        self.fx_method.store(method, Ordering::SeqCst);
+        self.has_fx.store(true, Ordering::SeqCst);
     }
 
     pub fn clear_fx(&self) {
-        self.fx_method.store(0, Ordering::SeqCst);
+        self.has_fx.store(false, Ordering::SeqCst);
     }
 
     pub fn load_base(&self) -> f32 {
@@ -109,10 +109,8 @@ impl FloatParam {
     }
 
     pub fn load(&self) -> f32 {
-        let base = self.load_base();
-        let method = self.fx_method.load(Ordering::SeqCst);
-        if method == 0 {
-            return base;
+        if !self.has_fx.load(Ordering::SeqCst) {
+            return self.load_base();
         }
         f32::from_bits(self.fx_val.load(Ordering::SeqCst))
     }

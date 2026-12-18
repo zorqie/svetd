@@ -84,6 +84,7 @@ pub struct EffectSpecView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CommandRow {
     pub target: String,
+    pub tgt: String,
     pub kind: Option<PresetKind>,
     pub missing: bool,
     pub value: Option<Value>,
@@ -202,6 +203,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
 
             let mut row = CommandRow {
                 target: String::new(),
+                tgt: String::new(),
                 kind: None,
                 missing: false,
                 value: None,
@@ -217,6 +219,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 Command::At { target, value } => {
                     row.op = "at";
                     row.target = target.format_web();
+                    row.tgt = target.format_cli();
                     match value {
                         AtValue::Level(n) => {
                             if !matches!(target, Target::WithParameters(_, _)) {
@@ -239,7 +242,9 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 }
                 Command::Channel { channels, value } => {
                     row.op = "channel";
-                    row.target = channels.format_cli();
+                    let ch = channels.format_cli();
+                    row.target = ch.clone();
+                    row.tgt = ch;
                     match value {
                         ChannelValue::Level(n) => {
                             row.value = Some(format_number_json(*n));
@@ -251,15 +256,14 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 }
                 Command::StopEffect { target } => {
                     row.op = "stop_effect";
-                    row.target = target.format_cli();
+                    let t = target.format_cli();
+                    row.target = t.clone();
+                    row.tgt = t;
                 }
                 Command::IncludeCue { cue } => {
                     row.op = "include";
                     row.target = cue.clone();
-                }
-                Command::ExcludeCue { cue } => {
-                    row.op = "exclude";
-                    row.target = cue.clone();
+                    row.tgt = cue.clone();
                 }
             }
 
@@ -277,9 +281,27 @@ pub struct HeadView {
     pub profile_type: String,
 }
 
+fn serialize_ordered_cell_map<S>(
+    entries: &[(String, Vec<String>)],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_map(entries.iter().map(|(k, v)| (k, v)))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProfileView {
     pub channels: Vec<String>,
+    pub params: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_ordered_cell_map"
+    )]
+    pub cells: Vec<(String, Vec<String>)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -331,8 +353,10 @@ pub struct SetupView {
     pub groups: Vec<GroupView>,
     pub cues: Vec<CueView>,
     pub cue_lists: Vec<CueListView>,
+    pub presets: PresetStore,
     pub executors: HashMap<String, Executor>,
     pub executor_pages: Vec<ExecutorPage>,
+    pub universes: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -378,12 +402,34 @@ pub fn heads_and_profiles(
 
             if !profiles.contains_key(&fix.profile.name) {
                 let channels = fix
-                    .profile
-                    .modes
-                    .get(fix.mode_index)
-                    .map(|m| m.channels.clone())
-                    .unwrap_or_default();
-                profiles.insert(fix.profile.name.clone(), ProfileView { channels });
+                    .mode_channels
+                    .iter()
+                    .map(|c| c.clone().unwrap_or_default())
+                    .collect();
+                let params = fix.param_order.clone();
+                let cells = fix
+                    .cell_channel_order
+                    .iter()
+                    .filter_map(|ck| {
+                        fix.cells
+                            .get(ck)
+                            .map(|cell| (ck.clone(), cell.param_order.clone()))
+                    })
+                    .collect();
+                let groups = fix
+                    .cell_groups
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                profiles.insert(
+                    fix.profile.name.clone(),
+                    ProfileView {
+                        channels,
+                        params,
+                        cells,
+                        groups,
+                    },
+                );
             }
         }
     }
@@ -493,8 +539,10 @@ pub fn init_payload(
             groups: group_views(&groups),
             cues: cue_views(&cues, &presets),
             cue_lists: cue_list_views(&cue_lists),
+            presets: presets.clone(),
             executors: executors.executors.clone(),
             executor_pages: executors.pages.clone(),
+            universes: vec![0],
         },
         profiles,
         state,
@@ -566,6 +614,7 @@ mod tests {
         let r5 = command_rows(&parse_with("1..3@fx(cycle,0,255,1s)"), &presets);
         let j5 = serde_json::to_value(&r5[0]).unwrap();
         assert_eq!(j5["target"], "1..3");
+        assert_eq!(j5["tgt"], "1..3");
         assert_eq!(j5["op"], "channel");
         assert_eq!(j5["value"], Value::Null);
         let fx = &j5["effect_spec"];
@@ -633,37 +682,24 @@ mod tests {
             available_channels: HashMap::from([
                 (
                     "Red".into(),
-                    OflChannel {
-                        channel_type: "Colour".into(),
-                        color: Some("Red".into()),
-                    },
+                    OflChannel::single("ColorIntensity", Some("Red".into())),
                 ),
                 (
                     "Green".into(),
-                    OflChannel {
-                        channel_type: "Colour".into(),
-                        color: Some("Green".into()),
-                    },
+                    OflChannel::single("ColorIntensity", Some("Green".into())),
                 ),
             ]),
-            modes: vec![OflMode {
-                name: "2ch".into(),
-                channels: vec!["Red".into(), "Green".into()],
-            }],
+            modes: vec![OflMode::from_names("2ch", vec!["Red".into(), "Green".into()])],
+            ..Default::default()
         });
         let profile_b = Arc::new(OflProfile {
             name: "Dimmer".into(),
             available_channels: HashMap::from([(
                 "Dimmer".into(),
-                OflChannel {
-                    channel_type: "Intensity".into(),
-                    color: None,
-                },
+                OflChannel::single("Intensity", None),
             )]),
-            modes: vec![OflMode {
-                name: "1ch".into(),
-                channels: vec!["Dimmer".into()],
-            }],
+            modes: vec![OflMode::from_names("1ch", vec!["Dimmer".into()])],
+            ..Default::default()
         });
 
         let fixtures = HashMap::from([
@@ -672,8 +708,7 @@ mod tests {
             ("F3".into(), Arc::new(Fixture::new("F3", 20, profile_b, 0))),
             ("F4".into(), Arc::new(Fixture::new("F4", 30, Arc::new(OflProfile {
                 name: "Empty".into(),
-                available_channels: HashMap::new(),
-                modes: vec![],
+                ..Default::default()
             }), 0))),
         ]);
         let mut layout_store = LayoutStore::default();
@@ -695,6 +730,30 @@ mod tests {
         let head0 = serde_json::to_value(&heads[0]).unwrap();
         assert_eq!(head0["type"], "Dimmer");
         assert_eq!(head0["address"], 20);
+    }
+
+    #[test]
+    fn test_b034_profile_view_uses_expanded_mode_channels() {
+        use crate::engine::profile::OflProfile;
+
+        let stage = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let fixtures = HashMap::from([
+            ("W1".into(), Arc::new(Fixture::new("W1", 1, stage, 1))),
+            ("B1".into(), Arc::new(Fixture::new("B1", 20, bar, 0))),
+        ]);
+        let (_, profiles) = heads_and_profiles(&fixtures, &LayoutStore::default());
+
+        assert_eq!(profiles["Stage Wash 12W x 7"].channels.len(), 15);
+        assert_eq!(profiles["Stage Wash 12W x 7"].channels[1], "Pan fine");
+
+        let bar_ch = &profiles["3in1 RGB Pixel Light Bar"].channels;
+        assert_eq!(bar_ch.len(), 75);
+        assert_eq!(bar_ch[0], "Dimmer");
+        assert_eq!(bar_ch[2], "Beam 1");
+        assert_eq!(bar_ch[14], "W1 White");
+        assert_eq!(bar_ch[27], "P1 Red");
+        assert_eq!(bar_ch[74], "P16 Blue");
     }
 
     #[test]
@@ -857,6 +916,10 @@ mod tests {
             "q1".into(),
             Cue::new("First", parse_with("f1@Locate")),
         );
+        show.presets.write().unwrap().insert(
+            "Red",
+            Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 100.0)])),
+        );
         show.cue_lists.write().unwrap().lists.insert(
             "s1".into(),
             CueList {
@@ -896,11 +959,208 @@ mod tests {
         assert_eq!(j["setup"]["cue_lists"][0]["ease_out"], "2.5s");
         assert_eq!(j["setup"]["cue_lists"][0]["override_times"], true);
         assert_eq!(j["setup"]["cue_lists"][0]["steps"][0]["override_times"], false);
+        assert_eq!(j["setup"]["universes"], json!([0]));
+        assert_eq!(j["setup"]["presets"]["Red"]["kind"], "Color");
+        assert_eq!(j["setup"]["presets"]["Red"]["params"]["Red"], 100.0);
         assert_eq!(j["setup"]["executors"]["x1"]["ease_in"], "1s");
         assert_eq!(j["setup"]["executors"]["x1"]["ease_out"], "2s");
         assert_eq!(j["setup"]["executors"]["x1"]["priority"], 80);
         assert!(j["setup"]["executors"]["x1"].get("fade_in").is_none());
         assert!(j["setup"]["executors"]["x1"].get("fade_out").is_none());
         assert!(j.get("state").is_some());
+    }
+
+    #[test]
+    fn test_b032_cue_view_include_row_timings() {
+        use crate::store::cue_store::{Cue, CueStore};
+
+        let presets = seeded_presets();
+        let mut store = CueStore::new();
+        let mut q10 = Cue::new("WithIncludes", vec![]);
+        q10.commands = vec!["add q1/1s/2s/3s/4s".into(), "add q2/2b".into()];
+        q10.parse_raw_commands_with_id("q10");
+        store.cues.insert("q10".into(), q10);
+
+        let views = cue_views(&store, &presets);
+        assert_eq!(views.len(), 1);
+        let j = serde_json::to_value(&views[0]).unwrap();
+        assert_eq!(j["rows"].as_array().unwrap().len(), 2);
+
+        let r0 = &j["rows"][0];
+        assert_eq!(r0["op"], "include");
+        assert_eq!(r0["target"], "q1");
+        assert_eq!(r0["tgt"], "q1");
+        assert_eq!(r0["delay"], "1s");
+        assert_eq!(r0["ease_in"], "2s");
+        assert_eq!(r0["hold"], "3s");
+        assert_eq!(r0["ease_out"], "4s");
+        assert_eq!(r0["value"], Value::Null);
+        assert_eq!(r0["kind"], Value::Null);
+        assert_eq!(r0["effect_spec"], Value::Null);
+
+        let r1 = &j["rows"][1];
+        assert_eq!(r1["op"], "include");
+        assert_eq!(r1["target"], "q2");
+        assert_eq!(r1["delay"], Value::Null);
+        assert_eq!(r1["ease_in"], "2b");
+        assert_eq!(r1["hold"], Value::Null);
+        assert_eq!(r1["ease_out"], Value::Null);
+    }
+
+    #[test]
+    fn test_command_row_tgt_compact_formatting() {
+        let presets = seeded_presets();
+
+        let r_range = command_rows(&parse_with("f1..5@Red"), &presets);
+        let j_range = serde_json::to_value(&r_range[0]).unwrap();
+        assert_eq!(j_range["target"], "F1,F2,F3,F4,F5");
+        assert_eq!(j_range["tgt"], "F1..5");
+
+        let r_dot = command_rows(&parse_with("f1..4.red@100"), &presets);
+        let j_dot = serde_json::to_value(&r_dot[0]).unwrap();
+        assert_eq!(j_dot["target"], "F1,F2,F3,F4.Red");
+        assert_eq!(j_dot["tgt"], "F1..4.Red");
+    }
+
+    #[test]
+    fn test_b037_e2e_display_init_and_cell_command_rows() {
+        use crate::engine::profile::OflProfile;
+        use crate::store::cue_store::Cue;
+
+        let sw = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let fixtures = HashMap::from([
+            ("F1".into(), Arc::new(Fixture::new("F1", 1, sw, 1))),
+            ("F2".into(), Arc::new(Fixture::new("F2", 21, bar, 0))),
+        ]);
+
+        let show = Show::default();
+        *show.presets.write().unwrap() = PresetStore::load_from_file("config/presets.json");
+
+        let mut st = ParserState::default();
+        st.set_fixture_cells(&fixtures);
+        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        let raw_cmds = [
+            "f2.p1..16@red",
+            "f2.rgb.red@fx(cycle,0,255,1s)",
+            "f2.p3.red@100",
+        ];
+        let mut parsed = Vec::new();
+        for raw in raw_cmds {
+            parsed.extend(parse_command(raw, &mut st, &mut resolver).unwrap().unwrap());
+        }
+        let mut q1 = Cue::new("BarTest", parsed);
+        q1.commands = raw_cmds.iter().map(|s| s.to_string()).collect();
+        show.cues.write().unwrap().cues.insert("q1".into(), q1);
+
+        let payload = init_payload(&show, &fixtures, EngineSnapshot::default());
+        let j = serde_json::to_value(&payload).unwrap();
+
+        let sw_ch = j["profiles"]["Stage Wash 12W x 7"]["channels"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sw_ch.len(), 15);
+        assert_eq!(sw_ch[0], "Pan");
+        assert_eq!(sw_ch[1], "Pan fine");
+        assert_eq!(sw_ch[4], "Pan/Tilt Speed");
+
+        let bar_ch = j["profiles"]["3in1 RGB Pixel Light Bar"]["channels"]
+            .as_array()
+            .unwrap();
+        assert_eq!(bar_ch.len(), 75);
+        assert_eq!(bar_ch[0], "Dimmer");
+        assert_eq!(bar_ch[2], "Beam 1");
+        assert_eq!(bar_ch[14], "W1 White");
+        assert_eq!(bar_ch[27], "P1 Red");
+        assert_eq!(bar_ch[74], "P16 Blue");
+
+        let rows = j["setup"]["cues"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["tgt"], "F2.P1..16");
+        assert_eq!(rows[0]["kind"], "Color");
+        assert_eq!(rows[0]["value"], "red");
+        assert_eq!(rows[1]["tgt"], "F2.RGB.Red");
+        assert_eq!(rows[1]["effect_spec"]["kind"], "cycle");
+        assert_eq!(rows[2]["tgt"], "F2.P3.Red");
+        assert_eq!(rows[2]["value"], 100);
+    }
+
+    #[test]
+    fn test_profile_view_params_cells_and_groups() {
+        use crate::engine::profile::OflProfile;
+
+        let sw = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let rgb = Arc::new(OflProfile::load("profiles/generic_rgb.json").unwrap());
+
+        let fixtures = HashMap::from([
+            ("F1".into(), Arc::new(Fixture::new("F1", 1, sw, 1))),
+            ("F2".into(), Arc::new(Fixture::new("F2", 21, bar, 0))),
+            ("F3".into(), Arc::new(Fixture::new("F3", 100, rgb, 0))),
+        ]);
+
+        let (_, profiles) = heads_and_profiles(&fixtures, &LayoutStore::default());
+        let j = serde_json::to_value(&profiles).unwrap();
+
+        // Non-matrix moving head: channel order, fine channels hidden, cells & groups omitted
+        let sw_obj = j["Stage Wash 12W x 7"].as_object().unwrap();
+        assert_eq!(
+            sw_obj["params"],
+            serde_json::json!([
+                "Pan",
+                "Tilt",
+                "Pan_Tilt_Speed",
+                "Zoom",
+                "Dimmer",
+                "Shutter",
+                "Red",
+                "Green",
+                "Blue",
+                "White",
+                "Macros",
+                "Macro_Speed",
+                "Control"
+            ])
+        );
+        assert!(!sw_obj.contains_key("cells"));
+        assert!(!sw_obj.contains_key("groups"));
+
+        // Non-matrix virtual-dimmer fixture: physical channels in order + virtual Dimmer
+        let rgb_obj = j["Generic RGB Par"].as_object().unwrap();
+        assert_eq!(
+            rgb_obj["params"],
+            serde_json::json!(["Red", "Green", "Blue", "Dimmer"])
+        );
+        assert!(!rgb_obj.contains_key("cells"));
+        assert!(!rgb_obj.contains_key("groups"));
+
+        // Matrix bar: parent params + normalized cells map (in channel order) + groups
+        let bar_view = &profiles["3in1 RGB Pixel Light Bar"];
+        let bar_json_str = serde_json::to_string(bar_view).unwrap();
+        let bar_obj = j["3in1 RGB Pixel Light Bar"].as_object().unwrap();
+        assert_eq!(bar_obj["params"], serde_json::json!(["Dimmer", "Strobe"]));
+
+        let cells = bar_obj["cells"].as_object().unwrap();
+        assert_eq!(cells.len(), 41);
+        assert_eq!(cells["Beam_1"], serde_json::json!(["Warm_White"]));
+        assert_eq!(cells["W1"], serde_json::json!(["White"]));
+        assert_eq!(cells["P1"], serde_json::json!(["Red", "Green", "Blue"]));
+
+        let pos_b1 = bar_json_str.find("\"Beam_1\"").unwrap();
+        let pos_b12 = bar_json_str.find("\"Beam_12\"").unwrap();
+        let pos_w1 = bar_json_str.find("\"W1\"").unwrap();
+        let pos_w13 = bar_json_str.find("\"W13\"").unwrap();
+        let pos_p1 = bar_json_str.find("\"P1\"").unwrap();
+        assert!(pos_b1 < pos_b12 && pos_b12 < pos_w1 && pos_w1 < pos_w13 && pos_w13 < pos_p1);
+
+        let groups = bar_obj["groups"].as_object().unwrap();
+        assert_eq!(groups["Beams"].as_array().unwrap().len(), 12);
+        assert_eq!(groups["Master"].as_array().unwrap().len(), 41);
+        assert_eq!(groups["RGB"].as_array().unwrap().len(), 16);
+        assert_eq!(groups["White"].as_array().unwrap().len(), 13);
+        assert_eq!(groups["Beams"][0], "Beam_1");
+        assert_eq!(groups["Beams"][11], "Beam_12");
+        assert_eq!(groups["RGB"][0], "P1");
+        assert_eq!(groups["RGB"][15], "P16");
     }
 }

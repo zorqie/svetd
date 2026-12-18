@@ -206,25 +206,8 @@
       "Frost": 43.0
     }
   },
-  "LampOn": {
-    "kind": "Other",
-    "params": {
-      "Control": 100.0
-    }
-  },
-  "LampOff": {
-    "kind": "Other",
-    "params": {
-      "Control": 91.0
-    }
-  },
-  "Reset": {
-    "kind": "Other",
-    "params": {
-      "Control": 170.0
-    }
-  },
   "Locate": {
+    "kind": "Other",
     "params": {
       "Dimmer": 100.0,
       "Red": 100.0,

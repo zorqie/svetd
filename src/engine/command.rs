@@ -163,7 +163,40 @@ pub enum Command {
     },
     StopEffect { target: Target },
     IncludeCue { cue: String },
-    ExcludeCue { cue: String },
+}
+
+impl Command {
+    pub fn format_cli(&self) -> String {
+        match self {
+            Command::At { target, value } => match value {
+                AtValue::Level(n) => {
+                    format!(
+                        "{}@{}",
+                        target.format_cli(),
+                        crate::engine::fx::types::format_f32(*n)
+                    )
+                }
+                AtValue::Preset(name) => format!("{}@{}", target.format_cli(), name),
+                AtValue::Effect(spec) => {
+                    format!("{}@{}", target.format_cli(), spec.format_cli())
+                }
+            },
+            Command::Channel { channels, value } => match value {
+                ChannelValue::Level(n) => {
+                    format!(
+                        "{}@{}",
+                        channels.format_cli(),
+                        crate::engine::fx::types::format_f32(*n)
+                    )
+                }
+                ChannelValue::Effect(spec) => {
+                    format!("{}@{}", channels.format_cli(), spec.format_cli())
+                }
+            },
+            Command::IncludeCue { cue } => format!("add {}", cue),
+            Command::StopEffect { target } => format!("{}@fx(stop)", target.format_cli()),
+        }
+    }
 }
 
 /// A `Command` paired with its parsed `TimingSpec`.
@@ -184,6 +217,10 @@ impl TimedCommand {
             cmd,
             timing: TimingSpec::default(),
         }
+    }
+
+    pub fn format_cli(&self) -> String {
+        format!("{}{}", self.cmd.format_cli(), self.timing.format_cli_suffix())
     }
 }
 
@@ -233,6 +270,12 @@ pub enum SystemCommand {
         #[serde(default)]
         timing: TimingSpec,
     },
+    RemoveTarget {
+        workspace: String,
+        target: Target,
+        #[serde(default)]
+        timing: TimingSpec,
+    },
     ClearWorkspace {
         workspace: String,
         #[serde(default)]
@@ -247,4 +290,92 @@ pub enum SystemCommand {
         id: String,
         pressed: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::parser::{parse_command, ParserState};
+
+    fn parse_with_identity(input: &str) -> Vec<TimedCommand> {
+        let mut state = ParserState::default();
+        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        parse_command(input, &mut state, &mut resolver)
+            .unwrap_or_else(|e| panic!("parse_command failed for `{}`: {}", input, e))
+            .unwrap_or_else(|| panic!("parse_command returned None for `{}`", input))
+    }
+
+    fn assert_round_trip(input: &str, expected_cli: &str) {
+        let cmds = parse_with_identity(input);
+        assert_eq!(cmds.len(), 1, "expected 1 command for `{}`", input);
+        let formatted = cmds[0].format_cli();
+        assert_eq!(formatted, expected_cli, "formatted CLI for `{}`", input);
+        let reparsed = parse_with_identity(&formatted);
+        assert_eq!(
+            reparsed, cmds,
+            "round-trip mismatch for `{}` -> `{}`",
+            input, formatted
+        );
+    }
+
+    #[test]
+    fn test_b028_format_cli_round_trip() {
+        // Levels
+        assert_round_trip("f1@50", "F1@50");
+        assert_round_trip("f1@full", "F1@255");
+        assert_round_trip("f1@50%", "F1@127.5");
+
+        // Compact fixture ranges & splits
+        assert_round_trip("f1..32@red", "F1..32@red");
+        assert_round_trip("f1..13,f15..100@50/3s", "F1..13,F15..100@50/3s");
+        assert_round_trip("f1,f2@Red", "F1,F2@Red");
+
+        // Dot parameters & mixed targets (parser orders Fixtures before Groups)
+        assert_round_trip("f1..32.red@fx(cycle,0,255,1s)", "F1..32.Red@fx(cycle,0,255,1s)");
+        assert_round_trip("f1.red.green@100", "F1.Red.Green@100");
+        assert_round_trip("g1,f5,f6,f7@Red", "F5..7,g1@Red");
+
+        // Raw channels
+        assert_round_trip("1,10,19@255", "1,10,19@255");
+        assert_round_trip("1..4@fx(rnd,0,255,1b)", "1..4@fx(rnd,0,255,1b)");
+
+        // Timing slot shapes
+        assert_round_trip("1@100/2s", "1@100/2s");
+        assert_round_trip("1@100/1s/2s", "1@100/1s/2s");
+        assert_round_trip("1@100/1s/", "1@100/1s/");
+        assert_round_trip("1@100//2s//5s", "1@100//2s//5s");
+        assert_round_trip("1@100///1s/4s", "1@100///1s/4s");
+        assert_round_trip("1@100/1s/2s/3s/4s", "1@100/1s/2s/3s/4s");
+        assert_round_trip("1@100/0", "1@100/0s");
+
+        // Effects: cycle, rnd, rnd0, sine, step, add, sub, mul, width, ease_param, inline, nested
+        assert_round_trip("f1@fx(cycle,0,255,1s)", "F1@fx(cycle,0,255,1s)");
+        assert_round_trip("f1@fx(rnd,10,200,2b)", "F1@fx(rnd,10,200,2b)");
+        assert_round_trip("f1@fx(rnd0,0,255,0.5b)", "F1@fx(rnd0,0,255,0.5b)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,sine)", "F1@fx(cycle,0,255,1s,sine)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,step)", "F1@fx(cycle,0,255,1s,step)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,add)", "F1@fx(cycle,0,255,1s,add)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,sub)", "F1@fx(cycle,0,255,1s,sub)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,mul)", "F1@fx(cycle,0,255,1s,mul)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,width=50)", "F1@fx(cycle,0,255,1s,width=50)");
+        assert_round_trip("f1@fx(cycle,0,255,1s,ease_param=min)", "F1@fx(cycle,0,255,1s,ease_param=min)");
+        assert_round_trip("f1@fx(cycle, 100/2s, sine, 1:2b)", "F1@fx(cycle,0,100/2s,0.5b,sine)");
+        assert_round_trip(
+            "f1@fx(cycle,0,fx(cycle,50,255,4s),2b)",
+            "F1@fx(cycle,0,fx(cycle,50,255,4s),2b)",
+        );
+        assert_round_trip(
+            "f1@fx(cycle,0,255,duration=fx(cycle,0.5,4,8s))",
+            "F1@fx(cycle,0,255,duration=fx(cycle,0.5,4,8s))",
+        );
+        assert_round_trip(
+            "f1@fx(cycle,0,255,1s)/1s/2s/3s/4s",
+            "F1@fx(cycle,0,255,1s)/1s/2s/3s/4s",
+        );
+
+        // IncludeCue
+        assert_round_trip("add q1", "add q1");
+        assert_round_trip("add q1/2s", "add q1/2s");
+        assert_round_trip("add q1/1s/2s/3s/4s", "add q1/1s/2s/3s/4s");
+    }
 }

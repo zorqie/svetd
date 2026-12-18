@@ -4,11 +4,69 @@ use crate::engine::command::{
 use crate::engine::fx::{
     Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, SubEffectSpec,
 };
+use crate::engine::fixture::Fixture;
 use crate::engine::target::{ChannelList, Target};
 use crate::store::cue_store::{Cue, CueStore};
 use crate::store::group_store::GroupStore;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+
+#[derive(Debug, Clone, Default)]
+pub struct FixtureCellMeta {
+    pub cell_keys: Vec<String>,
+    pub cell_groups: Vec<String>,
+}
+
+fn split_prefix_num(s: &str) -> Option<(&str, u16)> {
+    let digit_start = s
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if digit_start == 0 || digit_start >= s.len() {
+        return None;
+    }
+    let num = s[digit_start..].parse::<u16>().ok()?;
+    Some((&s[..digit_start], num))
+}
+
+impl FixtureCellMeta {
+    pub fn find_cell(&self, key: &str) -> Option<&str> {
+        self.cell_keys
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(key))
+            .map(String::as_str)
+    }
+
+    pub fn find_group(&self, name: &str) -> Option<&str> {
+        self.cell_groups
+            .iter()
+            .find(|g| g.eq_ignore_ascii_case(name))
+            .map(String::as_str)
+    }
+
+    pub fn expand_cell_range(&self, start_raw: &str, end_raw: &str) -> Option<Vec<String>> {
+        let (prefix, start_num) = split_prefix_num(start_raw)?;
+        let end_num = if !end_raw.is_empty() && end_raw.bytes().all(|b| b.is_ascii_digit()) {
+            end_raw.parse::<u16>().ok()?
+        } else {
+            let (end_prefix, num) = split_prefix_num(end_raw)?;
+            if !end_prefix.eq_ignore_ascii_case(prefix) {
+                return None;
+            }
+            num
+        };
+        if start_num > end_num {
+            return None;
+        }
+        let mut keys = Vec::with_capacity((end_num - start_num + 1) as usize);
+        for n in start_num..=end_num {
+            let candidate = format!("{}{}", prefix, n);
+            let canonical = self.find_cell(&candidate)?;
+            keys.push(canonical.to_string());
+        }
+        Some(keys)
+    }
+}
 
 #[derive(Default)]
 pub struct ParserState {
@@ -17,6 +75,24 @@ pub struct ParserState {
     pub cue_store: Option<Arc<RwLock<CueStore>>>,
     pub group_store: Option<Arc<RwLock<GroupStore>>>,
     pub default_time_unit: crate::settings::TimeUnit,
+    pub fixture_cells: HashMap<String, FixtureCellMeta>,
+}
+
+impl ParserState {
+    pub fn set_fixture_cells(&mut self, fixtures: &HashMap<String, Arc<Fixture>>) {
+        self.fixture_cells.clear();
+        for (id, fix) in fixtures {
+            if !fix.cell_order.is_empty() || !fix.cell_groups.is_empty() {
+                self.fixture_cells.insert(
+                    id.clone(),
+                    FixtureCellMeta {
+                        cell_keys: fix.cell_order.clone(),
+                        cell_groups: fix.cell_groups.keys().cloned().collect(),
+                    },
+                );
+            }
+        }
+    }
 }
 
 pub static PARSER_STATE: LazyLock<Mutex<ParserState>> =
@@ -326,17 +402,34 @@ pub(crate) fn parse_command_line_with_state(
         }]));
     }
 
-    if lower_line.starts_with("sub q") {
+    if lower_line.starts_with("sub ") {
         let is_blind = lower_line.ends_with('?');
         let rest = line[4..].trim_end_matches('?').trim();
         let slash_parts = split_top_level_slashes(rest);
-        let cue_arg = slash_parts[0].trim();
-        let cue_id = resolver("q", &cue_arg[1..]);
+        let arg = slash_parts[0].trim();
+        if arg.is_empty() {
+            return Err("Missing cue or target for sub".to_string());
+        }
         let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
-        return Ok(Some(vec![SystemCommand::RemoveCue {
+        if arg.to_lowercase().starts_with('q') {
+            let cue_id = resolver("q", &arg[1..]);
+            return Ok(Some(vec![SystemCommand::RemoveCue {
+                workspace,
+                cue: cue_id,
+                timing,
+            }]));
+        }
+        let target = parse_target(
+            arg,
+            &mut resolver,
+            state.last_target.as_ref(),
+            &state.fixture_cells,
+        )
+            .ok_or_else(|| format!("Invalid target for sub: {}", arg))?;
+        return Ok(Some(vec![SystemCommand::RemoveTarget {
             workspace,
-            cue: cue_id,
+            target,
             timing,
         }]));
     }
@@ -353,8 +446,12 @@ pub(crate) fn parse_command_line_with_state(
             return Ok(None);
         }
         let workspace = if is_delayed { "blind" } else { "pgm" }.to_string();
-        let normalized_raw =
-            normalize_raw_command_line(line_to_parse, &cmds, default_unit);
+        let normalized_raw = normalize_raw_command_line(
+            line_to_parse,
+            &cmds,
+            default_unit,
+            state.last_target.as_ref(),
+        );
         let mut cue = Cue::new("CLI", cmds);
         cue.commands = vec![normalized_raw];
 
@@ -472,10 +569,23 @@ fn normalize_raw_command_line(
     line_to_parse: &str,
     cmds: &[TimedCommand],
     default_unit: crate::settings::TimeUnit,
+    last_target: Option<&Target>,
 ) -> String {
     let trimmed = line_to_parse.trim();
     let Some((target_part, action_part)) = trimmed.split_once('@') else {
         return trimmed.to_string();
+    };
+    let tp = target_part.trim();
+    let norm_target = if tp.is_empty() {
+        last_target.map(Target::format_web).unwrap_or_default()
+    } else if tp.starts_with('.') {
+        format!(
+            "{}{}",
+            last_target.map(Target::format_web).unwrap_or_default(),
+            tp
+        )
+    } else {
+        tp.to_string()
     };
     let slash_parts = split_top_level_slashes(action_part.trim());
     let raw_val = slash_parts[0].trim();
@@ -491,7 +601,7 @@ fn normalize_raw_command_line(
     } else {
         String::new()
     };
-    format!("{}@{}{}", target_part.trim(), norm_val, suffix)
+    format!("{}@{}{}", norm_target, norm_val, suffix)
 }
 
 pub fn parse_command(
@@ -517,13 +627,6 @@ pub fn parse_command(
             timing,
         )]));
     }
-    if lower_line.starts_with("sub q") {
-        let cue_arg = line[4..].trim_end_matches('?').trim();
-        let cue_id = resolver("q", &cue_arg[1..]);
-        return Ok(Some(vec![TimedCommand::untimed(Command::ExcludeCue {
-            cue: cue_id,
-        })]));
-    }
 
     let parts: Vec<&str> = line.splitn(2, '@').collect();
     let target_str = parts[0].trim();
@@ -534,7 +637,12 @@ pub fn parse_command(
             .clone()
             .ok_or_else(|| "No previous target".to_string())?
     } else {
-        let t = parse_target(target_str, resolver, state.last_target.as_ref())
+        let t = parse_target(
+            target_str,
+            resolver,
+            state.last_target.as_ref(),
+            &state.fixture_cells,
+        )
             .ok_or_else(|| format!("Invalid target: {}", target_str))?;
         match &t {
             Target::WithParameters(inner, _) => {
@@ -702,57 +810,79 @@ fn split_target(target: &Target) -> Result<(Option<ChannelList>, Option<Target>)
     Ok((ch_opt, at_opt))
 }
 
+fn split_single_dots(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut segs = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let prev_dot = i > 0 && bytes[i - 1] == b'.';
+            let next_dot = i + 1 < bytes.len() && bytes[i + 1] == b'.';
+            if !prev_dot && !next_dot {
+                segs.push(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    segs.push(&s[start..]);
+    segs
+}
+
+fn capitalize_param(p: &str) -> Option<String> {
+    let mut chars = p.chars();
+    let first = chars.next()?;
+    Some(format!(
+        "{}{}",
+        first.to_uppercase(),
+        chars.as_str().to_lowercase()
+    ))
+}
+
+fn find_fixture_cells<'a>(
+    fixture_cells: &'a HashMap<String, FixtureCellMeta>,
+    fix_id: &str,
+) -> Option<&'a FixtureCellMeta> {
+    fixture_cells.get(fix_id).or_else(|| {
+        fixture_cells
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(fix_id))
+            .map(|(_, v)| v)
+    })
+}
+
 fn parse_target(
     target_str: &str,
     resolver: &mut dyn FnMut(&str, &str) -> String,
     last_target: Option<&Target>,
+    fixture_cells: &HashMap<String, FixtureCellMeta>,
 ) -> Option<Target> {
-    let mut base_target_str = target_str;
     let mut param_names = Vec::new();
-
-    while let Some(idx) = base_target_str.rfind('.') {
-        if idx > 0 && base_target_str.as_bytes()[idx - 1] != b'.' {
-            let p = &base_target_str[idx + 1..];
-            if !p.is_empty() {
-                let mut chars = p.chars();
-                if let Some(first) = chars.next() {
-                    let capitalized =
-                        format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
-                    param_names.insert(0, capitalized);
-                }
-            }
-            base_target_str = &base_target_str[..idx];
-        } else if idx == 0 {
-            let p = &base_target_str[1..];
-            if !p.is_empty() {
-                let mut chars = p.chars();
-                if let Some(first) = chars.next() {
-                    let capitalized =
-                        format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase());
-                    param_names.insert(0, capitalized);
-                }
-            }
-            base_target_str = "";
-            break;
-        } else {
-            break;
-        }
-    }
-
     let mut channels = Vec::new();
     let mut fixtures = Vec::new();
     let mut groups = Vec::new();
 
-    if !base_target_str.is_empty() {
-        for part in base_target_str.split(',') {
+    if target_str.starts_with('.') {
+        for p in target_str[1..].split('.') {
+            if let Some(cap) = capitalize_param(p) {
+                param_names.push(cap);
+            }
+        }
+    } else if !target_str.is_empty() {
+        for part in target_str.split(',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
 
-            let lower = part.to_lowercase();
+            let segs = split_single_dots(part);
+            let head = segs[0].trim();
+            let lower = head.to_lowercase();
+            let mut param_segs: &[&str] = &segs[1..];
+
             if lower.starts_with('g') {
-                let id_str = &part[1..];
+                let id_str = &head[1..];
                 let resolved = if id_str
                     .chars()
                     .next()
@@ -776,10 +906,10 @@ fn parse_target(
                             }
                         }
                     }
-                } else if let Ok(num) = f_part.parse::<u16>() {
-                    fixtures.push(format!("F{}", num));
                 } else {
-                    let resolved = if f_part
+                    let fix_id = if let Ok(num) = f_part.parse::<u16>() {
+                        format!("F{}", num)
+                    } else if f_part
                         .chars()
                         .next()
                         .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
@@ -788,7 +918,35 @@ fn parse_target(
                     } else {
                         format!("F{}", f_part)
                     };
-                    fixtures.push(resolved);
+
+                    if segs.len() >= 2 {
+                        if let Some(meta) = find_fixture_cells(fixture_cells, &fix_id) {
+                            let second = segs[1].trim();
+                            if second.contains("..") {
+                                let parts: Vec<&str> = second.split("..").collect();
+                                if parts.len() != 2 {
+                                    return None;
+                                }
+                                let keys = meta.expand_cell_range(parts[0], parts[1])?;
+                                for ck in keys {
+                                    fixtures.push(format!("{}.{}", fix_id, ck));
+                                }
+                                param_segs = &segs[2..];
+                            } else if let Some(ck) = meta.find_cell(second) {
+                                fixtures.push(format!("{}.{}", fix_id, ck));
+                                param_segs = &segs[2..];
+                            } else if let Some(cg) = meta.find_group(second) {
+                                fixtures.push(format!("{}.{}", fix_id, cg));
+                                param_segs = &segs[2..];
+                            } else {
+                                fixtures.push(fix_id);
+                            }
+                        } else {
+                            fixtures.push(fix_id);
+                        }
+                    } else {
+                        fixtures.push(fix_id);
+                    }
                 }
             } else if lower.chars().next().map_or(false, |c| c.is_ascii_digit()) {
                 if lower.contains("..") {
@@ -815,6 +973,15 @@ fn parse_target(
             } else {
                 return None;
             }
+
+            for seg in param_segs {
+                if seg.contains("..") {
+                    return None;
+                }
+                if let Some(cap) = capitalize_param(seg.trim()) {
+                    param_names.push(cap);
+                }
+            }
         }
     }
 
@@ -831,7 +998,7 @@ fn parse_target(
         targets.push(Target::Groups(groups));
     }
 
-    let base_target = if base_target_str.is_empty() {
+    let base_target = if target_str.starts_with('.') {
         last_target.cloned()
     } else {
         match targets.len() {
@@ -1406,6 +1573,55 @@ mod tests {
         let cmds = parse_command_line("pause s3").unwrap().unwrap();
         assert!(matches!(&cmds[0], SystemCommand::PauseCueList { list } if list == "s3"));
         assert!(parse_command_line("pause s3/2s").is_err());
+
+        // B030: `sub q11` is rejected inside persisted cue commands
+        let mut st_b030 = ParserState::default();
+        let mut id_resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        assert!(parse_command("sub q11", &mut st_b030, &mut id_resolver).is_err());
+
+        // B031: `sub <target>[/[hold]/out][?]`
+        assert!(matches!(
+            &parse_command_line("sub f5").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, timing }
+                if workspace == "pgm"
+                && *target == Target::Fixtures(vec!["F5".into()])
+                && timing.is_empty()
+        ));
+        assert!(matches!(
+            &parse_command_line("sub f1..4/2s").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, timing }
+                if workspace == "pgm"
+                && *target == Target::Fixtures(vec!["F1".into(), "F2".into(), "F3".into(), "F4".into()])
+                && timing.ease_out == Some(EffectDuration::seconds(2.0))
+        ));
+        assert!(matches!(
+            &parse_command_line("sub f3.red/1s/2s").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, timing }
+                if workspace == "pgm"
+                && *target == Target::WithParameters(
+                    Box::new(Target::Fixtures(vec!["F3".into()])),
+                    vec!["Red".into()]
+                )
+                && timing.hold == Some(Hold::For(EffectDuration::seconds(1.0)))
+                && timing.ease_out == Some(EffectDuration::seconds(2.0))
+        ));
+        assert!(matches!(
+            &parse_command_line("sub g1").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, .. }
+                if workspace == "pgm" && *target == Target::Groups(vec!["g1".into()])
+        ));
+        assert!(matches!(
+            &parse_command_line("sub 1..4").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, .. }
+                if workspace == "pgm" && *target == Target::Channels(ChannelList(vec![1, 2, 3, 4]))
+        ));
+        assert!(matches!(
+            &parse_command_line("sub f5?").unwrap().unwrap()[0],
+            SystemCommand::RemoveTarget { workspace, target, .. }
+                if workspace == "blind" && *target == Target::Fixtures(vec!["F5".into()])
+        ));
+        assert!(parse_command_line("sub bogus").is_err());
+        assert!(parse_command_line("sub ").is_err());
     }
 
     #[test]
@@ -1712,19 +1928,63 @@ mod tests {
             assert_eq!(direct_flip, cli_cue.parsed_commands);
         }
 
-        // 2. Bare target selection sets last_target without pushing an empty Cue into Programmer
+        // 2. Bare target selection sets last_target without pushing an empty Cue into Programmer,
+        //    and omitted/dot follow-up targets normalize into self-contained stored commands.
         let mut st_sel = ParserState::default();
         assert!(parse_command_line_with_state("f1", &mut st_sel).unwrap().is_none());
         let follow = parse_command_line_with_state("@50", &mut st_sel)
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            &follow[0],
+        let follow_cue = match &follow[0] {
             SystemCommand::AddCue {
                 cue: CueOrId::Cue(c),
                 ..
-            } if matches!(&c.parsed_commands[0].cmd, Command::At { target: Target::Fixtures(f), value: AtValue::Level(v) } if f == &vec!["F1".to_string()] && (*v - 50.0).abs() < 1e-4)
+            } => c.clone(),
+            _ => panic!("Expected AddCue"),
+        };
+        assert_eq!(follow_cue.commands, vec!["F1@50".to_string()]);
+        assert!(matches!(
+            &follow_cue.parsed_commands[0].cmd,
+            Command::At { target: Target::Fixtures(f), value: AtValue::Level(v) }
+                if f == &vec!["F1".to_string()] && (*v - 50.0).abs() < 1e-4
         ));
+        let mut reloaded_follow = Cue::new("reloaded_follow", vec![]);
+        reloaded_follow.commands = follow_cue.commands.clone();
+        reloaded_follow.parse_raw_commands_with_id("reloaded_follow");
+        assert_eq!(reloaded_follow.parsed_commands, follow_cue.parsed_commands);
+
+        let dot_follow = parse_command_line_with_state(".blue@100/2", &mut st_sel)
+            .unwrap()
+            .unwrap();
+        let dot_cue = match &dot_follow[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(c),
+                ..
+            } => c.clone(),
+            _ => panic!("Expected AddCue"),
+        };
+        assert_eq!(dot_cue.commands, vec!["F1.blue@100/2s".to_string()]);
+        let mut reloaded_dot = Cue::new("reloaded_dot", vec![]);
+        reloaded_dot.commands = dot_cue.commands.clone();
+        reloaded_dot.parse_raw_commands_with_id("reloaded_dot");
+        assert_eq!(reloaded_dot.parsed_commands, dot_cue.parsed_commands);
+
+        assert!(parse_command_line_with_state("1,f2", &mut st_sel).unwrap().is_none());
+        let mixed_follow = parse_command_line_with_state("@50", &mut st_sel)
+            .unwrap()
+            .unwrap();
+        let mixed_cue = match &mixed_follow[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(c),
+                ..
+            } => c.clone(),
+            _ => panic!("Expected AddCue"),
+        };
+        assert_eq!(mixed_cue.commands, vec!["1,F2@50".to_string()]);
+        let mut reloaded_mixed = Cue::new("reloaded_mixed", vec![]);
+        reloaded_mixed.commands = mixed_cue.commands.clone();
+        reloaded_mixed.parse_raw_commands_with_id("reloaded_mixed");
+        assert_eq!(reloaded_mixed.parsed_commands, mixed_cue.parsed_commands);
 
         // 3. New Phase 2 system commands & removed "top blind"
         assert!(matches!(
@@ -1758,5 +2018,146 @@ mod tests {
         assert!(presets.get("Locate").is_some());
         let execs = ExecutorStore::load_from_file("config/executors.json");
         assert!(execs.executors.contains_key("x1"));
+    }
+
+    #[test]
+    fn test_b036_cell_cell_range_and_cell_group_parsing() {
+        use crate::engine::profile::OflProfile;
+
+        let profile = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
+        let fixtures = HashMap::from([("F4".to_string(), f4)]);
+
+        let mut st = ParserState::default();
+        st.set_fixture_cells(&fixtures);
+
+        let extract_cmd = |line: &str, state: &mut ParserState| -> Command {
+            let cmds = parse_command_line_with_state(line, state).unwrap().unwrap();
+            match &cmds[0] {
+                SystemCommand::AddCue {
+                    cue: crate::engine::command::CueOrId::Cue(c),
+                    ..
+                } => c.parsed_commands[0].cmd.clone(),
+                _ => panic!("Expected AddCue for {}", line),
+            }
+        };
+
+        // Single cell preset
+        assert_eq!(
+            extract_cmd("f4.p3@green", &mut st),
+            Command::At {
+                target: Target::Fixtures(vec!["F4.P3".into()]),
+                value: AtValue::Preset("green".into()),
+            }
+        );
+
+        // Cell range expansion + format_cli round trip
+        let expected_p1_16: Vec<String> = (1..=16).map(|i| format!("F4.P{}", i)).collect();
+        let p_range = extract_cmd("f4.p1..16@red", &mut st);
+        assert_eq!(
+            p_range,
+            Command::At {
+                target: Target::Fixtures(expected_p1_16.clone()),
+                value: AtValue::Preset("red".into()),
+            }
+        );
+        assert_eq!(TimedCommand::untimed(p_range).format_cli(), "F4.P1..16@red");
+
+        // Cell group stays unexpanded (for sequential chase spread in processor)
+        match extract_cmd("f4.rgb@fx(cycle,0,255,1s)", &mut st) {
+            Command::At {
+                target,
+                value: AtValue::Effect(_),
+            } => assert_eq!(target, Target::Fixtures(vec!["F4.RGB".into()])),
+            other => panic!("Unexpected: {:?}", other),
+        }
+
+        // Single cell + explicit param
+        assert_eq!(
+            extract_cmd("f4.p3.red@100", &mut st),
+            Command::At {
+                target: Target::WithParameters(
+                    Box::new(Target::Fixtures(vec!["F4.P3".into()])),
+                    vec!["Red".into()],
+                ),
+                value: AtValue::Level(100.0),
+            }
+        );
+
+        // Cell range + explicit param + format_cli round trip
+        let range_red = extract_cmd("f4.p1..16.red@100", &mut st);
+        assert_eq!(
+            range_red,
+            Command::At {
+                target: Target::WithParameters(
+                    Box::new(Target::Fixtures(expected_p1_16)),
+                    vec!["Red".into()],
+                ),
+                value: AtValue::Level(100.0),
+            }
+        );
+        assert_eq!(
+            TimedCommand::untimed(range_red).format_cli(),
+            "F4.P1..16.Red@100"
+        );
+
+        // Non-cell params on parent keep working unchanged
+        assert_eq!(
+            extract_cmd("f4.red@100", &mut st),
+            Command::At {
+                target: Target::WithParameters(
+                    Box::new(Target::Fixtures(vec!["F4".into()])),
+                    vec!["Red".into()],
+                ),
+                value: AtValue::Level(100.0),
+            }
+        );
+        assert_eq!(
+            extract_cmd("f4.red.green@100", &mut st),
+            Command::At {
+                target: Target::WithParameters(
+                    Box::new(Target::Fixtures(vec!["F4".into()])),
+                    vec!["Red".into(), "Green".into()],
+                ),
+                value: AtValue::Level(100.0),
+            }
+        );
+
+        // Beams cell group and Beam_1..12 range
+        assert_eq!(
+            extract_cmd("f4.beams@Warm_White", &mut st),
+            Command::At {
+                target: Target::Fixtures(vec!["F4.Beams".into()]),
+                value: AtValue::Preset("Warm_White".into()),
+            }
+        );
+        let expected_beams: Vec<String> = (1..=12).map(|i| format!("F4.Beam_{}", i)).collect();
+        let beam_cmd = extract_cmd("f4.beam_1..12@100", &mut st);
+        assert_eq!(
+            beam_cmd,
+            Command::At {
+                target: Target::Fixtures(expected_beams),
+                value: AtValue::Level(100.0),
+            }
+        );
+        assert_eq!(
+            TimedCommand::untimed(beam_cmd).format_cli(),
+            "F4.Beam_1..12@100"
+        );
+
+        // Invalid cell range fails to parse
+        assert!(parse_command_line_with_state("f4.p1..99@red", &mut st).is_err());
+
+        // `sub f4.p3` resolves target to F4.P3
+        let sub_cmds = parse_command_line_with_state("sub f4.p3", &mut st)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &sub_cmds[0],
+            SystemCommand::RemoveTarget {
+                target: Target::Fixtures(fxs),
+                ..
+            } if fxs == &vec!["F4.P3".to_string()]
+        ));
     }
 }

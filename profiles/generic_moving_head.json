@@ -1,12 +1,12 @@
 {
   "name": "Generic Moving Head",
   "availableChannels": {
-    "Pan": { "type": "Pan" },
-    "Tilt": { "type": "Tilt" },
-    "Dimmer": { "type": "Intensity" },
-    "Red": { "type": "Single Color", "color": "Red" },
-    "Green": { "type": "Single Color", "color": "Green" },
-    "Blue": { "type": "Single Color", "color": "Blue" }
+    "Pan": { "capability": { "type": "Pan" } },
+    "Tilt": { "capability": { "type": "Tilt" } },
+    "Dimmer": { "capability": { "type": "Intensity" } },
+    "Red": { "capability": { "type": "ColorIntensity", "color": "Red" } },
+    "Green": { "capability": { "type": "ColorIntensity", "color": "Green" } },
+    "Blue": { "capability": { "type": "ColorIntensity", "color": "Blue" } }
   },
   "modes": [
     {

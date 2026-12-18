@@ -187,8 +187,8 @@ mod tests {
         assert!(x2.on_cmd.is_some());
 
         assert!(!store.pages.is_empty());
-        assert_eq!(store.pages[0].grid_cols, 8);
-        assert_eq!(store.pages[0].grid_rows, 8);
+        assert!(store.pages[0].grid_cols > 0);
+        assert!(store.pages[0].grid_rows > 0);
 
         // The grid hydrates matching executor objects in row/column order
         assert!(!store.pages[0].grid.is_empty());

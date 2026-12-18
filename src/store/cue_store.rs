@@ -98,6 +98,7 @@ impl Cue {
                     .unwrap_or_else(|e| e.into_inner());
                 state.saved_effects = global.saved_effects.clone();
                 state.default_time_unit = global.default_time_unit;
+                state.fixture_cells = global.fixture_cells.clone();
             }
             for raw in &self.commands {
                 let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);

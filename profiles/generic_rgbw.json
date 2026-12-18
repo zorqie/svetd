@@ -1,10 +1,10 @@
 {
   "name": "Generic RGBW Par",
   "availableChannels": {
-    "Red": { "type": "Single Color", "color": "Red" },
-    "Green": { "type": "Single Color", "color": "Green" },
-    "Blue": { "type": "Single Color", "color": "Blue" },
-    "White": { "type": "Single Color", "color": "White" }
+    "Red": { "capability": { "type": "ColorIntensity", "color": "Red" } },
+    "Green": { "capability": { "type": "ColorIntensity", "color": "Green" } },
+    "Blue": { "capability": { "type": "ColorIntensity", "color": "Blue" } },
+    "White": { "capability": { "type": "ColorIntensity", "color": "White" } }
   },
   "modes": [
     {

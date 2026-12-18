@@ -2,28 +2,40 @@
   "name": "Generic RGBWAUV Par",
   "availableChannels": {
     "Red": {
-      "type": "Single Color",
-      "color": "Red"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Red"
+      }
     },
     "Green": {
-      "type": "Single Color",
-      "color": "Green"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Green"
+      }
     },
     "Blue": {
-      "type": "Single Color",
-      "color": "Blue"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Blue"
+      }
     },
     "White": {
-      "type": "Single Color",
-      "color": "White"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "White"
+      }
     },
     "Amber": {
-      "type": "Single Color",
-      "color": "Amber"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Amber"
+      }
     },
     "UV": {
-      "type": "Single Color",
-      "color": "UV"
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "UV"
+      }
     }
   },
   "modes": [

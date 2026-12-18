@@ -323,7 +323,7 @@ impl EffectEngine {
             return;
         }
         let mut val = self.registry.load(param_id);
-        let mut last_op = 0u8;
+        let mut has_fx = false;
         for &slot_idx in depths {
             if let Some(slot) = self.slots.get(slot_idx) {
                 for entry in slot {
@@ -333,14 +333,14 @@ impl EffectEngine {
                                 .instance
                                 .peek_value(&self.registry, &self.history, tempo_bpm);
                         val = entry.instance.operation.apply(val, out);
-                        last_op = entry.instance.operation.to_u8();
+                        has_fx = true;
                     }
                 }
             }
         }
         if let Some(param) = self.registry.get_param(param_id) {
-            if last_op != 0 {
-                param.set_fx(val, last_op);
+            if has_fx {
+                param.set_fx(val);
             } else {
                 param.clear_fx();
             }
@@ -797,10 +797,7 @@ impl EffectEngine {
 
                 // Write to the underlying FloatParam
                 if let Some(param) = self.registry.get_param(param_id) {
-                    param.set_fx(
-                        final_val,
-                        self.slots[slot_idx][entry_idx].instance.operation.to_u8(),
-                    );
+                    param.set_fx(final_val);
                 }
             }
         }
