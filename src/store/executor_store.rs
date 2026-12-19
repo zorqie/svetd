@@ -83,52 +83,47 @@ impl ExecutorStore {
         }
     }
 
-    pub fn load_from_file(path: &str) -> Self {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(raw) = serde_json::from_str::<RawStore>(&contents) {
-                let mut pages = Vec::new();
-                let mut page_ids = Vec::new();
-                for lp in &raw.pages {
-                    let mut grid = Vec::new();
-                    for row in &lp.grid {
-                        let mut grid_row = Vec::new();
-                        for id in row {
-                            if let Some(exec) = raw.executors.get(id) {
-                                grid_row.push(exec.clone());
-                            } else {
-                                grid_row.push(Executor {
-                                    name: String::new(),
-                                    exec_type: crate::param::executor::ExecutorType::Button,
-                                    on_cmd: None,
-                                    off_cmd: None,
-                                    ease_in: None,
-                                    ease_out: None,
-                                    priority: 0,
-                                });
-                            }
-                        }
-                        grid.push(grid_row);
+    pub fn from_json_str(contents: &str) -> Result<Self, String> {
+        let raw = serde_json::from_str::<RawStore>(contents)
+            .map_err(|e| format!("Failed to parse executors JSON: {}", e))?;
+        let mut pages = Vec::new();
+        let mut page_ids = Vec::new();
+        for lp in &raw.pages {
+            let mut grid = Vec::new();
+            for row in &lp.grid {
+                let mut grid_row = Vec::new();
+                for id in row {
+                    if let Some(exec) = raw.executors.get(id) {
+                        grid_row.push(exec.clone());
+                    } else {
+                        grid_row.push(Executor {
+                            name: String::new(),
+                            exec_type: crate::param::executor::ExecutorType::Button,
+                            on_cmd: None,
+                            off_cmd: None,
+                            ease_in: None,
+                            ease_out: None,
+                            priority: 0,
+                        });
                     }
-                    pages.push(ExecutorPage {
-                        grid,
-                        grid_cols: lp.cols,
-                        grid_rows: lp.rows,
-                    });
-                    page_ids.push(lp.grid.clone());
                 }
-                return Self {
-                    executors: raw.executors,
-                    pages,
-                    page_ids,
-                };
-            } else {
-                log::warn!("Could not parse executors file: {}", path);
+                grid.push(grid_row);
             }
+            pages.push(ExecutorPage {
+                grid,
+                grid_cols: lp.cols,
+                grid_rows: lp.rows,
+            });
+            page_ids.push(lp.grid.clone());
         }
-        Self::new()
+        Ok(Self {
+            executors: raw.executors,
+            pages,
+            page_ids,
+        })
     }
 
-    pub fn save_to_file(&self, path: &str) {
+    pub fn to_json_string(&self) -> Result<String, String> {
         let mut raw_pages = Vec::new();
         for p in &self.pages {
             let mut raw_grid = Vec::new();
@@ -150,7 +145,23 @@ impl ExecutorStore {
             executors: self.executors.clone(),
             pages: raw_pages,
         };
-        if let Ok(json) = serde_json::to_string_pretty(&raw) {
+        serde_json::to_string_pretty(&raw)
+            .map_err(|e| format!("Failed to serialize executors store: {}", e))
+    }
+
+    pub fn load_from_file(path: &str) -> Self {
+        if let Ok(contents) = fs::read_to_string(path) {
+            if let Ok(store) = Self::from_json_str(&contents) {
+                return store;
+            } else {
+                log::warn!("Could not parse executors file: {}", path);
+            }
+        }
+        Self::new()
+    }
+
+    pub fn save_to_file(&self, path: &str) {
+        if let Ok(json) = self.to_json_string() {
             let _ = fs::write(path, json);
         }
     }

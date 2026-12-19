@@ -1,8 +1,11 @@
-use std::{collections::HashMap, sync::{Arc, LazyLock, RwLock}};
-use crate::param::{FloatParam, PARAM_MAP};
+use std::{collections::HashMap, sync::{Arc, RwLock}};
+use crate::param::FloatParam;
 pub use crate::store::playback_store::PlayCommand;
+use crate::store::playback_store::PlaybackStore;
 
-pub static PLAYBACKS: LazyLock<RwLock<HashMap<String, Arc<Playback>>>> = LazyLock::new(|| {
+pub type SharedPlaybacks = Arc<RwLock<HashMap<String, Arc<Playback>>>>;
+
+pub fn default_playbacks() -> HashMap<String, Arc<Playback>> {
     let mut m = HashMap::new();
     for p in 1..30 {
         let name = format!("PB{p}");
@@ -21,8 +24,29 @@ pub static PLAYBACKS: LazyLock<RwLock<HashMap<String, Arc<Playback>>>> = LazyLoc
             )),
         );
     }
-    RwLock::new(m)
-});
+    m
+}
+
+pub fn hydrate_playbacks(store: &PlaybackStore) -> HashMap<String, Arc<Playback>> {
+    let mut map = default_playbacks();
+    for (name, config) in &store.playbacks {
+        map.insert(
+            name.clone(),
+            Arc::new(Playback::new(
+                name.clone(),
+                config.cue_list.clone(),
+                config.min,
+                config.max,
+                config.priority,
+                config.at_min.clone(),
+                config.above_min.clone(),
+                config.at_max.clone(),
+                config.below_max.clone(),
+            )),
+        );
+    }
+    map
+}
 
 #[derive(Debug)]
 pub struct Playback {
@@ -57,9 +81,8 @@ impl Playback {
         at_max: Option<PlayCommand>,
         below_max: Option<PlayCommand>,
     ) -> Self {
-        let mut param_map = PARAM_MAP.lock().unwrap();
-        let fader_param = param_map.create_param(&name);
-        let value_param = param_map.create_param(&format!("playback.{}.value", name));
+        let fader_param = Arc::new(FloatParam::new(0.0));
+        let value_param = Arc::new(FloatParam::new(0.0));
         Self {
             name,
             cue_list,

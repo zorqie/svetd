@@ -1,6 +1,36 @@
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fs;
+
+const COLOR_PARAM_ORDER: &[&str] = &[
+    "Red",
+    "Green",
+    "Blue",
+    "White",
+    "Amber",
+    "UV",
+    "Warm_White",
+    "Cold_White",
+    "Cyan",
+    "Lime",
+    "Mint",
+];
+
+fn color_param_rank(name: &str) -> usize {
+    COLOR_PARAM_ORDER
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(name))
+        .unwrap_or(usize::MAX)
+}
+
+struct OrderedParams<'a>(Vec<(&'a str, f32)>);
+
+impl<'a> Serialize for OrderedParams<'a> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|&(k, v)| (k, v)))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresetKind {
@@ -11,11 +41,40 @@ pub enum PresetKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<PresetKind>,
     pub params: HashMap<String, f32>,
+}
+
+impl Serialize for Preset {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut entries: Vec<(&str, f32)> =
+            self.params.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        if self.kind == Some(PresetKind::Color) {
+            entries.sort_by(|(ka, _), (kb, _)| {
+                color_param_rank(ka)
+                    .cmp(&color_param_rank(kb))
+                    .then_with(|| ka.to_lowercase().cmp(&kb.to_lowercase()))
+                    .then_with(|| ka.cmp(kb))
+            });
+        } else {
+            entries.sort_by(|(ka, _), (kb, _)| {
+                ka.to_lowercase()
+                    .cmp(&kb.to_lowercase())
+                    .then_with(|| ka.cmp(kb))
+            });
+        }
+
+        let field_count = if self.kind.is_some() { 2 } else { 1 };
+        let mut st = serializer.serialize_struct("Preset", field_count)?;
+        if let Some(ref kind) = self.kind {
+            st.serialize_field("kind", kind)?;
+        }
+        st.serialize_field("params", &OrderedParams(entries))?;
+        st.end()
+    }
 }
 
 impl Preset {
@@ -99,9 +158,19 @@ impl PresetStore {
         self.presets.is_empty()
     }
 
+    pub fn from_json_str(contents: &str) -> Result<Self, String> {
+        serde_json::from_str::<PresetStore>(contents)
+            .map_err(|e| format!("Failed to parse presets JSON: {}", e))
+    }
+
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize presets store: {}", e))
+    }
+
     pub fn load_from_file(path: &str) -> Self {
         match fs::read_to_string(path) {
-            Ok(contents) => match serde_json::from_str::<PresetStore>(&contents) {
+            Ok(contents) => match Self::from_json_str(&contents) {
                 Ok(store) => return store,
                 Err(e) => {
                     log::error!("Could not parse presets file {}: {}", path, e);
@@ -222,7 +291,7 @@ impl PresetStore {
     }
 
     pub fn save_to_file(&self, path: &str) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        if let Ok(json) = self.to_json_string() {
             let _ = fs::write(path, json);
         }
     }
@@ -355,5 +424,100 @@ mod tests {
         assert_eq!(reloaded, store);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_ps8_color_preset_param_serialization_order() {
+        let mut params = HashMap::new();
+        for (idx, name) in [
+            "Violet",
+            "Mint",
+            "Lime",
+            "Cyan",
+            "Cold_White",
+            "Warm_White",
+            "UV",
+            "Amber",
+            "White",
+            "Blue",
+            "Green",
+            "Red",
+            "Indigo",
+        ]
+        .iter()
+        .enumerate()
+        {
+            params.insert((*name).to_string(), idx as f32);
+        }
+        let color_preset = Preset::typed(PresetKind::Color, params);
+
+        let json = serde_json::to_string(&color_preset).unwrap();
+        let expected_order = [
+            "Red",
+            "Green",
+            "Blue",
+            "White",
+            "Amber",
+            "UV",
+            "Warm_White",
+            "Cold_White",
+            "Cyan",
+            "Lime",
+            "Mint",
+            "Indigo",
+            "Violet",
+        ];
+        let mut last_pos = 0usize;
+        for name in expected_order {
+            let needle = format!("\"{}\":", name);
+            let pos = json.find(&needle).unwrap_or_else(|| panic!("missing {}", name));
+            assert!(
+                pos >= last_pos,
+                "Expected '{}' after previous key in {}",
+                name,
+                json
+            );
+            last_pos = pos;
+        }
+
+        // Case-insensitive match + store round-trip
+        let ci_preset = Preset::typed(
+            PresetKind::Color,
+            HashMap::from([
+                ("warm_white".to_string(), 10.0),
+                ("uv".to_string(), 20.0),
+                ("Red".to_string(), 30.0),
+            ]),
+        );
+        let pos_preset = Preset::typed(
+            PresetKind::Position,
+            HashMap::from([("Tilt".to_string(), 50.0), ("Pan".to_string(), 50.0)]),
+        );
+        let untyped = Preset::untyped(HashMap::from([
+            ("Dimmer".to_string(), 100.0),
+            ("Alpha".to_string(), 25.0),
+        ]));
+
+        let path = temp_path("ps8");
+        let mut store = PresetStore::new();
+        store.insert("CustomColor", ci_preset);
+        store.insert("Center", pos_preset);
+        store.insert("Mix", untyped);
+        store.save_to_file(path.to_str().unwrap());
+
+        let saved = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        let p_red = saved.find("\"Red\":").unwrap();
+        let p_uv = saved.find("\"uv\":").unwrap();
+        let p_ww = saved.find("\"warm_white\":").unwrap();
+        assert!(p_red < p_uv && p_uv < p_ww);
+
+        let p_pan = saved.find("\"Pan\":").unwrap();
+        let p_tilt = saved.find("\"Tilt\":").unwrap();
+        assert!(p_pan < p_tilt);
+
+        let v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert!(v["Mix"].get("kind").is_none());
     }
 }

@@ -83,23 +83,18 @@ impl Cue {
     }
 
     /// Re-parse `self.commands` into `self.parsed_commands`.
-    pub fn parse_raw_commands(&mut self) {
+    pub fn parse_raw_commands(&mut self, state: &ParserState) {
         let id = self.name.clone();
-        self.parse_raw_commands_with_id(&id);
+        self.parse_raw_commands_with_id(&id, state);
     }
 
-    pub fn parse_raw_commands_with_id(&mut self, cue_id: &str) {
+    pub fn parse_raw_commands_with_id(&mut self, cue_id: &str, context: &ParserState) {
         if !self.commands.is_empty() {
             self.parsed_commands.clear();
             let mut state = ParserState::default();
-            {
-                let global = crate::input::parser::PARSER_STATE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                state.saved_effects = global.saved_effects.clone();
-                state.default_time_unit = global.default_time_unit;
-                state.fixture_cells = global.fixture_cells.clone();
-            }
+            state.saved_effects = context.saved_effects.clone();
+            state.default_time_unit = context.default_time_unit;
+            state.fixture_cells = context.fixture_cells.clone();
             for raw in &self.commands {
                 let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
                 match parse_command(raw, &mut state, &mut dummy_resolver) {
@@ -130,12 +125,27 @@ impl CueStore {
         }
     }
 
-    pub fn load_from_file(path: &str) -> Self {
+    pub fn reparse_all(&mut self, state: &ParserState) {
+        for (id, cue) in self.cues.iter_mut() {
+            cue.parse_raw_commands_with_id(id, state);
+        }
+    }
+
+    pub fn from_json_str(contents: &str, state: &ParserState) -> Result<Self, String> {
+        let mut store = serde_json::from_str::<CueStore>(contents)
+            .map_err(|e| format!("Failed to parse cues JSON: {}", e))?;
+        store.reparse_all(state);
+        Ok(store)
+    }
+
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize cues store: {}", e))
+    }
+
+    pub fn load_from_file(path: &str, state: &ParserState) -> Self {
         if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(mut store) = serde_json::from_str::<CueStore>(&contents) {
-                for (id, cue) in store.cues.iter_mut() {
-                    cue.parse_raw_commands_with_id(id);
-                }
+            if let Ok(store) = Self::from_json_str(&contents, state) {
                 // No longer necessary to re-save to normalize legacy `raw_commands` field into `commands`
                 // store.save_to_file(path);
                 return store;
@@ -148,7 +158,7 @@ impl CueStore {
     }
 
     pub fn save_to_file(&self, path: &str) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        if let Ok(json) = self.to_json_string() {
             let _ = fs::write(path, json);
         }
     }

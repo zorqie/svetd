@@ -352,7 +352,7 @@ pub struct SetupView {
     pub heads: Vec<HeadView>,
     pub groups: Vec<GroupView>,
     pub cues: Vec<CueView>,
-    pub cue_lists: Vec<CueListView>,
+    pub cuelists: Vec<CueListView>,
     pub presets: PresetStore,
     pub executors: HashMap<String, Executor>,
     pub executor_pages: Vec<ExecutorPage>,
@@ -525,20 +525,20 @@ pub fn init_payload(
     fixtures: &HashMap<String, Arc<Fixture>>,
     state: EngineSnapshot,
 ) -> InitPayload {
-    let layout = show.layout.read().unwrap();
+    let layouts = show.layouts.read().unwrap();
     let groups = show.groups.read().unwrap();
     let cues = show.cues.read().unwrap();
-    let cue_lists = show.cue_lists.read().unwrap();
+    let cuelists = show.cuelists.read().unwrap();
     let presets = show.presets.read().unwrap();
     let executors = show.executors.read().unwrap();
 
-    let (heads, profiles) = heads_and_profiles(fixtures, &layout);
+    let (heads, profiles) = heads_and_profiles(fixtures, &layouts);
     InitPayload {
         setup: SetupView {
             heads,
             groups: group_views(&groups),
             cues: cue_views(&cues, &presets),
-            cue_lists: cue_list_views(&cue_lists),
+            cuelists: cue_list_views(&cuelists),
             presets: presets.clone(),
             executors: executors.executors.clone(),
             executor_pages: executors.pages.clone(),
@@ -920,7 +920,7 @@ mod tests {
             "Red",
             Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 100.0)])),
         );
-        show.cue_lists.write().unwrap().lists.insert(
+        show.cuelists.write().unwrap().lists.insert(
             "s1".into(),
             CueList {
                 name: "Seq1".into(),
@@ -954,11 +954,11 @@ mod tests {
 
         let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default());
         let j = serde_json::to_value(&payload).unwrap();
-        assert_eq!(j["setup"]["cue_lists"][0]["priority"], 75);
-        assert_eq!(j["setup"]["cue_lists"][0]["ease_in"], "1.5s");
-        assert_eq!(j["setup"]["cue_lists"][0]["ease_out"], "2.5s");
-        assert_eq!(j["setup"]["cue_lists"][0]["override_times"], true);
-        assert_eq!(j["setup"]["cue_lists"][0]["steps"][0]["override_times"], false);
+        assert_eq!(j["setup"]["cuelists"][0]["priority"], 75);
+        assert_eq!(j["setup"]["cuelists"][0]["ease_in"], "1.5s");
+        assert_eq!(j["setup"]["cuelists"][0]["ease_out"], "2.5s");
+        assert_eq!(j["setup"]["cuelists"][0]["override_times"], true);
+        assert_eq!(j["setup"]["cuelists"][0]["steps"][0]["override_times"], false);
         assert_eq!(j["setup"]["universes"], json!([0]));
         assert_eq!(j["setup"]["presets"]["Red"]["kind"], "Color");
         assert_eq!(j["setup"]["presets"]["Red"]["params"]["Red"], 100.0);
@@ -978,7 +978,7 @@ mod tests {
         let mut store = CueStore::new();
         let mut q10 = Cue::new("WithIncludes", vec![]);
         q10.commands = vec!["add q1/1s/2s/3s/4s".into(), "add q2/2b".into()];
-        q10.parse_raw_commands_with_id("q10");
+        q10.parse_raw_commands_with_id("q10", &ParserState::default());
         store.cues.insert("q10".into(), q10);
 
         let views = cue_views(&store, &presets);

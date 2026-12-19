@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use socketioxide::{SocketIo, extract::SocketRef};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,7 +15,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::engine::bus::EngineBus;
 use crate::engine::events::EngineEvent;
-use crate::engine::fixture::Fixture;
+use crate::engine::SharedFixtures;
 use crate::store::show::Show;
 
 #[derive(Deserialize)]
@@ -174,8 +174,9 @@ impl SocketSubscriptions {
 pub fn start_web_server(
     settings: crate::settings::WebSettings,
     show: Arc<Show>,
-    fixtures: Arc<HashMap<String, Arc<Fixture>>>,
+    fixtures: SharedFixtures,
     bus: EngineBus,
+    parser_state: crate::input::parser::SharedParserState,
 ) {
     thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -190,8 +191,9 @@ pub fn start_web_server(
 
             io.ns("/", async move |socket: SocketRef| {
                 let init_msg = {
+                    let current_fixtures = fixtures_ns.read().unwrap().clone();
                     let current_state = bus_ns.state.read().unwrap().clone();
-                    crate::input::display::init_payload(&show_ns, &fixtures_ns, current_state)
+                    crate::input::display::init_payload(&show_ns, &current_fixtures, current_state)
                 };
 
                 let _ = socket.emit("init", &init_msg);
@@ -240,8 +242,11 @@ pub fn start_web_server(
                 });
             });
 
-            // Broadcast lifecycle ("live") and programmer ("pgm") events
+            // Broadcast lifecycle ("live"), programmer ("pgm"), and reload ("init") events
             let io_events = io.clone();
+            let show_events = show.clone();
+            let fixtures_events = fixtures.clone();
+            let state_events = bus.state.clone();
             let mut event_rx = bus.events.subscribe();
             tokio::spawn(async move {
                 loop {
@@ -254,7 +259,7 @@ pub fn start_web_server(
                             }
                             EngineEvent::CueListState { id, state, step } => {
                                 let _ = io_events
-                                    .emit("live", &json!({ "kind": "cue_list", "id": id, "state": state, "step": step }))
+                                    .emit("live", &json!({ "kind": "cuelist", "id": id, "state": state, "step": step }))
                                     .await;
                             }
                             EngineEvent::StepState { list, index, cue, state } => {
@@ -266,6 +271,18 @@ pub fn start_web_server(
                                 let _ = io_events
                                     .emit("pgm", &json!({ "commands": commands, "rows": rows }))
                                     .await;
+                            }
+                            EngineEvent::ShowReloaded => {
+                                let init_msg = {
+                                    let current_fixtures = fixtures_events.read().unwrap().clone();
+                                    let current_state = state_events.read().unwrap().clone();
+                                    crate::input::display::init_payload(
+                                        &show_events,
+                                        &current_fixtures,
+                                        current_state,
+                                    )
+                                };
+                                let _ = io_events.emit("init", &init_msg).await;
                             }
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -339,13 +356,14 @@ pub fn start_web_server(
             });
 
             let cmd_tx = bus.commands.clone();
+            let parser_state_console = parser_state.clone();
             let app = Router::new()
                 .route(
                     "/console",
                     post(move |Json(payload): Json<ConsoleReq>| {
                         let cmd = payload.form.command;
 
-                        match crate::input::parser::parse_command_line(&cmd) {
+                        match crate::input::parser::parse_command_line(&cmd, &parser_state_console) {
                             Ok(Some(cmds)) => {
                                 let _ = cmd_tx.send(cmds);
                             }

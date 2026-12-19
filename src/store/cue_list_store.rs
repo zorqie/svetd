@@ -101,17 +101,23 @@ pub struct CueListStore {
 }
 
 impl CueListStore {
+    pub fn from_json_str(contents: &str) -> Result<Self, String> {
+        serde_json::from_str::<Self>(contents)
+            .map_err(|e| format!("Failed to parse cuelists JSON: {}", e))
+    }
+
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize cuelists store: {}", e))
+    }
+
     pub fn load_from_file(path: &str) -> Option<Self> {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(store) = serde_json::from_str::<Self>(&contents) {
-                return Some(store);
-            }
-        }
-        None
+        let contents = fs::read_to_string(path).ok()?;
+        Self::from_json_str(&contents).ok()
     }
 
     pub fn save_to_file(&self, path: &str) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        if let Ok(json) = self.to_json_string() {
             let _ = fs::write(path, json);
         }
     }
@@ -123,8 +129,8 @@ mod tests {
 
     #[test]
     fn cue_list_override_times_serde_roundtrip() {
-        let store = CueListStore::load_from_file("config/cue_lists.json")
-            .expect("config/cue_lists.json should deserialize");
+        let store = CueListStore::load_from_file("config/cuelists.json")
+            .expect("config/cuelists.json should deserialize");
         assert!(!store.lists["s1"].override_times);
         assert!(store.lists["s2"].override_times);
         assert_eq!(store.lists["s1"].priority, 50);

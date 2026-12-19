@@ -12,7 +12,7 @@ pub mod workspace;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -50,19 +50,23 @@ pub fn render_frame(
     }
 }
 
+pub type SharedFixtures = Arc<RwLock<Arc<HashMap<String, Arc<Fixture>>>>>;
+
 pub struct Engine {
     pub timing: Arc<RwLock<Timer>>,
     // pub params: Params,
-    pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
+    pub fixtures: SharedFixtures,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub show: Arc<Show>,
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
     pub settings: crate::settings::Settings,
+    pub playbacks: crate::param::playback::SharedPlaybacks,
+    pub parser_state: crate::input::parser::SharedParserState,
 }
 
-fn hydrate_fixtures(
+pub(crate) fn hydrate_fixtures(
     patch_store: &crate::engine::patch::PatchStore,
     profiles_dir: &str,
 ) -> HashMap<String, Arc<Fixture>> {
@@ -101,29 +105,95 @@ fn hydrate_fixtures(
     fixtures
 }
 
+pub(crate) fn build_effect_engine_and_ptrs(
+    fixtures: &HashMap<String, Arc<Fixture>>,
+    raw_channels: &[Arc<FloatParam>],
+    playbacks: &HashMap<String, Arc<crate::param::playback::Playback>>,
+) -> (EffectEngine, HashMap<usize, crate::engine::fx::ParamId>) {
+    let mut effect_engine = EffectEngine::new();
+    let mut ptr_to_param_id = HashMap::new();
+
+    for (fix_id, fix) in fixtures.iter() {
+        for (param_name, param) in &fix.parameters {
+            let name = format!("{}.{}", fix_id, param_name);
+            let pid = effect_engine.registry.register(
+                name,
+                param.clone(),
+                crate::engine::fx::ParamCategory::Fixture,
+            );
+            ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+        }
+        for cell_key in &fix.cell_order {
+            if let Some(cell) = fix.cells.get(cell_key) {
+                for (param_name, param) in &cell.parameters {
+                    let name = format!("{}.{}.{}", fix_id, cell_key, param_name);
+                    let pid = effect_engine.registry.register(
+                        name,
+                        param.clone(),
+                        crate::engine::fx::ParamCategory::Fixture,
+                    );
+                    ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
+                }
+            }
+        }
+    }
+
+    // Register raw channels
+    for (i, rc) in raw_channels.iter().enumerate() {
+        let name = format!("ch.{}", i + 1);
+        let pid = effect_engine.registry.register(
+            name,
+            rc.clone(),
+            crate::engine::fx::ParamCategory::Channel,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(rc) as usize, pid);
+    }
+
+    // Register Playbacks faders and values in ParamRegistry
+    for (pb_name, pb) in playbacks.iter() {
+        let fader_pid = effect_engine.registry.register(
+            pb_name.clone(),
+            pb.fader_param.clone(),
+            crate::engine::fx::ParamCategory::Input,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(&pb.fader_param) as usize, fader_pid);
+
+        let value_pid = effect_engine.registry.register(
+            format!("{}.value", pb_name),
+            pb.value_param.clone(),
+            crate::engine::fx::ParamCategory::Input,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(&pb.value_param) as usize, value_pid);
+    }
+
+    (effect_engine, ptr_to_param_id)
+}
+
 impl Engine {
     pub fn new(settings: crate::settings::Settings) -> Self {
-        {
-            let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-            state.default_time_unit = settings.default.time_unit;
-        }
-        let show = Arc::new(Show::load_from_settings(&settings.store));
+        let show = Arc::new(Show::load_from_settings(
+            &settings.store,
+            settings.default.time_unit,
+        ));
 
         let fixtures = {
             let patch_store = show.patch.read().unwrap();
-            hydrate_fixtures(&patch_store, &settings.store.profiles_dir)
+            Arc::new(hydrate_fixtures(&patch_store, &settings.store.profiles_dir))
         };
 
-        {
-            crate::input::parser::PARSER_STATE
-                .lock()
-                .unwrap()
-                .set_fixture_cells(&fixtures);
-            let mut cues = show.cues.write().unwrap();
-            for (id, cue) in &mut cues.cues {
-                cue.parse_raw_commands_with_id(id);
-            }
-        }
+        let parser_state = {
+            let mut state = crate::input::parser::ParserState {
+                saved_effects: show.effects.read().unwrap().parsed_specs(),
+                cue_store: Some(show.cues.clone()),
+                group_store: Some(show.groups.clone()),
+                default_time_unit: settings.default.time_unit,
+                fixtures: Some(fixtures.clone()),
+                ..Default::default()
+            };
+            state.set_fixture_cells(&fixtures);
+            show.cues.write().unwrap().reparse_all(&state);
+            Arc::new(Mutex::new(state))
+        };
 
         let mut raw_channels = Vec::with_capacity(512);
         for _ in 0..512 {
@@ -131,105 +201,34 @@ impl Engine {
         }
 
         // Hydrate playbacks configuration
-        {
+        let playbacks = {
             let playback_store_data = show.playbacks.read().unwrap();
-            let mut playbacks_lock = crate::param::playback::PLAYBACKS.write().unwrap();
-            for (name, config) in &playback_store_data.playbacks {
-                playbacks_lock.insert(
-                    name.clone(),
-                    Arc::new(crate::param::playback::Playback::new(
-                        name.clone(),
-                        config.cue_list.clone(),
-                        config.min,
-                        config.max,
-                        config.priority,
-                        config.at_min.clone(),
-                        config.above_min.clone(),
-                        config.at_max.clone(),
-                        config.below_max.clone(),
-                    )),
-                );
-            }
-        }
+            Arc::new(RwLock::new(crate::param::playback::hydrate_playbacks(
+                &playback_store_data,
+            )))
+        };
 
-        // Build the unified EffectEngine and register all fixture params
-        let mut effect_engine = EffectEngine::new();
-        let mut ptr_to_param_id = HashMap::new();
-
-        for (fix_id, fix) in &fixtures {
-            for (param_name, param) in &fix.parameters {
-                let name = format!("{}.{}", fix_id, param_name);
-                let pid = effect_engine.registry.register(
-                    name,
-                    param.clone(),
-                    crate::engine::fx::ParamCategory::Fixture,
-                );
-                ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
-            }
-            for cell_key in &fix.cell_order {
-                if let Some(cell) = fix.cells.get(cell_key) {
-                    for (param_name, param) in &cell.parameters {
-                        let name = format!("{}.{}.{}", fix_id, cell_key, param_name);
-                        let pid = effect_engine.registry.register(
-                            name,
-                            param.clone(),
-                            crate::engine::fx::ParamCategory::Fixture,
-                        );
-                        ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
-                    }
-                }
-            }
-        }
-
-        // Register raw channels
-        for (i, rc) in raw_channels.iter().enumerate() {
-            let name = format!("ch.{}", i + 1);
-            let pid = effect_engine.registry.register(
-                name,
-                rc.clone(),
-                crate::engine::fx::ParamCategory::Channel,
-            );
-            ptr_to_param_id.insert(Arc::as_ptr(rc) as usize, pid);
-        }
-
-        // Register Playbacks faders and values in ParamRegistry
-        {
-            let playbacks_lock = crate::param::playback::PLAYBACKS.read().unwrap();
-            for (pb_name, pb) in playbacks_lock.iter() {
-                let fader_pid = effect_engine.registry.register(
-                    pb_name.clone(),
-                    pb.fader_param.clone(),
-                    crate::engine::fx::ParamCategory::Input,
-                );
-                ptr_to_param_id.insert(Arc::as_ptr(&pb.fader_param) as usize, fader_pid);
-
-                let value_pid = effect_engine.registry.register(
-                    format!("{}.value", pb_name),
-                    pb.value_param.clone(),
-                    crate::engine::fx::ParamCategory::Input,
-                );
-                ptr_to_param_id.insert(Arc::as_ptr(&pb.value_param) as usize, value_pid);
-            }
-        }
+        // Build the unified EffectEngine and register all fixture params, raw channels, and playbacks
+        let (effect_engine, ptr_to_param_id) = {
+            let playbacks_lock = playbacks.read().unwrap();
+            build_effect_engine_and_ptrs(&fixtures, &raw_channels, &playbacks_lock)
+        };
 
         Self {
             timing: Arc::new(RwLock::new(Timer::default())),
             // params: Params::new(), 
-            fixtures: Arc::new(fixtures),
+            fixtures: Arc::new(RwLock::new(fixtures)),
             effect_engine: Arc::new(RwLock::new(effect_engine)),
             show,
             raw_channels: Arc::new(raw_channels),
             ptr_to_param_id: Arc::new(ptr_to_param_id),
             settings,
+            playbacks,
+            parser_state,
         }
     }
 
     pub fn start(&self) {
-        {
-            let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-            state.cue_store = Some(self.show.cues.clone());
-            state.group_store = Some(self.show.groups.clone());
-        }
         let (bus, mut receivers) = crate::engine::bus::EngineBus::new();
 
         let a = ArtNetSender::new(
@@ -256,9 +255,10 @@ impl Engine {
 
                 let mut local_buf = [0u8; 512];
                 {
+                    let current_fixtures = fixtures.read().unwrap().clone();
                     let mut ee = effect_engine_render.write().unwrap();
                     ee.tick(beat_progression, tempo);
-                    render_frame(&fixtures, &raw_channels, &mut local_buf);
+                    render_frame(&current_fixtures, &raw_channels, &mut local_buf);
                 }
                 {
                     let mut writable_data = data_clone.write().unwrap();
@@ -268,12 +268,13 @@ impl Engine {
             }
         });
 
-        crate::input::cli::start_cli_thread(bus.commands.clone());
+        crate::input::cli::start_cli_thread(bus.commands.clone(), self.parser_state.clone());
         crate::input::web::start_web_server(
             self.settings.web.clone(),
             self.show.clone(),
             self.fixtures.clone(),
             bus.clone(),
+            self.parser_state.clone(),
         );
 
         crate::input::osc::start_osc_thread(self.settings.osc.clone(), bus.clone());
@@ -281,6 +282,7 @@ impl Engine {
         let sys_tx_input = bus.commands.clone();
         let sync_tx_input = bus.sync.clone();
         let show_input = self.show.clone();
+        let playbacks_input = self.playbacks.clone();
 
         thread::spawn(move || {
             let route_playback =
@@ -324,7 +326,7 @@ impl Engine {
                         source: _,
                     } => {
                         if target.starts_with("PB") {
-                            let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                            let playbacks = playbacks_input.read().unwrap();
                             if let Some(pb) = playbacks.get(&target) {
                                 let scaled_level = value * 255.0;
                                 if let Some(play_cmd) = pb.set_level(scaled_level) {
@@ -347,7 +349,7 @@ impl Engine {
                         source: _,
                     } => {
                         if target.starts_with("PB") {
-                            let playbacks = crate::param::playback::PLAYBACKS.read().unwrap();
+                            let playbacks = playbacks_input.read().unwrap();
                             if let Some(pb) = playbacks.get(&target) {
                                 if let Some(play_cmd) = pb.handle_flash(pressed) {
                                     let sys_cmds =
@@ -391,6 +393,9 @@ impl Engine {
             self.settings.default.easing,
             self.settings.default.programmer_priority,
             self.settings.default.blind_priority,
+            self.playbacks.clone(),
+            self.parser_state.clone(),
+            self.settings.store.profiles_dir.clone(),
         );
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
 

@@ -56,6 +56,7 @@ pub enum EngineEvent {
         commands: Vec<String>,
         rows: Vec<CommandRow>,
     },
+    ShowReloaded,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -80,7 +81,7 @@ pub struct CueListSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct EngineSnapshot {
     pub cues: BTreeMap<String, LifecycleState>,
-    pub cue_lists: BTreeMap<String, CueListSnapshot>,
+    pub cuelists: BTreeMap<String, CueListSnapshot>,
     pub pgm: ProgrammerSnapshot,
 }
 
@@ -380,8 +381,14 @@ impl LifecycleTracker {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.cue_states.clear();
+        self.list_states.clear();
+        self.pgm = ProgrammerSnapshot::default();
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
-        let mut cue_lists = BTreeMap::new();
+        let mut cuelists = BTreeMap::new();
         for (id, list) in &self.list_states {
             let mut steps = BTreeMap::new();
             for (&idx, s) in &list.steps {
@@ -393,7 +400,7 @@ impl LifecycleTracker {
                     },
                 );
             }
-            cue_lists.insert(
+            cuelists.insert(
                 id.clone(),
                 CueListSnapshot {
                     state: list.state,
@@ -404,7 +411,7 @@ impl LifecycleTracker {
         }
         EngineSnapshot {
             cues: self.cue_states.clone(),
-            cue_lists,
+            cuelists,
             pgm: self.pgm.clone(),
         }
     }

@@ -62,6 +62,8 @@ pub struct CommandProcessor {
     pub blind: ProgrammerWorkspace,
     pub playback_manager: PlaybackManager,
     pub fixtures: Arc<HashMap<String, Arc<Fixture>>>,
+    shared_fixtures: crate::engine::SharedFixtures,
+    profiles_dir: String,
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     pub ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
     timed_effects: Vec<TimedEffectEntry>,
@@ -73,6 +75,8 @@ pub struct CommandProcessor {
     pub default_easing: Easing,
     pub programmer_priority: u8,
     pub blind_priority: u8,
+    pub playbacks: crate::param::playback::SharedPlaybacks,
+    pub parser_state: crate::input::parser::SharedParserState,
     lifecycle: LifecycleTracker,
     event_tx: Option<tokio::sync::broadcast::Sender<EngineEvent>>,
     state_snapshot: Arc<RwLock<EngineSnapshot>>,
@@ -140,17 +144,11 @@ impl ResolvedFixtureTarget {
 }
 
 impl CommandProcessor {
-    pub fn new(
-        fixtures: Arc<HashMap<String, Arc<Fixture>>>,
-        raw_channels: Arc<Vec<Arc<FloatParam>>>,
-        ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
-        effect_engine: Arc<RwLock<EffectEngine>>,
-        show: Arc<Show>,
-        timing: Option<Arc<RwLock<Timer>>>,
-        default_easing: Easing,
-        programmer_priority: u8,
-        blind_priority: u8,
-    ) -> Self {
+    fn seed_live_workspace(
+        fixtures: &HashMap<String, Arc<Fixture>>,
+        raw_channels: &[Arc<FloatParam>],
+        ptr_to_param_id: &HashMap<usize, ParamId>,
+    ) -> LiveWorkspace {
         let mut live_workspace = LiveWorkspace::new();
 
         // Seed all fixture parameters in LiveWorkspace with Origin::Default (priority 0)
@@ -190,7 +188,27 @@ impl CommandProcessor {
             }
         }
 
-        let playback_manager = PlaybackManager::new(show.cue_lists.clone());
+        live_workspace
+    }
+
+    pub fn new(
+        shared_fixtures: crate::engine::SharedFixtures,
+        raw_channels: Arc<Vec<Arc<FloatParam>>>,
+        ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
+        effect_engine: Arc<RwLock<EffectEngine>>,
+        show: Arc<Show>,
+        timing: Option<Arc<RwLock<Timer>>>,
+        default_easing: Easing,
+        programmer_priority: u8,
+        blind_priority: u8,
+        playbacks: crate::param::playback::SharedPlaybacks,
+        parser_state: crate::input::parser::SharedParserState,
+        profiles_dir: String,
+    ) -> Self {
+        let fixtures = shared_fixtures.read().unwrap().clone();
+        let live_workspace = Self::seed_live_workspace(&fixtures, &raw_channels, &ptr_to_param_id);
+
+        let playback_manager = PlaybackManager::new(show.cuelists.clone());
 
         Self {
             live_workspace,
@@ -198,6 +216,8 @@ impl CommandProcessor {
             blind: ProgrammerWorkspace::new(),
             playback_manager,
             fixtures,
+            shared_fixtures,
+            profiles_dir,
             raw_channels,
             ptr_to_param_id,
             timed_effects: Vec::new(),
@@ -208,6 +228,8 @@ impl CommandProcessor {
             default_easing,
             programmer_priority,
             blind_priority,
+            playbacks,
+            parser_state,
             lifecycle: LifecycleTracker::default(),
             event_tx: None,
             state_snapshot: Arc::new(RwLock::new(EngineSnapshot::default())),
@@ -222,6 +244,144 @@ impl CommandProcessor {
         *snapshot.write().unwrap() = self.lifecycle.snapshot();
         self.event_tx = Some(tx);
         self.state_snapshot = snapshot;
+    }
+
+    pub fn is_live_empty(&self) -> bool {
+        self.live_workspace.is_empty()
+            && self.playback_manager.is_empty()
+            && self.timed_effects.is_empty()
+            && self.active_executors.is_empty()
+    }
+
+    pub fn reload(
+        &mut self,
+        target: crate::store::show::LoadTarget,
+        path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        use crate::store::show::{LoadTarget, LoadedStore, ShowData};
+
+        if !self.is_live_empty() {
+            let msg = "Refusing load: Live is not empty".to_string();
+            log::warn!("{}", msg);
+            return Err(msg);
+        }
+
+        let (default_time_unit, parse_ctx) = {
+            let st = self.parser_state.lock().unwrap();
+            let ctx = crate::input::parser::ParserState {
+                saved_effects: st.saved_effects.clone(),
+                default_time_unit: st.default_time_unit,
+                fixture_cells: st.fixture_cells.clone(),
+                ..Default::default()
+            };
+            (st.default_time_unit, ctx)
+        };
+
+        match target {
+            LoadTarget::Show => {
+                let data = match ShowData::load_show(path, self.show.paths(), default_time_unit) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        log::warn!("Load show failed: {}", e);
+                        return Err(e);
+                    }
+                };
+                *self.show.patch.write().unwrap() = data.patch;
+                *self.show.effects.write().unwrap() = data.effects;
+                *self.show.cues.write().unwrap() = data.cues;
+                *self.show.cuelists.write().unwrap() = data.cuelists;
+                *self.show.presets.write().unwrap() = data.presets;
+                *self.show.groups.write().unwrap() = data.groups;
+                *self.show.layouts.write().unwrap() = data.layouts;
+                *self.show.playbacks.write().unwrap() = data.playbacks;
+                *self.show.executors.write().unwrap() = data.executors;
+            }
+            LoadTarget::Store(kind) => {
+                let loaded =
+                    match LoadedStore::load_store(kind, path, self.show.paths(), &parse_ctx) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log::warn!("Load {:?} failed: {}", kind, e);
+                            return Err(e);
+                        }
+                    };
+                match loaded {
+                    LoadedStore::Patch(s) => *self.show.patch.write().unwrap() = s,
+                    LoadedStore::Effects(s) => *self.show.effects.write().unwrap() = s,
+                    LoadedStore::Cues(s) => *self.show.cues.write().unwrap() = s,
+                    LoadedStore::CueLists(s) => *self.show.cuelists.write().unwrap() = s,
+                    LoadedStore::Presets(s) => *self.show.presets.write().unwrap() = s,
+                    LoadedStore::Groups(s) => *self.show.groups.write().unwrap() = s,
+                    LoadedStore::Layouts(s) => *self.show.layouts.write().unwrap() = s,
+                    LoadedStore::Playbacks(s) => *self.show.playbacks.write().unwrap() = s,
+                    LoadedStore::Executors(s) => *self.show.executors.write().unwrap() = s,
+                }
+            }
+        }
+
+        self.rehydrate_runtime();
+        Ok(())
+    }
+
+    fn rehydrate_runtime(&mut self) {
+        self.programmer.clear();
+        self.blind.clear();
+        self.playback_manager.clear();
+        self.timed_effects.clear();
+        self.active_executors.clear();
+
+        for rc in self.raw_channels.iter() {
+            rc.store_without_timestamp(0.0);
+            rc.clear_timestamp();
+            rc.clear_fx();
+        }
+
+        let new_fixtures = {
+            let patch = self.show.patch.read().unwrap();
+            Arc::new(crate::engine::hydrate_fixtures(&patch, &self.profiles_dir))
+        };
+        self.fixtures = new_fixtures.clone();
+        *self.shared_fixtures.write().unwrap() = new_fixtures.clone();
+
+        let new_playbacks = {
+            let pb_store = self.show.playbacks.read().unwrap();
+            crate::param::playback::hydrate_playbacks(&pb_store)
+        };
+        let (new_ee, new_ptrs) = crate::engine::build_effect_engine_and_ptrs(
+            &new_fixtures,
+            &self.raw_channels,
+            &new_playbacks,
+        );
+        *self.playbacks.write().unwrap() = new_playbacks;
+        *self.effect_engine.write().unwrap() = new_ee;
+        self.ptr_to_param_id = Arc::new(new_ptrs);
+
+        self.live_workspace =
+            Self::seed_live_workspace(&self.fixtures, &self.raw_channels, &self.ptr_to_param_id);
+
+        let saved_effects = self.show.effects.read().unwrap().parsed_specs();
+        {
+            let mut st = self.parser_state.lock().unwrap();
+            st.last_target = None;
+            st.saved_effects = saved_effects;
+            st.cue_store = Some(self.show.cues.clone());
+            st.group_store = Some(self.show.groups.clone());
+            st.set_fixture_cells(&self.fixtures);
+            st.fixtures = Some(self.fixtures.clone());
+            self.show.cues.write().unwrap().reparse_all(&st);
+        }
+
+        let had_pgm = !self.lifecycle.snapshot().pgm.commands.is_empty();
+        self.lifecycle.reset();
+        let mut events = Vec::new();
+        if had_pgm {
+            events.push(EngineEvent::ProgrammerChanged {
+                commands: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+        events.push(EngineEvent::ShowReloaded);
+        self.emit_events(events);
     }
 
     #[cfg(test)]
@@ -1133,6 +1293,12 @@ impl CommandProcessor {
                         ExecAction::None => {}
                     }
                 }
+                SystemCommand::LoadStore { target, path } => {
+                    let path_ref = path.as_deref().map(std::path::Path::new);
+                    if let Err(e) = self.reload(target, path_ref) {
+                        log::warn!("LoadStore failed: {}", e);
+                    }
+                }
             }
             self.reconcile_lifecycle();
             if pgm_touched {
@@ -1294,7 +1460,7 @@ impl CommandProcessor {
 
     fn parse_executor_cmd(&self, cmd_str: &str) -> Vec<SystemCommand> {
         let (saved_effects, default_time_unit) = {
-            let st = crate::input::parser::PARSER_STATE.lock().unwrap();
+            let st = self.parser_state.lock().unwrap();
             (st.saved_effects.clone(), st.default_time_unit)
         };
         let mut local_state = crate::input::parser::ParserState {
@@ -1770,7 +1936,7 @@ impl CommandProcessor {
         {
             return cfg.priority;
         }
-        crate::param::playback::PLAYBACKS
+        self.playbacks
             .read()
             .unwrap()
             .get(playback_name)
@@ -3264,15 +3430,12 @@ mod tests {
     use super::*;
     use crate::engine::fx::ParamCategory;
     use crate::engine::profile::{OflChannel, OflMode, OflProfile};
-    use crate::input::parser::parse_command_line;
+    use crate::input::parser::{parse_command_line, ParserState};
     use crate::store::cue_list_store::{CueList, CueListStep, CueListStepConfig};
     use crate::store::group_store::Group;
     use crate::store::preset_store::{Preset, PresetKind};
     use std::sync::Mutex;
     use std::time::Duration;
-
-    /// Serializes accesses to global `PARSER_STATE` across parallel unit test threads.
-    static TEST_PARSER_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestRig {
         proc: CommandProcessor,
@@ -3461,8 +3624,14 @@ mod tests {
                 );
             }
 
+            let playbacks = Arc::new(RwLock::new(crate::param::playback::default_playbacks()));
+            let parser_state = Arc::new(Mutex::new(ParserState {
+                cue_store: Some(show.cues.clone()),
+                group_store: Some(show.groups.clone()),
+                ..Default::default()
+            }));
             let proc = CommandProcessor::new(
-                fixtures,
+                Arc::new(RwLock::new(fixtures)),
                 raw_channels,
                 ptr_to_param_id,
                 effect_engine,
@@ -3471,6 +3640,9 @@ mod tests {
                 Easing::Linear,
                 255,
                 255,
+                playbacks,
+                parser_state,
+                "profiles".to_string(),
             );
 
             Self {
@@ -3483,17 +3655,9 @@ mod tests {
         }
 
         fn exec(&mut self, line: &str) {
-            let cmds = {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    state.cue_store = Some(self.proc.show.cues.clone());
-                    state.group_store = Some(self.proc.show.groups.clone());
-                }
-                parse_command_line(line)
-                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
-                    .unwrap_or_default()
-            };
+            let cmds = parse_command_line(line, &self.proc.parser_state)
+                .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                .unwrap_or_default();
             self.proc.handle(cmds, self.now, self.beat, self.bpm);
         }
 
@@ -3569,13 +3733,8 @@ mod tests {
 
         fn add_cue(&mut self, id: &str, mut cue: Cue) {
             {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    state.cue_store = Some(self.proc.show.cues.clone());
-                    state.group_store = Some(self.proc.show.groups.clone());
-                }
-                cue.parse_raw_commands_with_id(id);
+                let state = self.proc.parser_state.lock().unwrap();
+                cue.parse_raw_commands_with_id(id, &state);
             }
             self.proc
                 .show
@@ -3833,7 +3992,7 @@ mod tests {
         rig.add_cue("qy", qy);
 
         // S1: release_on_advance = true, step 1 out=2s, step 2 in=1s
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s1".to_string(),
             CueList {
                 name: "S1".to_string(),
@@ -3889,7 +4048,7 @@ mod tests {
         // S2: release_on_advance = false (tracking mode) -> ch 2 stays at 100 when advancing to step 2
         rig.proc
             .show
-            .cue_lists
+            .cuelists
             .write()
             .unwrap()
             .lists
@@ -3906,7 +4065,7 @@ mod tests {
         // S7: prev s1 from step 2 reactivates step 1 and releases step 2's untouched params
         rig.proc
             .show
-            .cue_lists
+            .cuelists
             .write()
             .unwrap()
             .lists
@@ -3937,7 +4096,7 @@ mod tests {
         rig.add_cue("q2", q2);
 
         // S4 & S6: step 1 has hold: 4b (at 120 BPM = 2s), loop_list: false
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s_auto".to_string(),
             CueList {
                 name: "Auto".to_string(),
@@ -4043,7 +4202,7 @@ mod tests {
         }"#;
         let mut parsed: Cue = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.commands, vec!["1@100/2s".to_string()]);
-        parsed.parse_raw_commands();
+        parsed.parse_raw_commands(&ParserState::default());
         assert_eq!(parsed.parsed_commands.len(), 1);
     }
 
@@ -4212,7 +4371,7 @@ mod tests {
             let mut q = Cue::new("qa3", vec![]);
             q.commands = vec!["f1@200//0//2s".into()];
             rig.add_cue("qa3", q);
-            rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            rig.proc.show.cuelists.write().unwrap().lists.insert(
                 "s_a3".to_string(),
                 CueList {
                     name: "S_A3".to_string(),
@@ -4350,7 +4509,7 @@ mod tests {
             let mut q2 = Cue::new("q2", vec![]);
             q2.commands = vec!["f2@red".into(), "f2@full".into()];
             rig.add_cue("q2", q2);
-            rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            rig.proc.show.cuelists.write().unwrap().lists.insert(
                 "s4".to_string(),
                 CueList {
                     name: "S4".to_string(),
@@ -4430,7 +4589,7 @@ mod tests {
         qc.override_times = false;
         qc.commands = vec!["1@100".into(), "2@100/1s".into()];
         rig1.add_cue("qc", qc);
-        rig1.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig1.proc.show.cuelists.write().unwrap().lists.insert(
             "s_a6".into(),
             CueList {
                 name: "s_a6".into(),
@@ -4458,7 +4617,7 @@ mod tests {
         // Case 2: same with step override_times=true -> both 5s
         rig1.exec("stop s_a6");
         rig1.step_to(2.0);
-        rig1.proc.show.cue_lists.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
+        rig1.proc.show.cuelists.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
             CueListStepConfig::Detailed(CueListStep {
                 ease_in: Some(EffectDuration::seconds(5.0)),
                 length: None,
@@ -4480,7 +4639,7 @@ mod tests {
         qc3.override_times = false;
         qc3.commands = vec!["1@100".into()];
         rig3.add_cue("qc3", qc3);
-        rig3.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig3.proc.show.cuelists.write().unwrap().lists.insert(
             "s3".into(),
             CueList {
                 name: "s3".into(),
@@ -4517,7 +4676,7 @@ mod tests {
         qc4.override_times = false;
         qc4.commands = vec!["1@100/1s".into()];
         rig4.add_cue("qc4", qc4);
-        rig4.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig4.proc.show.cuelists.write().unwrap().lists.insert(
             "s4".into(),
             CueList {
                 name: "s4".into(),
@@ -4550,7 +4709,7 @@ mod tests {
         qc5.override_times = false;
         qc5.commands = vec!["1@100".into()];
         rig5.add_cue("qc5", qc5);
-        rig5.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig5.proc.show.cuelists.write().unwrap().lists.insert(
             "s5".into(),
             CueList {
                 name: "s5".into(),
@@ -4572,7 +4731,7 @@ mod tests {
         rig5.exec("go s5/5s");
         rig5.step_to(2.5);
         assert!((rig5.ch(1) - 50.0).abs() < 2.0);
-        let stored_step = &rig5.proc.show.cue_lists.read().unwrap().lists["s5"].cues[0];
+        let stored_step = &rig5.proc.show.cuelists.read().unwrap().lists["s5"].cues[0];
         assert_eq!(stored_step.timing_spec().ease_in, Some(EffectDuration::seconds(1.0)));
     }
 
@@ -4597,7 +4756,7 @@ mod tests {
         q2.commands = vec!["f1@100".into()];
         rig.add_cue("q2", q2);
 
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s_a7".into(),
             CueList {
                 name: "S_A7".into(),
@@ -4794,7 +4953,7 @@ mod tests {
         q2.commands = vec!["2@100".into()];
         rig.add_cue("q2", q2);
 
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s_sec".into(),
             CueList {
                 name: "s_sec".into(),
@@ -4841,7 +5000,7 @@ mod tests {
         let mut qb = Cue::new("qb", vec![]);
         qb.commands = vec!["2@100".into()];
         rig_b.add_cue("qb", qb);
-        rig_b.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_b.proc.show.cuelists.write().unwrap().lists.insert(
             "s_beat".into(),
             CueList {
                 name: "s_beat".into(),
@@ -5003,7 +5162,7 @@ mod tests {
             let mut s2c = Cue::new("s2c", vec![]);
             s2c.commands = vec!["2@50".into()];
             r.add_cue("s2c", s2c);
-            r.proc.show.cue_lists.write().unwrap().lists.insert(
+            r.proc.show.cuelists.write().unwrap().lists.insert(
                 "sn5".into(),
                 CueList {
                     name: "sn5".into(),
@@ -5079,7 +5238,7 @@ mod tests {
             "not_a_valid_command_$$$".into(),
             "2@50".into(),
         ];
-        cue.parse_raw_commands_with_id("qa15");
+        cue.parse_raw_commands_with_id("qa15", &ParserState::default());
         assert_eq!(cue.parsed_commands.len(), 2);
     }
 
@@ -5181,18 +5340,11 @@ mod tests {
             other => panic!("Expected Effect command, got {:?}", other),
         };
         let fx_name = "_test_fx_l1";
-        let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut st = crate::input::parser::PARSER_STATE.lock().unwrap();
-            st.saved_effects.insert(fx_name.to_string(), spec);
-        }
+        let mut st = ParserState::default();
+        st.saved_effects.insert(fx_name.to_string(), spec);
         let mut cue = Cue::new("ql1", vec![]);
         cue.commands = vec![format!("f1@{}", fx_name)];
-        cue.parse_raw_commands_with_id("ql1");
-        {
-            let mut st = crate::input::parser::PARSER_STATE.lock().unwrap();
-            st.saved_effects.remove(fx_name);
-        }
+        cue.parse_raw_commands_with_id("ql1", &st);
         assert_eq!(cue.parsed_commands.len(), 1);
         assert!(matches!(
             cue.parsed_commands[0].cmd,
@@ -5257,7 +5409,7 @@ mod tests {
             let mut b = Cue::new("kb", vec![]);
             b.commands = vec!["2@50".into()];
             r.add_cue("kb", b);
-            r.proc.show.cue_lists.write().unwrap().lists.insert(
+            r.proc.show.cuelists.write().unwrap().lists.insert(
                 "sk4".into(),
                 CueList {
                     name: "sk4".into(),
@@ -5425,7 +5577,7 @@ mod tests {
             let mut q302 = Cue::new("List test step 2", vec![]);
             q302.commands = vec!["f2@red".into(), "f2@full".into()];
             rig.add_cue("q302", q302);
-            rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            rig.proc.show.cuelists.write().unwrap().lists.insert(
                 "s3".into(),
                 CueList {
                     name: "Step test".into(),
@@ -5885,7 +6037,7 @@ mod tests {
         let mut q_pb = Cue::new("q_pb", vec![]);
         q_pb.commands = vec!["f1@white".into(), "f1@200".into()];
         rig7.add_cue("q_pb", q_pb);
-        rig7.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig7.proc.show.cuelists.write().unwrap().lists.insert(
             "s_b025".into(),
             CueList {
                 name: "S_B025".into(),
@@ -6169,7 +6321,7 @@ mod tests {
         q2.commands = vec!["2@255".into()];
         rig.add_cue("q2", q2);
 
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s_rel".into(),
             CueList {
                 name: "Release".into(),
@@ -6316,7 +6468,7 @@ mod tests {
                 },
             ]
         );
-        assert!(rig.proc.state_snapshot().read().unwrap().cue_lists.is_empty());
+        assert!(rig.proc.state_snapshot().read().unwrap().cuelists.is_empty());
 
         // Case 2: release_on_advance = false (tracking) — reality-based: untouched step 0 remains Active
         let mut rig_tr = TestRig::new();
@@ -6329,7 +6481,7 @@ mod tests {
         q_b.commands = vec!["2@255".into()];
         rig_tr.add_cue("q_b", q_b);
 
-        rig_tr.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_tr.proc.show.cuelists.write().unwrap().lists.insert(
             "s_tr".into(),
             CueList {
                 name: "Track".into(),
@@ -6402,7 +6554,7 @@ mod tests {
         let mut q1 = Cue::new("q1", vec![]);
         q1.commands = vec!["1@255".into()];
         rig.add_cue("q1", q1);
-        rig.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
             "s1".into(),
             CueList {
                 name: "S1".into(),
@@ -6689,7 +6841,7 @@ mod tests {
             q_list.commands = vec!["1@100".into()];
             rig.add_cue("q_list", q_list);
 
-            rig.proc.show.cue_lists.write().unwrap().lists.insert(
+            rig.proc.show.cuelists.write().unwrap().lists.insert(
                 "s_prio".into(),
                 CueList {
                     name: "PrioList".into(),
@@ -6851,7 +7003,7 @@ mod tests {
         qc_d2.commands = vec!["2@100".into()];
         rig_d.add_cue("qc_d2", qc_d2);
 
-        rig_d.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_d.proc.show.cuelists.write().unwrap().lists.insert(
             "s_ov".into(),
             CueList {
                 name: "OV".into(),
@@ -6899,7 +7051,7 @@ mod tests {
         let mut qm = Cue::new("qm", vec![]);
         qm.commands = vec!["f1@fx(cycle,0,255,1s)".into(), "f2@red".into(), "f2@200".into()];
         rig_m.add_cue("qm", qm);
-        rig_m.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_m.proc.show.cuelists.write().unwrap().lists.insert(
             "s_m".into(),
             CueList {
                 name: "Mastered".into(),
@@ -6965,7 +7117,7 @@ mod tests {
         let mut qp1 = Cue::new("qp1", vec![]);
         qp1.commands = vec!["f2@red".into(), "f2@full".into()];
         rig_p.add_cue("qp1", qp1);
-        rig_p.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_p.proc.show.cuelists.write().unwrap().lists.insert(
             "s_p".into(),
             CueList {
                 name: "PauseTest".into(),
@@ -7387,7 +7539,7 @@ mod tests {
         q_comp.priority = 70;
         q_comp.commands = vec!["f1@blue".into(), "f1@full".into()];
         rig_s.add_cue("q_comp", q_comp);
-        rig_s.proc.show.cue_lists.write().unwrap().lists.insert(
+        rig_s.proc.show.cuelists.write().unwrap().lists.insert(
             "s_exec".into(),
             CueList {
                 name: "ExecSeq".into(),
@@ -7703,7 +7855,7 @@ mod tests {
         let saved = rig_blind.proc.show.cues.read().unwrap().cues["q_norm"].clone();
         let mut reloaded = Cue::new("NormReloaded", vec![]);
         reloaded.commands = saved.commands.clone();
-        reloaded.parse_raw_commands();
+        reloaded.parse_raw_commands(&ParserState::default());
         assert_eq!(reloaded.parsed_commands, saved.parsed_commands);
     }
 
@@ -7711,7 +7863,7 @@ mod tests {
     fn test_b030_drop_persisted_exclude_cue() {
         let mut q101 = Cue::new("test2", vec![]);
         q101.commands = vec!["add q11".into(), "add q12".into(), "sub q11".into()];
-        q101.parse_raw_commands_with_id("q101");
+        q101.parse_raw_commands_with_id("q101", &ParserState::default());
         assert_eq!(
             q101.parsed_commands,
             vec![
@@ -7926,8 +8078,10 @@ mod tests {
             );
         }
 
+        let playbacks = Arc::new(RwLock::new(crate::param::playback::default_playbacks()));
+        let parser_state = Arc::new(Mutex::new(ParserState::default()));
         let mut proc = CommandProcessor::new(
-            Arc::new(fixtures),
+            Arc::new(RwLock::new(Arc::new(fixtures))),
             Arc::new(raw_channels),
             Arc::new(ptr_to_param_id),
             Arc::new(RwLock::new(ee)),
@@ -7936,6 +8090,9 @@ mod tests {
             Easing::Linear,
             255,
             255,
+            playbacks,
+            parser_state,
+            "profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -7944,10 +8101,9 @@ mod tests {
         let bpm = 120.0_f32;
 
         let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
-            let cmds = {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                parse_command_line(line).unwrap().unwrap_or_default()
-            };
+            let cmds = parse_command_line(line, &proc.parser_state)
+                .unwrap()
+                .unwrap_or_default();
             proc.handle(cmds, now, beat, bpm);
         };
         let step_to = |proc: &mut CommandProcessor,
@@ -8101,8 +8257,15 @@ mod tests {
             );
         }
 
+        let fixtures = Arc::new(fixtures);
+        let playbacks = Arc::new(RwLock::new(crate::param::playback::default_playbacks()));
+        let parser_state = {
+            let mut st = ParserState::default();
+            st.set_fixture_cells(&fixtures);
+            Arc::new(Mutex::new(st))
+        };
         let mut proc = CommandProcessor::new(
-            Arc::new(fixtures),
+            Arc::new(RwLock::new(fixtures)),
             Arc::new(raw_channels),
             Arc::new(ptr_to_param_id),
             Arc::new(RwLock::new(ee)),
@@ -8111,6 +8274,9 @@ mod tests {
             Easing::Linear,
             255,
             255,
+            playbacks,
+            parser_state,
+            "profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -8119,23 +8285,9 @@ mod tests {
         let bpm = 120.0_f32;
 
         let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
-            let cmds = {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let prev_cells = {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    let prev = std::mem::take(&mut state.fixture_cells);
-                    state.set_fixture_cells(&proc.fixtures);
-                    prev
-                };
-                let parsed = parse_command_line(line)
-                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
-                    .unwrap_or_default();
-                {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    state.fixture_cells = prev_cells;
-                }
-                parsed
-            };
+            let cmds = parse_command_line(line, &proc.parser_state)
+                .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                .unwrap_or_default();
             proc.handle(cmds, now, beat, bpm);
         };
         let step_to = |proc: &mut CommandProcessor,
@@ -8319,8 +8471,15 @@ mod tests {
             );
         }
 
+        let fixtures = Arc::new(fixtures);
+        let playbacks = Arc::new(RwLock::new(crate::param::playback::default_playbacks()));
+        let parser_state = {
+            let mut st = ParserState::default();
+            st.set_fixture_cells(&fixtures);
+            Arc::new(Mutex::new(st))
+        };
         let mut proc = CommandProcessor::new(
-            Arc::new(fixtures),
+            Arc::new(RwLock::new(fixtures)),
             Arc::new(raw_channels),
             Arc::new(ptr_to_param_id),
             Arc::new(RwLock::new(ee)),
@@ -8329,6 +8488,9 @@ mod tests {
             Easing::Linear,
             255,
             255,
+            playbacks,
+            parser_state,
+            "profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -8340,34 +8502,16 @@ mod tests {
             let mut cue = Cue::new(id, vec![]);
             cue.commands = commands;
             {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let prev_cells = {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    let prev = std::mem::take(&mut state.fixture_cells);
-                    state.set_fixture_cells(&proc.fixtures);
-                    prev
-                };
-                cue.parse_raw_commands_with_id(id);
-                crate::input::parser::PARSER_STATE.lock().unwrap().fixture_cells = prev_cells;
+                let state = proc.parser_state.lock().unwrap();
+                cue.parse_raw_commands_with_id(id, &state);
             }
             proc.show.cues.write().unwrap().cues.insert(id.to_string(), cue);
         };
 
         let exec_line = |proc: &mut CommandProcessor, line: &str, now: Instant, beat: f32| {
-            let cmds = {
-                let _guard = TEST_PARSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let prev_cells = {
-                    let mut state = crate::input::parser::PARSER_STATE.lock().unwrap();
-                    let prev = std::mem::take(&mut state.fixture_cells);
-                    state.set_fixture_cells(&proc.fixtures);
-                    prev
-                };
-                let parsed = parse_command_line(line)
-                    .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
-                    .unwrap_or_default();
-                crate::input::parser::PARSER_STATE.lock().unwrap().fixture_cells = prev_cells;
-                parsed
-            };
+            let cmds = parse_command_line(line, &proc.parser_state)
+                .unwrap_or_else(|e| panic!("Parse error for `{}`: {}", line, e))
+                .unwrap_or_default();
             proc.handle(cmds, now, beat, bpm);
         };
 
@@ -8480,5 +8624,301 @@ mod tests {
         assert_eq!(dmx_chase[47], 255, "P1 Red must remain untouched");
         assert!(dmx_chase[22..34].iter().all(|&v| v == 255));
         assert!(dmx_chase[34..47].iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn test_b041_single_path_reboot_guard_and_rehydrate() {
+        use crate::store::show::{LoadTarget, StoreKind};
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let snapshot = Arc::new(RwLock::new(EngineSnapshot::default()));
+        let mut rig = TestRig::new();
+        rig.proc.attach_event_bus(tx, snapshot);
+        rig.proc.show.patch.write().unwrap().fixtures.insert(
+            "F1".into(),
+            crate::engine::patch::PatchEntry {
+                name: "Wash1".into(),
+                address: 1,
+                profile: "generic_rgb".into(),
+                mode: 0,
+            },
+        );
+
+        let drain_events = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        };
+
+        // 1. Live non-empty (active cue) -> reload refused, state untouched
+        let mut q1 = Cue::new("Live", vec![]);
+        q1.commands = vec!["1@100".into()];
+        rig.add_cue("q1", q1);
+        rig.exec("go q1");
+        assert!(!rig.proc.is_live_empty());
+        assert!(rig.proc.reload(LoadTarget::Show, Some(std::path::Path::new("config"))).is_err());
+        assert!((rig.ch(1) - 100.0).abs() < 1e-2);
+        rig.exec("stop q1");
+        rig.step_to(0.1);
+        assert!(rig.proc.is_live_empty());
+
+        // 2. Live non-empty (active cue list) -> reload refused
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
+            "s1".into(),
+            CueList {
+                name: "Seq1".into(),
+                priority: 50,
+                release_on_advance: true,
+                loop_list: false,
+                ease_in: None,
+                ease_out: None,
+                override_times: false,
+                cues: vec![CueListStepConfig::Simple("q1".into())],
+            },
+        );
+        rig.exec("go s1");
+        assert!(!rig.proc.is_live_empty());
+        assert!(rig
+            .proc
+            .reload(
+                LoadTarget::Store(StoreKind::Cues),
+                Some(std::path::Path::new("config/cues.json"))
+            )
+            .is_err());
+        rig.exec("stop s1");
+        rig.step_to(0.2);
+        assert!(rig.proc.is_live_empty());
+        let _ = drain_events(&mut rx);
+
+        // 3. Blind is silently cleared on single-store reload + ShowReloaded emitted
+        rig.proc.handle(
+            vec![SystemCommand::AddCue {
+                workspace: "blind".into(),
+                cue: CueOrId::Id("q1".into()),
+                playback: None,
+                timing: TimingSpec::default(),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        assert!(!rig.proc.blind.commands.is_empty());
+        assert!(rig.proc.is_live_empty());
+        let tmp_cues = std::env::temp_dir().join(format!(
+            "svetd_b041_cues_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &tmp_cues,
+            r#"{"cues":{"q99":{"name":"ReloadedCue","commands":["f1@red"]}}}"#,
+        )
+        .unwrap();
+        rig.proc
+            .reload(LoadTarget::Store(StoreKind::Cues), Some(&tmp_cues))
+            .expect("single-store reload should succeed when Live is empty");
+        let _ = std::fs::remove_file(&tmp_cues);
+        assert!(rig.proc.blind.commands.is_empty());
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q99"));
+        let evs = drain_events(&mut rx);
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+
+        // 4. Malformed JSON fails transactionally without mutating existing store
+        let bad_cues = std::env::temp_dir().join(format!(
+            "svetd_b041_bad_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&bad_cues, "{ broken json").unwrap();
+        assert!(rig
+            .proc
+            .reload(LoadTarget::Store(StoreKind::Cues), Some(&bad_cues))
+            .is_err());
+        let _ = std::fs::remove_file(&bad_cues);
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q99"));
+
+        // 5. Full-show `.zip` reload moves F1 to DMX address 20 and updates shared/parser/render state
+        let tmp_zip = std::env::temp_dir().join(format!(
+            "svetd_b041_show_{}.zip",
+            uuid::Uuid::new_v4()
+        ));
+        rig.proc.show.patch.write().unwrap().fixtures.clear();
+        rig.proc.show.patch.write().unwrap().fixtures.insert(
+            "F1".into(),
+            crate::engine::patch::PatchEntry {
+                name: "MovedWash".into(),
+                address: 20,
+                profile: "generic_rgb".into(),
+                mode: 0,
+            },
+        );
+        rig.proc.show.export_to_zip(&tmp_zip).unwrap();
+        // Restore old address locally before reloading from zip
+        rig.proc.show.patch.write().unwrap().fixtures.get_mut("F1").unwrap().address = 1;
+
+        let shared_fix_handle = rig.proc.shared_fixtures.clone();
+        rig.proc
+            .reload(LoadTarget::Show, Some(&tmp_zip))
+            .expect("full-show zip reload should succeed");
+        let _ = std::fs::remove_file(&tmp_zip);
+
+        assert_eq!(rig.proc.fixtures["F1"].address, 20);
+        assert_eq!(shared_fix_handle.read().unwrap()["F1"].address, 20);
+        assert_eq!(
+            rig.proc.parser_state.lock().unwrap().fixtures.as_ref().unwrap()["F1"].address,
+            20
+        );
+        let evs = drain_events(&mut rx);
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+
+        rig.exec("f1@255");
+        rig.exec("f1.red@200");
+        assert_eq!(rig.dmx(1), 0);
+        assert_eq!(rig.dmx(20), 200);
+    }
+
+    #[test]
+    fn test_b042_e2e_cli_load_and_parallel_isolation() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let snapshot = Arc::new(RwLock::new(EngineSnapshot::default()));
+        let mut rig = TestRig::new();
+        rig.proc.attach_event_bus(tx, snapshot);
+        rig.proc.show.patch.write().unwrap().fixtures.insert(
+            "F1".into(),
+            crate::engine::patch::PatchEntry {
+                name: "Wash1".into(),
+                address: 20,
+                profile: "generic_rgb".into(),
+                mode: 0,
+            },
+        );
+        let mut q_zip = Cue::new("ZipCue", vec![]);
+        q_zip.commands = vec!["f1@255".into()];
+        rig.proc.show.cues.write().unwrap().cues.insert("q_zip".into(), q_zip);
+
+        let base = std::env::temp_dir().join(format!("svetd_b042_show_{}", uuid::Uuid::new_v4()));
+        let zip_path = std::path::PathBuf::from(format!("{}.zip", base.display()));
+        rig.proc.show.export_to_zip(&zip_path).unwrap();
+
+        // Reset local patch back to F1@1 + F2@4 so zip reload visibly changes rig + validation
+        {
+            let mut patch = rig.proc.show.patch.write().unwrap();
+            patch.fixtures.clear();
+            patch.fixtures.insert(
+                "F1".into(),
+                crate::engine::patch::PatchEntry {
+                    name: "Old1".into(),
+                    address: 1,
+                    profile: "generic_rgb".into(),
+                    mode: 0,
+                },
+            );
+            patch.fixtures.insert(
+                "F2".into(),
+                crate::engine::patch::PatchEntry {
+                    name: "Old2".into(),
+                    address: 4,
+                    profile: "generic_rgb".into(),
+                    mode: 0,
+                },
+            );
+        }
+        rig.proc.show.cues.write().unwrap().cues.clear();
+
+        let drain_events = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        };
+
+        // 1. Refused while Live is non-empty
+        rig.exec("1@100");
+        assert!(!rig.proc.is_live_empty());
+        rig.exec(&format!("load show \"{}\"", base.display()));
+        assert!((rig.ch(1) - 100.0).abs() < 1e-2);
+        assert!(rig.proc.show.patch.read().unwrap().fixtures.contains_key("F2"));
+        assert!(!drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
+
+        // 2. Clear Live -> `load show "<zip_without_ext>"` reboots + updates G30 validation + render_frame
+        rig.exec("clear all");
+        rig.step_to(0.1);
+        assert!(rig.proc.is_live_empty());
+        rig.exec(&format!("load show \"{}\"", base.display()));
+        assert!(drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q_zip"));
+        assert!(parse_command_line("f1@255", &rig.proc.parser_state).is_ok());
+        assert!(
+            parse_command_line("f2@255", &rig.proc.parser_state).is_err(),
+            "Removed fixture F2 must be rejected by G30 validation after reload"
+        );
+        rig.exec("f1@255");
+        rig.exec("f1.red@200");
+        assert_eq!(rig.dmx(1), 0);
+        assert_eq!(rig.dmx(20), 200);
+
+        // 3. `load cues "<zip>"` extracts cues.json from the archive
+        rig.exec("clear all");
+        rig.step_to(0.2);
+        rig.proc.show.cues.write().unwrap().cues.clear();
+        rig.exec(&format!("load cues \"{}\"", zip_path.display()));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q_zip"));
+        assert!(drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
+
+        // 4. `load patch "<temp_patch_without_ext>"` uses `.json` shorthand and updates DMX address
+        rig.exec("clear all");
+        rig.step_to(0.3);
+        let patch_base =
+            std::env::temp_dir().join(format!("svetd_b042_patch_{}", uuid::Uuid::new_v4()));
+        let patch_json = std::path::PathBuf::from(format!("{}.json", patch_base.display()));
+        std::fs::write(
+            &patch_json,
+            r#"{"fixtures":{"F1":{"name":"Moved30","address":30,"profile":"generic_rgb","mode":0}}}"#,
+        )
+        .unwrap();
+        rig.exec(&format!("load patch \"{}\"", patch_base.display()));
+        assert_eq!(rig.proc.fixtures["F1"].address, 30);
+        rig.exec("f1@255");
+        rig.exec("f1.red@180");
+        assert_eq!(rig.dmx(20), 0);
+        assert_eq!(rig.dmx(30), 180);
+
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_file(&patch_json);
+
+        // 5. Parallel multi-instance isolation check (zero shared global state)
+        let h1 = std::thread::spawn(|| {
+            let mut r = TestRig::new();
+            let fx = crate::store::effect_store::EffectStore::from_json_str(
+                r#"{"effects":{"fx_a":{"name":"A","raw":"fx(cycle,0,100,1s)"}}}"#,
+                crate::settings::TimeUnit::Seconds,
+            )
+            .unwrap();
+            r.proc.parser_state.lock().unwrap().saved_effects = fx.parsed_specs();
+            r.exec("f1@fx_a");
+            r.step_to(0.2);
+            assert!(r.proc.parser_state.lock().unwrap().saved_effects.contains_key("fx_a"));
+            assert!(!r.proc.parser_state.lock().unwrap().saved_effects.contains_key("fx_b"));
+            r.exec("1@42");
+            assert!((r.ch(1) - 42.0).abs() < 1e-2);
+        });
+        let h2 = std::thread::spawn(|| {
+            let mut r = TestRig::new();
+            let fx = crate::store::effect_store::EffectStore::from_json_str(
+                r#"{"effects":{"fx_b":{"name":"B","raw":"fx(cycle,0,200,1s)"}}}"#,
+                crate::settings::TimeUnit::Seconds,
+            )
+            .unwrap();
+            r.proc.parser_state.lock().unwrap().saved_effects = fx.parsed_specs();
+            r.exec("f1@fx_b");
+            r.step_to(0.2);
+            assert!(r.proc.parser_state.lock().unwrap().saved_effects.contains_key("fx_b"));
+            assert!(!r.proc.parser_state.lock().unwrap().saved_effects.contains_key("fx_a"));
+            r.exec("1@84");
+            assert!((r.ch(1) - 84.0).abs() < 1e-2);
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 }

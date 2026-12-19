@@ -102,6 +102,15 @@ impl PlaybackManager {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.active_lists.is_empty() && self.pending_triggers.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.active_lists.clear();
+        self.pending_triggers.clear();
+    }
+
     pub fn is_running(&self, list_name: &str) -> bool {
         self.active_lists.contains_key(list_name)
     }

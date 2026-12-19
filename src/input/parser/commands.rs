@@ -1,0 +1,247 @@
+use crate::engine::command::{CueOrId, SystemCommand};
+use crate::settings::TimeUnit;
+use crate::store::show::{LoadTarget, StoreKind};
+
+use super::ParserState;
+use super::target::parse_target;
+use super::timing::{
+    parse_activation_timing_slots_with_unit, parse_release_timing_slots_with_unit,
+    split_top_level_slashes,
+};
+
+pub(super) fn parse_swap() -> SystemCommand {
+    SystemCommand::SwapWorkspaces
+}
+
+pub(super) fn parse_clear(rest: &str, default_unit: TimeUnit) -> Result<SystemCommand, String> {
+    let rest = rest.trim();
+    let slash_parts = split_top_level_slashes(rest);
+    let ws_part = slash_parts[0].trim().to_lowercase();
+    let workspace = match ws_part.as_str() {
+        "" | "pgm" => "pgm".to_string(),
+        "live" => "live".to_string(),
+        "blind" => "blind".to_string(),
+        "all" => "all".to_string(),
+        _ => return Err(format!("Unknown workspace for clear: {}", ws_part)),
+    };
+    let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    Ok(SystemCommand::ClearWorkspace { workspace, timing })
+}
+
+pub(super) fn parse_save(rest: &str) -> SystemCommand {
+    let remainder = rest.trim();
+    if remainder.to_lowercase().starts_with('q') && remainder.contains('=') {
+        let parts: Vec<&str> = remainder.splitn(2, '=').collect();
+        let q_id = parts[0].trim().to_lowercase();
+        let q_name = parts[1].trim().to_string();
+        SystemCommand::SaveProgrammer {
+            name: q_name,
+            id: Some(q_id),
+        }
+    } else {
+        SystemCommand::SaveProgrammer {
+            name: remainder.to_string(),
+            id: None,
+        }
+    }
+}
+
+pub(super) fn parse_load(rest: &str) -> Result<SystemCommand, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("Usage: load <show|store> [file]".to_string());
+    }
+
+    let (target_str, path_rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+
+    let target = if target_str.eq_ignore_ascii_case("show") {
+        LoadTarget::Show
+    } else if let Some(kind) = StoreKind::from_cli_name(target_str) {
+        LoadTarget::Store(kind)
+    } else {
+        return Err(format!("Unknown load target: {}", target_str));
+    };
+
+    let path = if path_rest.is_empty() {
+        None
+    } else if path_rest.starts_with('"') || path_rest.starts_with('\'') {
+        let quote = path_rest.chars().next().unwrap();
+        let inner = &path_rest[quote.len_utf8()..];
+        let Some(end_idx) = inner.find(quote) else {
+            return Err("Unclosed quote in load path".to_string());
+        };
+        let p = &inner[..end_idx];
+        if p.is_empty() {
+            return Err("Load path cannot be empty".to_string());
+        }
+        if !inner[end_idx + quote.len_utf8()..].trim().is_empty() {
+            return Err("Unexpected trailing arguments after load path".to_string());
+        }
+        Some(p.to_string())
+    } else if path_rest.contains(char::is_whitespace) {
+        return Err("Unexpected trailing arguments after load path".to_string());
+    } else {
+        Some(path_rest.to_string())
+    };
+
+    Ok(SystemCommand::LoadStore { target, path })
+}
+
+pub(super) fn parse_go(
+    rest: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
+    let trimmed = rest.trim();
+    if rest.is_empty() || rest.starts_with('/') {
+        let slash_parts = split_top_level_slashes(trimmed);
+        if !slash_parts[0].trim().is_empty() {
+            return Err("Unexpected token after go".to_string());
+        }
+        let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+        return Ok(SystemCommand::AddCue {
+            workspace: "live".to_string(),
+            cue: CueOrId::Id("blind".to_string()),
+            playback: None,
+            timing,
+        });
+    }
+
+    let slash_parts = split_top_level_slashes(trimmed);
+    let arg = slash_parts[0].trim().to_string();
+    let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    let cmd = if arg.to_lowercase().starts_with('q') {
+        let resolved_id = resolver("q", &arg[1..]);
+        SystemCommand::AddCue {
+            workspace: "live".to_string(),
+            cue: CueOrId::Id(resolved_id),
+            playback: None,
+            timing,
+        }
+    } else {
+        SystemCommand::StartCueList {
+            list: arg,
+            playback: None,
+            timing,
+        }
+    };
+    Ok(cmd)
+}
+
+pub(super) fn parse_next(rest: &str, default_unit: TimeUnit) -> Result<SystemCommand, String> {
+    let slash_parts = split_top_level_slashes(rest.trim());
+    let list = slash_parts[0].trim().to_string();
+    let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    Ok(SystemCommand::NextCueList { list, timing })
+}
+
+pub(super) fn parse_prev(rest: &str, default_unit: TimeUnit) -> Result<SystemCommand, String> {
+    let slash_parts = split_top_level_slashes(rest.trim());
+    let list = slash_parts[0].trim().to_string();
+    let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    Ok(SystemCommand::PrevCueList { list, timing })
+}
+
+pub(super) fn parse_pause(rest: &str) -> Result<SystemCommand, String> {
+    let slash_parts = split_top_level_slashes(rest.trim());
+    if slash_parts.len() > 1 {
+        return Err("pause does not accept timing slots".to_string());
+    }
+    let list = slash_parts[0].trim().to_string();
+    if list.is_empty() {
+        return Err("Missing cue list name for pause".to_string());
+    }
+    Ok(SystemCommand::PauseCueList { list })
+}
+
+pub(super) fn parse_stop(
+    rest: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
+    let slash_parts = split_top_level_slashes(rest.trim());
+    let arg = slash_parts[0].trim().to_string();
+    let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    let cmd = if arg.to_lowercase().starts_with('q') {
+        let resolved_id = resolver("q", &arg[1..]);
+        SystemCommand::RemoveCue {
+            workspace: "live".to_string(),
+            cue: resolved_id,
+            timing,
+        }
+    } else if arg.eq_ignore_ascii_case("blind") {
+        SystemCommand::RemoveCue {
+            workspace: "live".to_string(),
+            cue: "blind".to_string(),
+            timing,
+        }
+    } else {
+        SystemCommand::StopCueList {
+            list: arg,
+            playback: None,
+            timing,
+        }
+    };
+    Ok(cmd)
+}
+
+pub(super) fn parse_add(
+    rest: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
+    let is_blind = rest.ends_with('?');
+    let trimmed = rest.trim_end_matches('?').trim();
+    let slash_parts = split_top_level_slashes(trimmed);
+    let cue_arg = slash_parts[0].trim();
+    let cue_id = resolver("q", &cue_arg[1..]);
+    let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
+    Ok(SystemCommand::AddCue {
+        workspace,
+        cue: CueOrId::Id(cue_id),
+        playback: None,
+        timing,
+    })
+}
+
+pub(super) fn parse_sub(
+    rest: &str,
+    state: &ParserState,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
+    let is_blind = rest.ends_with('?');
+    let trimmed = rest.trim_end_matches('?').trim();
+    let slash_parts = split_top_level_slashes(trimmed);
+    let arg = slash_parts[0].trim();
+    if arg.is_empty() {
+        return Err("Missing cue or target for sub".to_string());
+    }
+    let timing = parse_release_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
+    let workspace = if is_blind { "blind" } else { "pgm" }.to_string();
+    if arg.to_lowercase().starts_with('q') {
+        let cue_id = resolver("q", &arg[1..]);
+        return Ok(SystemCommand::RemoveCue {
+            workspace,
+            cue: cue_id,
+            timing,
+        });
+    }
+    let target = parse_target(
+        arg,
+        resolver,
+        state.last_target.as_ref(),
+        &state.fixture_cells,
+        state.fixtures.as_deref(),
+        state.group_store.as_ref(),
+    )?;
+    Ok(SystemCommand::RemoveTarget {
+        workspace,
+        target,
+        timing,
+    })
+}

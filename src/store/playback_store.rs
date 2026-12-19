@@ -56,9 +56,19 @@ impl PlaybackStore {
         }
     }
 
+    pub fn from_json_str(contents: &str) -> Result<Self, String> {
+        serde_json::from_str::<PlaybackStore>(contents)
+            .map_err(|e| format!("Failed to parse playbacks JSON: {}", e))
+    }
+
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize playbacks store: {}", e))
+    }
+
     pub fn load_from_file(path: &str) -> Self {
         if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(store) = serde_json::from_str::<PlaybackStore>(&contents) {
+            if let Ok(store) = Self::from_json_str(&contents) {
                 return store;
             } else {
                 log::warn!("Could not parse playbacks file: {}", path);
@@ -68,7 +78,7 @@ impl PlaybackStore {
     }
 
     pub fn save_to_file(&self, path: &str) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        if let Ok(json) = self.to_json_string() {
             let _ = fs::write(path, json);
         }
     }

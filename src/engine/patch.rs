@@ -16,8 +16,18 @@ pub struct PatchEntry {
 }
 
 impl PatchStore {
+    pub fn from_json_str(contents: &str) -> Result<Self, String> {
+        serde_json::from_str(contents).map_err(|e| format!("Failed to parse patch JSON: {}", e))
+    }
+
+    #[allow(dead_code)] // wired in B041/B042
+    pub fn to_json_string(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize patch store: {}", e))
+    }
+
     pub fn load_from_file(path: &str) -> Option<Self> {
         let contents = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&contents).ok()
+        Self::from_json_str(&contents).ok()
     }
 }

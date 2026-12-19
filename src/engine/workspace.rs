@@ -740,6 +740,12 @@ impl LiveWorkspace {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.param_states.values().all(|ps| {
+            ps.scheduled.is_empty() && ps.active_sources.keys().all(|o| *o == Origin::Default)
+        })
+    }
+
     /// Seed a parameter in `LiveWorkspace` with its `Origin::Default` value and easeability.
     pub fn register_param(
         &mut self,

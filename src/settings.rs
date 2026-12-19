@@ -36,9 +36,9 @@ pub struct StoreSettings {
     pub cues: String,
     pub presets: String,
     pub groups: String,
-    pub layout: String,
+    pub layouts: String,
     pub effects: String,
-    pub cue_lists: String,
+    pub cuelists: String,
     pub playbacks: String,
     pub executors: String,
 }
@@ -105,9 +105,9 @@ impl Settings {
             .set_default("store.cues", "config/cues.json")?
             .set_default("store.presets", "config/presets.json")?
             .set_default("store.groups", "config/groups.json")?
-            .set_default("store.layout", "config/layout.json")?
+            .set_default("store.layouts", "config/layouts.json")?
             .set_default("store.effects", "config/effects.json")?
-            .set_default("store.cue_lists", "config/cue_lists.json")?
+            .set_default("store.cuelists", "config/cuelists.json")?
             .set_default("store.playbacks", "config/playbacks.json")?
             .set_default("store.executors", "config/executors.json")?
             .set_default("default.easing", "Linear")?
@@ -132,7 +132,8 @@ mod tests {
         let settings = Settings::new().expect("default settings should deserialize");
         assert_eq!(settings.store.patch, "config/patch.json");
         assert_eq!(settings.store.profiles_dir, "profiles");
-        assert_eq!(settings.store.cue_lists, "config/cue_lists.json");
+        assert_eq!(settings.store.layouts, "config/layouts.json");
+        assert_eq!(settings.store.cuelists, "config/cuelists.json");
         assert_eq!(settings.default.easing, Easing::Linear);
         assert_eq!(settings.default.time_unit, TimeUnit::Seconds);
         assert_eq!(settings.default.programmer_priority, 255);
@@ -160,11 +161,11 @@ mod tests {
             .unwrap()
             .set_default("store.groups", "config/groups.json")
             .unwrap()
-            .set_default("store.layout", "config/layout.json")
+            .set_default("store.layouts", "config/layouts.json")
             .unwrap()
             .set_default("store.effects", "config/effects.json")
             .unwrap()
-            .set_default("store.cue_lists", "config/cue_lists.json")
+            .set_default("store.cuelists", "config/cuelists.json")
             .unwrap()
             .set_default("store.playbacks", "config/playbacks.json")
             .unwrap()
@@ -206,9 +207,9 @@ mod tests {
                 .set_default("store.cues", "config/cues.json")?
                 .set_default("store.presets", "config/presets.json")?
                 .set_default("store.groups", "config/groups.json")?
-                .set_default("store.layout", "config/layout.json")?
+                .set_default("store.layouts", "config/layouts.json")?
                 .set_default("store.effects", "config/effects.json")?
-                .set_default("store.cue_lists", "config/cue_lists.json")?
+                .set_default("store.cuelists", "config/cuelists.json")?
                 .set_default("store.playbacks", "config/playbacks.json")?
                 .set_default("store.executors", "config/executors.json")?
                 .set_default("default.easing", "Linear")?

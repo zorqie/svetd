@@ -290,6 +290,10 @@ pub enum SystemCommand {
         id: String,
         pressed: bool,
     },
+    LoadStore {
+        target: crate::store::show::LoadTarget,
+        path: Option<String>,
+    },
 }
 
 #[cfg(test)]

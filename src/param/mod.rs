@@ -3,40 +3,7 @@ pub mod playback;
 pub mod executor;
 
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
-    },
-};
-
-
-pub struct Params {
-    map: HashMap<String, Arc<FloatParam>>,
-}
-
-impl Params {
-    pub fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-        }
-    }
-    pub fn create_param(&mut self, name: &str) -> Arc<FloatParam> {
-        let param = Arc::new(FloatParam::new(0.));
-        self.map.insert(name.to_string(), param.clone());
-        param
-    }
-    pub fn insert(&mut self, name: String, param: FloatParam) {
-        self.map.insert(name, Arc::new(param));
-    }
-    pub fn get(&self, name: String) -> Option<Arc<FloatParam>> {
-        self.map.get(&name).cloned()
-    }
-}
-
-pub static PARAM_MAP: LazyLock<Mutex<Params>> = LazyLock::new(|| Mutex::new(Params::new()));
-
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static NEXT_UPDATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 

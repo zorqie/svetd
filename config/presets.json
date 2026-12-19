@@ -2,10 +2,10 @@
   "Red": {
     "kind": "Color",
     "params": {
-      "Blue": 0.0,
-      "White": 0.0,
+      "Red": 100.0,
       "Green": 0.0,
-      "Red": 100.0
+      "Blue": 0.0,
+      "White": 0.0
     }
   },
   "Blue": {
@@ -13,70 +13,70 @@
     "params": {
       "Red": 0.0,
       "Green": 0.0,
-      "White": 0.0,
-      "Blue": 100.0
+      "Blue": 100.0,
+      "White": 0.0
     }
   },
   "Green": {
     "kind": "Color",
     "params": {
-      "Blue": 0.0,
       "Red": 0.0,
       "Green": 100.0,
+      "Blue": 0.0,
       "White": 0.0
     }
   },
   "White": {
     "kind": "Color",
     "params": {
-      "White": 100.0,
       "Red": 100.0,
       "Green": 100.0,
-      "Blue": 100.0
+      "Blue": 100.0,
+      "White": 100.0
     }
   },
   "Purple": {
     "kind": "Color",
     "params": {
-      "Blue": 100.0,
       "Red": 50.0,
       "Green": 0.0,
+      "Blue": 100.0,
       "White": 0.0
     }
   },
   "Orange": {
     "kind": "Color",
     "params": {
-      "Blue": 0.0,
       "Red": 100.0,
       "Green": 33.3,
+      "Blue": 0.0,
       "White": 0.0
     }
   },
   "Cyan": {
     "kind": "Color",
     "params": {
-      "Blue": 100.0,
       "Red": 0.0,
       "Green": 100.0,
+      "Blue": 100.0,
       "White": 0.0
     }
   },
   "Yellow": {
     "kind": "Color",
     "params": {
-      "Blue": 0.0,
       "Red": 100.0,
       "Green": 100.0,
+      "Blue": 0.0,
       "White": 0.0
     }
   },
   "Magenta": {
     "kind": "Color",
     "params": {
-      "Blue": 100.0,
       "Red": 100.0,
       "Green": 0.0,
+      "Blue": 100.0,
       "White": 0.0
     }
   },
@@ -141,15 +141,15 @@
   "Flood": {
     "kind": "Beam",
     "params": {
-      "Zoom": 100.0,
-      "Dimmer": 100.0
+      "Dimmer": 100.0,
+      "Zoom": 100.0
     }
   },
   "Beam": {
     "kind": "Beam",
     "params": {
-      "Zoom": 0.0,
-      "Dimmer": 100.0
+      "Dimmer": 100.0,
+      "Zoom": 0.0
     }
   },
   "Gobo 1": {
