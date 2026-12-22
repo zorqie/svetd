@@ -1,4 +1,7 @@
-use crate::engine::fx::{Easing, EffectDuration};
+use crate::engine::fx::{
+    format_f32, Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PhaseSpread,
+    WaveDirection, WaveShape,
+};
 use crate::store::cue_store::Cue;
 
 use super::target::Target;
@@ -151,6 +154,203 @@ pub enum ChannelValue {
     Effect(crate::engine::fx::EffectSpec),
 }
 
+/// Value for a live `FxParamPatch`: either an absolute replacement or a relative multiplier (`Nx`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FxPatchValue<T> {
+    Absolute(T),
+    Multiply(f32),
+}
+
+/// A single parameter mutation inside `FxControl::Mutate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FxParamPatch {
+    Shape(WaveShape),
+    Height(FxPatchValue<f32>),
+    Time(FxPatchValue<EffectDuration>),
+    Width(FxPatchValue<f32>),
+    Phase(FxPatchValue<PhaseSpread>),
+    Op(MathOp),
+    Split(usize),
+    Mirror(bool),
+    GroupBy(usize),
+    Direction(WaveDirection),
+    Offset(f32),
+    Loops(Option<u32>),
+}
+
+/// Live control command applied to matching active `EffectGroup`(s) (`G6` / `G28`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FxControl {
+    Pause,
+    Resume,
+    Reverse,
+    SetDirection(WaveDirection),
+    Mutate(Vec<FxParamPatch>),
+}
+
+impl FxControl {
+    pub fn format_cli(&self) -> String {
+        match self {
+            FxControl::Pause => "fx(pause)".to_string(),
+            FxControl::Resume => "fx(resume)".to_string(),
+            FxControl::Reverse => "fx(reverse)".to_string(),
+            FxControl::SetDirection(dir) => format!("fx({})", dir.cli_name()),
+            FxControl::Mutate(patches) => {
+                let mut parts = Vec::with_capacity(patches.len());
+                for p in patches {
+                    match p {
+                        FxParamPatch::Shape(s) => parts.push(s.cli_name().to_string()),
+                        FxParamPatch::Height(FxPatchValue::Absolute(v)) => {
+                            parts.push(format!("h={}%", format_f32(*v)));
+                        }
+                        FxParamPatch::Height(FxPatchValue::Multiply(m)) => {
+                            parts.push(format!("h={}x", format_f32(*m)));
+                        }
+                        FxParamPatch::Time(FxPatchValue::Absolute(d)) => {
+                            parts.push(format!("t={}", format_duration(d)));
+                        }
+                        FxParamPatch::Time(FxPatchValue::Multiply(m)) => {
+                            parts.push(format!("t={}x", format_f32(*m)));
+                        }
+                        FxParamPatch::Width(FxPatchValue::Absolute(v)) => {
+                            parts.push(format!("w={}%", format_f32(*v)));
+                        }
+                        FxParamPatch::Width(FxPatchValue::Multiply(m)) => {
+                            parts.push(format!("w={}x", format_f32(*m)));
+                        }
+                        FxParamPatch::Phase(FxPatchValue::Absolute(PhaseSpread::Percent(v))) => {
+                            parts.push(format!("ph={}%", format_f32(*v)));
+                        }
+                        FxParamPatch::Phase(FxPatchValue::Absolute(PhaseSpread::Random)) => {
+                            parts.push("ph=random".to_string());
+                        }
+                        FxParamPatch::Phase(FxPatchValue::Multiply(m)) => {
+                            parts.push(format!("ph={}x", format_f32(*m)));
+                        }
+                        FxParamPatch::Op(op) => {
+                            let s = match op {
+                                MathOp::Replace => "abs",
+                                MathOp::Add => "add",
+                                MathOp::Subtract => "sub",
+                                MathOp::Multiply => "mul",
+                            };
+                            parts.push(format!("op={}", s));
+                        }
+                        FxParamPatch::Split(n) => parts.push(format!("into={}", n)),
+                        FxParamPatch::Mirror(true) => parts.push("mirror".to_string()),
+                        FxParamPatch::Mirror(false) => parts.push("mirror=false".to_string()),
+                        FxParamPatch::GroupBy(n) => parts.push(format!("by={}", n)),
+                        FxParamPatch::Direction(dir) => parts.push(dir.cli_name().to_string()),
+                        FxParamPatch::Offset(off) => {
+                            parts.push(format!("offset={}b", format_f32(*off)));
+                        }
+                        FxParamPatch::Loops(None) => parts.push("loop=0".to_string()),
+                        FxParamPatch::Loops(Some(1)) => parts.push("once".to_string()),
+                        FxParamPatch::Loops(Some(n)) => parts.push(format!("loop={}", n)),
+                    }
+                }
+                format!("fx({})", parts.join(","))
+            }
+        }
+    }
+}
+
+/// Fold an `FxControl` directly into a stored `Wave` `EffectSpec` (used by Programmer folding).
+/// Returns `false` for `Pause`/`Resume` or non-`Wave` specs.
+pub fn apply_fx_control_to_spec(spec: &mut EffectSpec, control: &FxControl) -> bool {
+    let EffectFn::Wave {
+        shape,
+        height,
+        time,
+        width,
+        phase,
+        split,
+        mirror,
+        group_by,
+        direction,
+        offset,
+        loops,
+    } = &mut spec.effect
+    else {
+        return false;
+    };
+
+    match control {
+        FxControl::Pause | FxControl::Resume => false,
+        FxControl::Reverse => {
+            *direction = match *direction {
+                WaveDirection::Forward => WaveDirection::Backward,
+                WaveDirection::Backward => WaveDirection::Forward,
+                other => other,
+            };
+            true
+        }
+        FxControl::SetDirection(dir) => {
+            *direction = *dir;
+            true
+        }
+        FxControl::Mutate(patches) => {
+            for patch in patches {
+                match patch {
+                    FxParamPatch::Shape(s) => *shape = *s,
+                    FxParamPatch::Height(FxPatchValue::Absolute(v)) => {
+                        *height = ParamRef::Literal(*v);
+                    }
+                    FxParamPatch::Height(FxPatchValue::Multiply(m)) => {
+                        if let ParamRef::Literal(v) = height {
+                            *v *= *m;
+                        } else if let ParamRef::SubEffect(idx) = *height {
+                            if let Some(sub) = spec.sub_effects.get_mut(idx) {
+                                if let EffectFn::Ease { to_val, .. } = &mut sub.effect {
+                                    *to_val *= *m;
+                                }
+                            }
+                        }
+                    }
+                    FxParamPatch::Time(FxPatchValue::Absolute(d)) => {
+                        *time = d.clone();
+                    }
+                    FxParamPatch::Time(FxPatchValue::Multiply(m)) => match time {
+                        EffectDuration::Seconds(ParamRef::Literal(v))
+                        | EffectDuration::Beats(ParamRef::Literal(v)) => {
+                            *v = (*v * *m).max(1e-4);
+                        }
+                        _ => {}
+                    },
+                    FxParamPatch::Width(FxPatchValue::Absolute(v)) => {
+                        *width = ParamRef::Literal(*v);
+                    }
+                    FxParamPatch::Width(FxPatchValue::Multiply(m)) => {
+                        if let ParamRef::Literal(v) = width {
+                            *v *= *m;
+                        } else if let ParamRef::SubEffect(idx) = *width {
+                            if let Some(sub) = spec.sub_effects.get_mut(idx) {
+                                if let EffectFn::Ease { to_val, .. } = &mut sub.effect {
+                                    *to_val *= *m;
+                                }
+                            }
+                        }
+                    }
+                    FxParamPatch::Phase(FxPatchValue::Absolute(p)) => *phase = *p,
+                    FxParamPatch::Phase(FxPatchValue::Multiply(m)) => {
+                        if let PhaseSpread::Percent(p) = phase {
+                            *p *= *m;
+                        }
+                    }
+                    FxParamPatch::Op(op) => spec.op = *op,
+                    FxParamPatch::Split(n) => *split = (*n).max(1),
+                    FxParamPatch::Mirror(b) => *mirror = *b,
+                    FxParamPatch::GroupBy(n) => *group_by = (*n).max(1),
+                    FxParamPatch::Direction(dir) => *direction = *dir,
+                    FxParamPatch::Offset(off) => *offset = *off,
+                    FxParamPatch::Loops(l) => *loops = *l,
+                }
+            }
+            true
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     At {
@@ -160,6 +360,10 @@ pub enum Command {
     Channel {
         channels: crate::engine::target::ChannelList,
         value: ChannelValue,
+    },
+    FxControl {
+        target: Target,
+        control: FxControl,
     },
     StopEffect { target: Target },
     IncludeCue { cue: String },
@@ -194,6 +398,9 @@ impl Command {
                 }
             },
             Command::IncludeCue { cue } => format!("add {}", cue),
+            Command::FxControl { target, control } => {
+                format!("{}@{}", target.format_cli(), control.format_cli())
+            }
             Command::StopEffect { target } => format!("{}@fx(stop)", target.format_cli()),
         }
     }
@@ -228,6 +435,15 @@ impl TimedCommand {
 pub enum CueOrId {
     Id(String),
     Cue(Cue),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiCommand {
+    List,
+    Status,
+    Connect { id: String },
+    Disconnect { id: String },
+    SetSurface { id: String, surface: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,6 +510,7 @@ pub enum SystemCommand {
         target: crate::store::show::LoadTarget,
         path: Option<String>,
     },
+    Midi(MidiCommand),
 }
 
 #[cfg(test)]
@@ -335,7 +552,7 @@ mod tests {
         assert_round_trip("f1,f2@Red", "F1,F2@Red");
 
         // Dot parameters & mixed targets (parser orders Fixtures before Groups)
-        assert_round_trip("f1..32.red@fx(cycle,0,255,1s)", "F1..32.Red@fx(cycle,0,255,1s)");
+        assert_round_trip("f1..32.red@fx(tri,h=100%,t=1s,op=abs)", "F1..32.Red@fx(triangle,h=100%,t=1s,op=abs)");
         assert_round_trip("f1.red.green@100", "F1.Red.Green@100");
         assert_round_trip("g1,f5,f6,f7@Red", "F5..7,g1@Red");
 
@@ -352,29 +569,30 @@ mod tests {
         assert_round_trip("1@100/1s/2s/3s/4s", "1@100/1s/2s/3s/4s");
         assert_round_trip("1@100/0", "1@100/0s");
 
-        // Effects: cycle, rnd, rnd0, sine, step, add, sub, mul, width, ease_param, inline, nested
-        assert_round_trip("f1@fx(cycle,0,255,1s)", "F1@fx(cycle,0,255,1s)");
+        // Effects: wave, rnd, rnd0, sine, step, add, sub, mul, width, ease_param, inline, nested
+        assert_round_trip("f1@fx(tri,h=100%,t=1s,op=abs)", "F1@fx(triangle,h=100%,t=1s,op=abs)");
         assert_round_trip("f1@fx(rnd,10,200,2b)", "F1@fx(rnd,10,200,2b)");
         assert_round_trip("f1@fx(rnd0,0,255,0.5b)", "F1@fx(rnd0,0,255,0.5b)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,sine)", "F1@fx(cycle,0,255,1s,sine)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,step)", "F1@fx(cycle,0,255,1s,step)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,add)", "F1@fx(cycle,0,255,1s,add)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,sub)", "F1@fx(cycle,0,255,1s,sub)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,mul)", "F1@fx(cycle,0,255,1s,mul)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,width=50)", "F1@fx(cycle,0,255,1s,width=50)");
-        assert_round_trip("f1@fx(cycle,0,255,1s,ease_param=min)", "F1@fx(cycle,0,255,1s,ease_param=min)");
-        assert_round_trip("f1@fx(cycle, 100/2s, sine, 1:2b)", "F1@fx(cycle,0,100/2s,0.5b,sine)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,sine)", "F1@fx(rnd,0,255,1s,sine)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,step)", "F1@fx(rnd,0,255,1s,step)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,add)", "F1@fx(rnd,0,255,1s,add)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,sub)", "F1@fx(rnd,0,255,1s,sub)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,mul)", "F1@fx(rnd,0,255,1s,mul)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,width=50)", "F1@fx(rnd,0,255,1s,width=50)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,ease_param=min)", "F1@fx(rnd,0,255,1s,ease_param=min)");
+        assert_round_trip("f1@fx(rnd, 100/2s, sine, 1:2b)", "F1@fx(rnd,0,100/2s,0.5b,sine)");
+        assert_round_trip("f1@fx(bell, 100%/2s, 1:2b)", "F1@fx(bell,h=100%/2s,t=0.5b)");
         assert_round_trip(
-            "f1@fx(cycle,0,fx(cycle,50,255,4s),2b)",
-            "F1@fx(cycle,0,fx(cycle,50,255,4s),2b)",
+            "f1@fx(rnd,0,fx(rnd,50,255,4s),2b)",
+            "F1@fx(rnd,0,fx(rnd,50,255,4s),2b)",
         );
         assert_round_trip(
-            "f1@fx(cycle,0,255,duration=fx(cycle,0.5,4,8s))",
-            "F1@fx(cycle,0,255,duration=fx(cycle,0.5,4,8s))",
+            "f1@fx(rnd,0,255,duration=fx(rnd,0.5,4,8s))",
+            "F1@fx(rnd,0,255,duration=fx(rnd,0.5,4,8s))",
         );
         assert_round_trip(
-            "f1@fx(cycle,0,255,1s)/1s/2s/3s/4s",
-            "F1@fx(cycle,0,255,1s)/1s/2s/3s/4s",
+            "f1@fx(bell,h=100%,t=1s)/1s/2s/3s/4s",
+            "F1@fx(bell,h=100%,t=1s)/1s/2s/3s/4s",
         );
 
         // IncludeCue

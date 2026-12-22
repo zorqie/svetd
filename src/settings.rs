@@ -26,7 +26,8 @@ pub struct OscSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct MidiSettings {
-    pub device_name: String,
+    pub config: String,
+    pub surfaces_dir: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -41,6 +42,7 @@ pub struct StoreSettings {
     pub cuelists: String,
     pub playbacks: String,
     pub executors: String,
+    pub bindings: String,
 }
 
 /// Default time unit used for commands that don't specify either `s` or `b`, e.g. `f1@100/2`.
@@ -100,23 +102,25 @@ impl Settings {
             .set_default("web.bind_address", "0.0.0.0:8080")?
             .set_default("osc.bind_address", "127.0.0.1")?
             .set_default("osc.port", 8001)?
-            .set_default("store.patch", "config/patch.json")?
-            .set_default("store.profiles_dir", "profiles")?
-            .set_default("store.cues", "config/cues.json")?
-            .set_default("store.presets", "config/presets.json")?
-            .set_default("store.groups", "config/groups.json")?
-            .set_default("store.layouts", "config/layouts.json")?
-            .set_default("store.effects", "config/effects.json")?
-            .set_default("store.cuelists", "config/cuelists.json")?
-            .set_default("store.playbacks", "config/playbacks.json")?
-            .set_default("store.executors", "config/executors.json")?
+            .set_default("store.patch", "config/show/patch.json")?
+            .set_default("store.profiles_dir", "config/profiles")?
+            .set_default("store.cues", "config/show/cues.json")?
+            .set_default("store.presets", "config/show/presets.json")?
+            .set_default("store.groups", "config/show/groups.json")?
+            .set_default("store.layouts", "config/show/layouts.json")?
+            .set_default("store.effects", "config/show/effects.json")?
+            .set_default("store.cuelists", "config/show/cuelists.json")?
+            .set_default("store.playbacks", "config/show/playbacks.json")?
+            .set_default("store.executors", "config/show/executors.json")?
+            .set_default("store.bindings", "config/show/bindings.json")?
             .set_default("default.easing", "Linear")?
             .set_default("default.time_unit", "seconds")?
             .set_default("default.programmer_priority", 255)?
             .set_default("default.blind_priority", 255)?
             .set_default("artnet.target_ip", "2.0.0.1")?
             .set_default("artnet.universe", 0)?
-            .set_default("midi.device_name", "MC-707")?
+            .set_default("midi.config", "config/midi.json")?
+            .set_default("midi.surfaces_dir", "config/surfaces")?
             .build()?;
 
         s.try_deserialize()
@@ -130,14 +134,17 @@ mod tests {
     #[test]
     fn default_settings_load() {
         let settings = Settings::new().expect("default settings should deserialize");
-        assert_eq!(settings.store.patch, "config/patch.json");
-        assert_eq!(settings.store.profiles_dir, "profiles");
-        assert_eq!(settings.store.layouts, "config/layouts.json");
-        assert_eq!(settings.store.cuelists, "config/cuelists.json");
+        assert_eq!(settings.store.patch, "config/show/patch.json");
+        assert_eq!(settings.store.profiles_dir, "config/profiles");
+        assert_eq!(settings.store.layouts, "config/show/layouts.json");
+        assert_eq!(settings.store.cuelists, "config/show/cuelists.json");
+        assert_eq!(settings.store.bindings, "config/show/bindings.json");
         assert_eq!(settings.default.easing, Easing::Linear);
         assert_eq!(settings.default.time_unit, TimeUnit::Seconds);
         assert_eq!(settings.default.programmer_priority, 255);
         assert_eq!(settings.default.blind_priority, 255);
+        assert_eq!(settings.midi.config, "config/midi.json");
+        assert_eq!(settings.midi.surfaces_dir, "config/surfaces");
         assert_eq!(DefaultSettings::default().programmer_priority, 255);
         assert_eq!(DefaultSettings::default().blind_priority, 255);
     }
@@ -151,31 +158,35 @@ mod tests {
             .unwrap()
             .set_default("osc.port", 8001)
             .unwrap()
-            .set_default("store.patch", "config/patch.json")
+            .set_default("store.patch", "config/show/patch.json")
             .unwrap()
-            .set_default("store.profiles_dir", "profiles")
+            .set_default("store.profiles_dir", "config/profiles")
             .unwrap()
-            .set_default("store.cues", "config/cues.json")
+            .set_default("store.cues", "config/show/cues.json")
             .unwrap()
-            .set_default("store.presets", "config/presets.json")
+            .set_default("store.presets", "config/show/presets.json")
             .unwrap()
-            .set_default("store.groups", "config/groups.json")
+            .set_default("store.groups", "config/show/groups.json")
             .unwrap()
-            .set_default("store.layouts", "config/layouts.json")
+            .set_default("store.layouts", "config/show/layouts.json")
             .unwrap()
-            .set_default("store.effects", "config/effects.json")
+            .set_default("store.effects", "config/show/effects.json")
             .unwrap()
-            .set_default("store.cuelists", "config/cuelists.json")
+            .set_default("store.cuelists", "config/show/cuelists.json")
             .unwrap()
-            .set_default("store.playbacks", "config/playbacks.json")
+            .set_default("store.playbacks", "config/show/playbacks.json")
             .unwrap()
-            .set_default("store.executors", "config/executors.json")
+            .set_default("store.executors", "config/show/executors.json")
+            .unwrap()
+            .set_default("store.bindings", "config/show/bindings.json")
             .unwrap()
             .set_default("artnet.target_ip", "2.0.0.1")
             .unwrap()
             .set_default("artnet.universe", 0)
             .unwrap()
-            .set_default("midi.device_name", "MC-707")
+            .set_default("midi.config", "config/midi.json")
+            .unwrap()
+            .set_default("midi.surfaces_dir", "config/surfaces")
             .unwrap();
 
         let fallback: Settings = base.clone().build().unwrap().try_deserialize().unwrap();
@@ -202,21 +213,23 @@ mod tests {
                 .set_default("web.bind_address", "0.0.0.0:8080")?
                 .set_default("osc.bind_address", "127.0.0.1")?
                 .set_default("osc.port", 8001)?
-                .set_default("store.patch", "config/patch.json")?
-                .set_default("store.profiles_dir", "profiles")?
-                .set_default("store.cues", "config/cues.json")?
-                .set_default("store.presets", "config/presets.json")?
-                .set_default("store.groups", "config/groups.json")?
-                .set_default("store.layouts", "config/layouts.json")?
-                .set_default("store.effects", "config/effects.json")?
-                .set_default("store.cuelists", "config/cuelists.json")?
-                .set_default("store.playbacks", "config/playbacks.json")?
-                .set_default("store.executors", "config/executors.json")?
+                .set_default("store.patch", "config/show/patch.json")?
+                .set_default("store.profiles_dir", "config/profiles")?
+                .set_default("store.cues", "config/show/cues.json")?
+                .set_default("store.presets", "config/show/presets.json")?
+                .set_default("store.groups", "config/show/groups.json")?
+                .set_default("store.layouts", "config/show/layouts.json")?
+                .set_default("store.effects", "config/show/effects.json")?
+                .set_default("store.cuelists", "config/show/cuelists.json")?
+                .set_default("store.playbacks", "config/show/playbacks.json")?
+                .set_default("store.executors", "config/show/executors.json")?
+            .set_default("store.bindings", "config/show/bindings.json")?
                 .set_default("default.easing", "Linear")?
                 .set_default("default.time_unit", unit)?
                 .set_default("artnet.target_ip", "2.0.0.1")?
                 .set_default("artnet.universe", 0)?
-                .set_default("midi.device_name", "MC-707")?
+                .set_default("midi.config", "config/midi.json")?
+            .set_default("midi.surfaces_dir", "config/surfaces")?
                 .build()?
                 .try_deserialize()
         };

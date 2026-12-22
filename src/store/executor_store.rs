@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn test_load_default_executors() {
-        let store = ExecutorStore::load_from_file("config/executors.json");
+        let store = ExecutorStore::load_from_file("config/show/executors.json");
         assert!(!store.executors.is_empty());
 
         let x1 = store.executors.get("x1").unwrap();

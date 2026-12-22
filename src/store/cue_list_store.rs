@@ -129,8 +129,8 @@ mod tests {
 
     #[test]
     fn cue_list_override_times_serde_roundtrip() {
-        let store = CueListStore::load_from_file("config/cuelists.json")
-            .expect("config/cuelists.json should deserialize");
+        let store = CueListStore::load_from_file("config/show/cuelists.json")
+            .expect("config/show/cuelists.json should deserialize");
         assert!(!store.lists["s1"].override_times);
         assert!(store.lists["s2"].override_times);
         assert_eq!(store.lists["s1"].priority, 50);

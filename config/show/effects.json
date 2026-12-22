@@ -2,18 +2,7 @@
   "effects": {
     "fx3": {
       "name": "Cycle slow",
-      "raw": "fx(cycle,0,200,8b,sine,absolute)",
-      "params": {
-        "Cycle": {
-          "min_val": 0.0,
-          "max_val": 200.0,
-          "duration": {
-            "Tempo": 8.0
-          },
-          "easing": "Sine",
-          "method": "Absolute"
-        }
-      }
+      "raw": "fx(bell,h=80%,t=8b,op=abs)"
     },
     "fx1": {
       "name": "Random",

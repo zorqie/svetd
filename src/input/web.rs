@@ -34,65 +34,32 @@ struct SocketInputPayload {
     value: Option<f32>,
 }
 
-fn sync_button_path(target: &str) -> String {
-    if target.starts_with("PB") {
-        format!("PB/Flash/{}", &target[2..])
-    } else if let Some(rest) = target.strip_prefix("Exec ") {
-        format!("Exec/{}", rest.replace('.', "/"))
-    } else {
-        target.to_string()
-    }
-}
-
-fn parse_socket_input(path: &str, value: f32) -> Option<crate::input::InputCommand> {
-    // log::debug!("parse_socket_input: {} = {}", path, value);
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.is_empty() {
-        return None;
-    }
-    
-    match (parts.len(), parts[0]) {
-        (1, "DBO") => Some(crate::input::InputCommand::SetButton {
-            target: "DBO".to_string(),
-            pressed: value == 1.0,
-            source: crate::input::InputTriggerSource::WebSocket,
-        }),
-        (2, "Level") => Some(crate::input::InputCommand::SetLevel {
-            target: parts[1].to_string(),
-            value,
-            source: crate::input::InputTriggerSource::WebSocket,
-        }),
-        (3, "PB") if parts[1] == "Level" => Some(crate::input::InputCommand::SetLevel {
-            target: format!("PB{}", parts[2]),
-            value,
-            source: crate::input::InputTriggerSource::WebSocket,
-        }),
-        (3, "PB") if parts[1] == "Flash" => Some(crate::input::InputCommand::SetButton {
-            target: format!("PB{}", parts[2]),
-            pressed: value == 1.0,
-            source: crate::input::InputTriggerSource::WebSocket,
-        }),
-        (4, "Exec") => Some(crate::input::InputCommand::SetButton {
-            target: format!("Exec {}.{}.{}", parts[1], parts[2], parts[3]),
-            pressed: value == 1.0,
-            source: crate::input::InputTriggerSource::WebSocket,
-        }),
-        _ => None,
-    }
+fn parse_socket_input(
+    path: &str,
+    value: f32,
+    sender_sid: Option<String>,
+) -> Option<crate::input::InputCommand> {
+    let target = crate::input::SyncTarget::from_path(path)?;
+    Some(crate::input::InputCommand::Direct {
+        target,
+        value,
+        source: crate::input::InputTriggerSource::WebSocket(sender_sid),
+    })
 }
 
 const DMX_ROOM_U0: &str = "dmx:0";
+const SYNC_ROOM: &str = "sync";
 
 fn parse_dmx_room(room: &str) -> Option<u16> {
     room.trim().strip_prefix("dmx:")?.parse::<u16>().ok()
 }
 
-struct DmxSubscriptionGate {
+struct SubscriptionGate {
     count: AtomicUsize,
     wake: Notify,
 }
 
-impl DmxSubscriptionGate {
+impl SubscriptionGate {
     fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
@@ -137,7 +104,12 @@ struct SocketSubscriptions {
 }
 
 impl SocketSubscriptions {
-    fn subscribe(&self, room: &str, gate: &DmxSubscriptionGate) -> Option<&'static str> {
+    fn subscribe(
+        &self,
+        room: &str,
+        dmx_gate: &SubscriptionGate,
+        sync_gate: &SubscriptionGate,
+    ) -> Option<&'static str> {
         if parse_dmx_room(room) == Some(0) {
             let inserted = self
                 .rooms
@@ -145,27 +117,46 @@ impl SocketSubscriptions {
                 .unwrap()
                 .insert(DMX_ROOM_U0.to_string());
             if inserted {
-                let _ = gate.increment();
+                let _ = dmx_gate.increment();
             }
             Some(DMX_ROOM_U0)
+        } else if room.trim().eq_ignore_ascii_case(SYNC_ROOM) {
+            let inserted = self.rooms.lock().unwrap().insert(SYNC_ROOM.to_string());
+            if inserted {
+                let _ = sync_gate.increment();
+            }
+            Some(SYNC_ROOM)
         } else {
             None
         }
     }
 
-    fn unsubscribe(&self, room: &str, gate: &DmxSubscriptionGate) -> Option<&'static str> {
+    fn unsubscribe(
+        &self,
+        room: &str,
+        dmx_gate: &SubscriptionGate,
+        sync_gate: &SubscriptionGate,
+    ) -> Option<&'static str> {
         if parse_dmx_room(room) == Some(0) && self.rooms.lock().unwrap().remove(DMX_ROOM_U0) {
-            let _ = gate.decrement();
+            let _ = dmx_gate.decrement();
             Some(DMX_ROOM_U0)
+        } else if room.trim().eq_ignore_ascii_case(SYNC_ROOM)
+            && self.rooms.lock().unwrap().remove(SYNC_ROOM)
+        {
+            let _ = sync_gate.decrement();
+            Some(SYNC_ROOM)
         } else {
             None
         }
     }
 
-    fn clear_on_disconnect(&self, gate: &DmxSubscriptionGate) {
+    fn clear_on_disconnect(&self, dmx_gate: &SubscriptionGate, sync_gate: &SubscriptionGate) {
         let mut guard = self.rooms.lock().unwrap();
         if guard.remove(DMX_ROOM_U0) {
-            let _ = gate.decrement();
+            let _ = dmx_gate.decrement();
+        }
+        if guard.remove(SYNC_ROOM) {
+            let _ = sync_gate.decrement();
         }
         guard.clear();
     }
@@ -177,6 +168,7 @@ pub fn start_web_server(
     fixtures: SharedFixtures,
     bus: EngineBus,
     parser_state: crate::input::parser::SharedParserState,
+    midi_manager: crate::input::midi::SharedMidiManager,
 ) {
     thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -186,14 +178,23 @@ pub fn start_web_server(
             let show_ns = show.clone();
             let fixtures_ns = fixtures.clone();
             let bus_ns = bus.clone();
-            let dmx_gate = Arc::new(DmxSubscriptionGate::new());
+            let midi_ns = midi_manager.clone();
+            let dmx_gate = Arc::new(SubscriptionGate::new());
             let dmx_gate_ns = dmx_gate.clone();
+            let sync_gate = Arc::new(SubscriptionGate::new());
+            let sync_gate_ns = sync_gate.clone();
 
             io.ns("/", async move |socket: SocketRef| {
                 let init_msg = {
                     let current_fixtures = fixtures_ns.read().unwrap().clone();
                     let current_state = bus_ns.state.read().unwrap().clone();
-                    crate::input::display::init_payload(&show_ns, &current_fixtures, current_state)
+                    let current_midi = midi_ns.lock().unwrap().status();
+                    crate::input::display::init_payload(
+                        &show_ns,
+                        &current_fixtures,
+                        current_state,
+                        current_midi,
+                    )
                 };
 
                 let _ = socket.emit("init", &init_msg);
@@ -201,15 +202,20 @@ pub fn start_web_server(
                 let subs = Arc::new(SocketSubscriptions::default());
 
                 let subs_sub = subs.clone();
-                let gate_sub = dmx_gate_ns.clone();
+                let dmx_gate_sub = dmx_gate_ns.clone();
+                let sync_gate_sub = sync_gate_ns.clone();
                 let dmx_sub = bus_ns.dmx.clone();
                 socket.on(
                     "subscribe",
                     async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
-                        if let Some(canonical_room) = subs_sub.subscribe(&room, &gate_sub) {
+                        if let Some(canonical_room) =
+                            subs_sub.subscribe(&room, &dmx_gate_sub, &sync_gate_sub)
+                        {
                             socket.join(canonical_room);
-                            let snapshot = Bytes::copy_from_slice(&dmx_sub.read().unwrap());
-                            let _ = socket.emit("dmx", &snapshot);
+                            if canonical_room == DMX_ROOM_U0 {
+                                let snapshot = Bytes::copy_from_slice(&dmx_sub.read().unwrap());
+                                let _ = socket.emit("dmx", &snapshot);
+                            }
                         } else {
                             log::warn!("Ignoring unknown subscribe room '{}'", room);
                         }
@@ -217,26 +223,34 @@ pub fn start_web_server(
                 );
 
                 let subs_unsub = subs.clone();
-                let gate_unsub = dmx_gate_ns.clone();
+                let dmx_gate_unsub = dmx_gate_ns.clone();
+                let sync_gate_unsub = sync_gate_ns.clone();
                 socket.on(
                     "unsubscribe",
                     async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
-                        if let Some(canonical_room) = subs_unsub.unsubscribe(&room, &gate_unsub) {
+                        if let Some(canonical_room) =
+                            subs_unsub.unsubscribe(&room, &dmx_gate_unsub, &sync_gate_unsub)
+                        {
                             socket.leave(canonical_room);
                         }
                     },
                 );
 
                 let subs_disc = subs.clone();
-                let gate_disc = dmx_gate_ns.clone();
+                let dmx_gate_disc = dmx_gate_ns.clone();
+                let sync_gate_disc = sync_gate_ns.clone();
                 socket.on_disconnect(async move |_socket: SocketRef| {
-                    subs_disc.clear_on_disconnect(&gate_disc);
+                    subs_disc.clear_on_disconnect(&dmx_gate_disc, &sync_gate_disc);
                 });
 
                 // Setup raw WebSocket input triggers
                 let input_tx_inner = bus_ns.inputs.clone();
-                socket.on("input", async move |socketioxide::extract::Data(payload): socketioxide::extract::Data<SocketInputPayload>| {
-                    if let Some(cmd) = parse_socket_input(&payload.path, payload.value.unwrap_or(0.0)) {
+                socket.on("input", async move |socket: SocketRef, socketioxide::extract::Data(payload): socketioxide::extract::Data<SocketInputPayload>| {
+                    if let Some(cmd) = parse_socket_input(
+                        &payload.path,
+                        payload.value.unwrap_or(0.0),
+                        Some(socket.id.to_string()),
+                    ) {
                         let _ = input_tx_inner.send(cmd);
                     }
                 });
@@ -247,6 +261,7 @@ pub fn start_web_server(
             let show_events = show.clone();
             let fixtures_events = fixtures.clone();
             let state_events = bus.state.clone();
+            let midi_events = midi_manager.clone();
             let mut event_rx = bus.events.subscribe();
             tokio::spawn(async move {
                 loop {
@@ -276,13 +291,21 @@ pub fn start_web_server(
                                 let init_msg = {
                                     let current_fixtures = fixtures_events.read().unwrap().clone();
                                     let current_state = state_events.read().unwrap().clone();
+                                    let current_midi = midi_events.lock().unwrap().status();
                                     crate::input::display::init_payload(
                                         &show_events,
                                         &current_fixtures,
                                         current_state,
+                                        current_midi,
                                     )
                                 };
                                 let _ = io_events.emit("init", &init_msg).await;
+                            }
+                            EngineEvent::Warn(msg) => {
+                                let _ = io_events.emit("warn", &msg).await;
+                            }
+                            EngineEvent::Info(msg) => {
+                                let _ = io_events.emit("info", &msg).await;
                             }
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -327,28 +350,41 @@ pub fn start_web_server(
                 }
             });
 
-            // Broadcast SyncEvents from engine to all sockets
+            // Broadcast SyncEvents from engine to subscribed "sync" room clients
             let io_sync = io.clone();
+            let sync_gate_broadcast = sync_gate.clone();
             let mut sync_rx = bus.sync.subscribe();
             tokio::spawn(async move {
                 loop {
                     match sync_rx.recv().await {
-                        Ok(event) => match event {
-                            crate::input::SyncEvent::Level { target, value } => {
-                                let path = if target.starts_with("PB") {
-                                    format!("PB/Level/{}", &target[2..])
-                                } else {
-                                    format!("Level/{}", target)
-                                };
-                                let _ = io_sync.emit("sync", &json!({ "path": path, "value": value })).await;
+                        Ok(event) => {
+                            if sync_gate_broadcast.count() == 0 {
+                                continue;
                             }
-                            crate::input::SyncEvent::Button { target, pressed } => {
-                                let path = sync_button_path(&target);
-                                let _ = io_sync.emit("sync", &json!({ "path": path, "value": if pressed { 1.0 } else { 0.0 } })).await;
+                            let payload = json!({
+                                "path": event.target.to_path(),
+                                "value": event.value,
+                            });
+                            match &event.source {
+                                crate::input::InputTriggerSource::WebSocket(Some(sender_sid)) => {
+                                    let _ = io_sync
+                                        .within(SYNC_ROOM)
+                                        .except(sender_sid.clone())
+                                        .emit("sync", &payload)
+                                        .await;
+                                }
+                                _ => {
+                                    let _ = io_sync
+                                        .within(SYNC_ROOM)
+                                        .emit("sync", &payload)
+                                        .await;
+                                }
                             }
-                        },
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            log::warn!("Web sync stream lagged by {} events", n);
+                            if sync_gate_broadcast.count() > 0 {
+                                log::warn!("Web sync stream lagged by {} events", n);
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -357,6 +393,7 @@ pub fn start_web_server(
 
             let cmd_tx = bus.commands.clone();
             let parser_state_console = parser_state.clone();
+            let events_console = bus.events.clone();
             let app = Router::new()
                 .route(
                     "/console",
@@ -370,6 +407,7 @@ pub fn start_web_server(
                             Ok(None) => {}
                             Err(e) => {
                                 log::warn!("Console command error '{}': {}", cmd, e);
+                                let _ = events_console.send(EngineEvent::Warn(format!("'{}': {}", cmd, e)));
                             }
                         }
                         async { "OK" }
@@ -395,32 +433,117 @@ mod tests {
 
     #[test]
     fn test_socket_input_and_sync_roundtrip() {
-        let exec_cmd = parse_socket_input("Exec/1/1/1", 1.0).unwrap();
-        assert!(matches!(
-            &exec_cmd,
-            InputCommand::SetButton { target, pressed: true, .. } if target == "Exec 1.1.1"
-        ));
-        assert_eq!(sync_button_path("Exec 1.1.1"), "Exec/1/1/1");
+        use crate::input::{InputTriggerSource, PlaybackSyncAction, SyncTarget};
 
-        let pb_flash = parse_socket_input("PB/Flash/2", 1.0).unwrap();
-        assert!(matches!(
-            &pb_flash,
-            InputCommand::SetButton { target, pressed: true, .. } if target == "PB2"
-        ));
-        assert_eq!(sync_button_path("PB2"), "PB/Flash/2");
+        for (path, val, expected_target) in [
+            (
+                "/PB/1/Level",
+                0.5,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Level,
+                },
+            ),
+            (
+                "/PB/2/Flash",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB2".into(),
+                    action: PlaybackSyncAction::Flash,
+                },
+            ),
+            (
+                "/PB/1/Next",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Next,
+                },
+            ),
+            (
+                "/PB/1/Go",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Go,
+                },
+            ),
+            (
+                "/PB/1/Stop",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Stop,
+                },
+            ),
+            (
+                "/PB/1/Pause",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Pause,
+                },
+            ),
+            (
+                "/PB/1/Prev",
+                1.0,
+                SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Prev,
+                },
+            ),
+            (
+                "/Exec/x1",
+                1.0,
+                SyncTarget::Executor { id: "x1".into() },
+            ),
+            (
+                "/Global/tempo",
+                128.0,
+                SyncTarget::GlobalParam {
+                    name: "tempo".into(),
+                },
+            ),
+        ] {
+            let cmd = parse_socket_input(path, val, Some("sid-42".into()))
+                .unwrap_or_else(|| panic!("expected {} to parse", path));
+            match cmd {
+                InputCommand::Direct {
+                    target,
+                    value,
+                    source,
+                } => {
+                    assert_eq!(target, expected_target);
+                    assert!((value - val).abs() < 1e-5);
+                    assert_eq!(source, InputTriggerSource::WebSocket(Some("sid-42".into())));
+                    assert_eq!(target.to_path(), path);
+                }
+                other => panic!("unexpected cmd: {:?}", other),
+            }
+        }
 
-        let pb_lvl = parse_socket_input("PB/Level/3", 0.5).unwrap();
-        assert!(matches!(
-            &pb_lvl,
-            InputCommand::SetLevel { target, value, .. } if target == "PB3" && (*value - 0.5).abs() < 1e-5
-        ));
-
-        let dbo = parse_socket_input("DBO", 1.0).unwrap();
-        assert!(matches!(
-            &dbo,
-            InputCommand::SetButton { target, pressed: true, .. } if target == "DBO"
-        ));
-        assert_eq!(sync_button_path("DBO"), "DBO");
+        // Legacy paths and paths without leading `/` are rejected
+        for legacy in [
+            "PB/Level/1",
+            "PB/Flash/2",
+            "Exec/1/1/1",
+            "DBO",
+            "/DBO",
+            "PB/1/Level",
+            "Exec/x1",
+            "Global/tempo",
+            "/PB//Level",
+            "/PB/1/Unknown",
+            "/Exec/",
+            "/Global/",
+            "/Global/tempo/extra",
+        ] {
+            assert!(
+                parse_socket_input(legacy, 1.0, None).is_none(),
+                "expected legacy/invalid path '{}' to be rejected",
+                legacy
+            );
+        }
     }
 
     #[test]
@@ -431,42 +554,61 @@ mod tests {
         assert_eq!(parse_dmx_room("dmx:"), None);
         assert_eq!(parse_dmx_room("other"), None);
 
-        let gate = DmxSubscriptionGate::new();
-        assert_eq!(gate.count(), 0);
+        let dmx_gate = SubscriptionGate::new();
+        let sync_gate = SubscriptionGate::new();
+        assert_eq!(dmx_gate.count(), 0);
+        assert_eq!(sync_gate.count(), 0);
 
         let s1 = SocketSubscriptions::default();
         let s2 = SocketSubscriptions::default();
 
         // Subscribing twice on the same socket only increments once
-        assert_eq!(s1.subscribe("dmx:0", &gate), Some("dmx:0"));
-        assert_eq!(gate.count(), 1);
-        assert_eq!(s1.subscribe("dmx:0", &gate), Some("dmx:0"));
-        assert_eq!(gate.count(), 1);
+        assert_eq!(s1.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
+        assert_eq!(dmx_gate.count(), 1);
+        assert_eq!(sync_gate.count(), 0);
+        assert_eq!(s1.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
+        assert_eq!(dmx_gate.count(), 1);
+
+        // "sync" room (case-insensitive / trimmed) tracks independently from "dmx:0"
+        assert_eq!(s1.subscribe(" SYNC ", &dmx_gate, &sync_gate), Some("sync"));
+        assert_eq!(sync_gate.count(), 1);
+        assert_eq!(s1.subscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
+        assert_eq!(sync_gate.count(), 1);
+        assert_eq!(dmx_gate.count(), 1);
 
         // Unknown / unimplemented rooms are ignored
-        assert_eq!(s1.subscribe("dmx:1", &gate), None);
-        assert_eq!(s1.subscribe("foo", &gate), None);
-        assert_eq!(gate.count(), 1);
+        assert_eq!(s1.subscribe("dmx:1", &dmx_gate, &sync_gate), None);
+        assert_eq!(s1.subscribe("foo", &dmx_gate, &sync_gate), None);
+        assert_eq!(dmx_gate.count(), 1);
+        assert_eq!(sync_gate.count(), 1);
 
-        // Second socket increments count to 2
-        assert_eq!(s2.subscribe("dmx:0", &gate), Some("dmx:0"));
-        assert_eq!(gate.count(), 2);
+        // Second socket increments both gates to 2
+        assert_eq!(s2.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
+        assert_eq!(s2.subscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
+        assert_eq!(dmx_gate.count(), 2);
+        assert_eq!(sync_gate.count(), 2);
 
         // Unsubscribing s1 decrements to 1; duplicate unsubscribe is a no-op
-        assert_eq!(s1.unsubscribe("dmx:0", &gate), Some("dmx:0"));
-        assert_eq!(gate.count(), 1);
-        assert_eq!(s1.unsubscribe("dmx:0", &gate), None);
-        assert_eq!(gate.count(), 1);
+        assert_eq!(s1.unsubscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
+        assert_eq!(dmx_gate.count(), 1);
+        assert_eq!(s1.unsubscribe("dmx:0", &dmx_gate, &sync_gate), None);
+        assert_eq!(dmx_gate.count(), 1);
+        assert_eq!(s1.unsubscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
+        assert_eq!(sync_gate.count(), 1);
+        assert_eq!(s1.unsubscribe("sync", &dmx_gate, &sync_gate), None);
+        assert_eq!(sync_gate.count(), 1);
 
-        // Disconnecting s2 drains room and decrements to 0
-        s2.clear_on_disconnect(&gate);
-        assert_eq!(gate.count(), 0);
+        // Disconnecting s2 drains both rooms and decrements both gates to 0
+        s2.clear_on_disconnect(&dmx_gate, &sync_gate);
+        assert_eq!(dmx_gate.count(), 0);
+        assert_eq!(sync_gate.count(), 0);
         // Repeated disconnect cleanup never underflows
-        s2.clear_on_disconnect(&gate);
-        assert_eq!(gate.count(), 0);
+        s2.clear_on_disconnect(&dmx_gate, &sync_gate);
+        assert_eq!(dmx_gate.count(), 0);
+        assert_eq!(sync_gate.count(), 0);
 
         // Async wake on 0 -> 1 transition
-        let gate_arc = Arc::new(DmxSubscriptionGate::new());
+        let gate_arc = Arc::new(SubscriptionGate::new());
         let gate_wait = gate_arc.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()

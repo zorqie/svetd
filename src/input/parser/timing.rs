@@ -2,9 +2,9 @@ use crate::engine::command::{Hold, TimingSpec};
 use crate::engine::fx::EffectDuration;
 use crate::settings::TimeUnit;
 
-use super::fx::normalize_fx_call;
+use super::fx::{is_fx_call, normalize_fx_call};
 
-/// Split `s` by `/` only at parenthesis depth 0 (so inline `fx(cycle, 100/2s, ...)` stays intact).
+/// Split `s` by `/` only at parenthesis depth 0 (so inline `fx(bell, 100%/2s, ...)` stays intact).
 pub(super) fn split_top_level_slashes(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -126,7 +126,7 @@ pub(super) fn parse_release_timing_slots_with_unit(
 
 pub(super) fn normalize_duration_token(val: &str, default_unit: TimeUnit) -> String {
     let val = val.trim();
-    if val.starts_with("fx(") && val.ends_with(')') {
+    if is_fx_call(val) {
         return normalize_fx_call(val, default_unit);
     }
     if val.ends_with(['s', 'S', 'b', 'B']) {

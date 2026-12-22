@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn test_b034_stage_wash_default_value_and_live_origin_default() {
         let profile = Arc::new(
-            OflProfile::load("profiles/stage_wash_7x12w.json")
+            OflProfile::load("config/profiles/stage_wash_7x12w.json")
                 .expect("stage_wash_7x12w.json should load"),
         );
         let fix = Fixture::new("W1", 1, profile, 1);
@@ -481,7 +481,7 @@ mod tests {
         use crate::store::preset_store::{Preset, PresetKind};
 
         let profile = Arc::new(
-            OflProfile::load("profiles/3in1_pixel_bar.json")
+            OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
         let fix = Fixture::new("B1", 1, profile, 0);

@@ -1,0 +1,12 @@
+{
+  "devices": [
+    {
+      "id": "mc707",
+      "match": "MC-707",
+      "index": 0,
+      "surface": "mc707",
+      "enabled": true,
+      "connect_on_boot": true
+    }
+  ]
+}

@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn test_load_all_profiles_including_ofl_stage_wash() {
-        let stage = OflProfile::load("profiles/stage_wash_7x12w.json")
+        let stage = OflProfile::load("config/profiles/stage_wash_7x12w.json")
             .expect("stage_wash_7x12w.json should load cleanly");
         assert_eq!(stage.modes.len(), 2);
         assert_eq!(stage.modes[0].channels.len(), 10);
@@ -725,16 +725,16 @@ mod tests {
         assert_eq!(stage.available_channels["Shutter"].capabilities.len(), 2);
 
         for path in [
-            "profiles/generic_rgb.json",
-            "profiles/generic_rgbw.json",
-            "profiles/generic_rgbwauv.json",
-            "profiles/generic_moving_head.json",
+            "config/profiles/generic_rgb.json",
+            "config/profiles/generic_rgbw.json",
+            "config/profiles/generic_rgbwauv.json",
+            "config/profiles/generic_moving_head.json",
         ] {
             let p = OflProfile::load(path).unwrap_or_else(|| panic!("{} should load", path));
             assert!(p.available_channels["Red"].is_color(), "{} Red should be color", path);
         }
 
-        let mh = OflProfile::load("profiles/generic_moving_head.json").unwrap();
+        let mh = OflProfile::load("config/profiles/generic_moving_head.json").unwrap();
         assert!(mh.available_channels["Dimmer"].is_intensity());
     }
 
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn test_expand_stage_wash_modes() {
-        let stage = OflProfile::load("profiles/stage_wash_7x12w.json")
+        let stage = OflProfile::load("config/profiles/stage_wash_7x12w.json")
             .expect("stage_wash_7x12w.json should load cleanly");
 
         // Mode 0: 10-channel (no fine channels in mode; unused fineChannelAliases ignored)
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn test_expand_3in1_pixel_bar() {
-        let bar = OflProfile::load("profiles/3in1_pixel_bar.json")
+        let bar = OflProfile::load("config/profiles/3in1_pixel_bar.json")
             .expect("3in1_pixel_bar.json should load cleanly");
         let exp = bar.expand_mode(0).expect("75-channel mode should expand");
 
@@ -970,10 +970,10 @@ mod tests {
 
         // Generic profiles parity
         for (path, expected_slots) in [
-            ("profiles/generic_rgb.json", 3usize),
-            ("profiles/generic_rgbw.json", 4),
-            ("profiles/generic_rgbwauv.json", 6),
-            ("profiles/generic_moving_head.json", 6),
+            ("config/profiles/generic_rgb.json", 3usize),
+            ("config/profiles/generic_rgbw.json", 4),
+            ("config/profiles/generic_rgbwauv.json", 6),
+            ("config/profiles/generic_moving_head.json", 6),
         ] {
             let p = OflProfile::load(path).unwrap();
             let e = p.expand_mode(0).unwrap();

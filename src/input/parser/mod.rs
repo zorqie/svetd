@@ -105,6 +105,9 @@ pub(crate) fn parse_command_line_with_state(
         "load" if rest.is_empty() || rest.starts_with(' ') => {
             Ok(Some(vec![commands::parse_load(rest)?]))
         }
+        "midi" if rest.is_empty() || rest.starts_with(' ') => {
+            Ok(Some(vec![commands::parse_midi(rest)?]))
+        }
         "go" if rest.is_empty() || rest.starts_with([' ', '/']) => {
             Ok(Some(vec![commands::parse_go(rest, &mut resolver, default_unit)?]))
         }

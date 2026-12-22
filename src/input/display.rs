@@ -8,7 +8,8 @@ use crate::engine::command::{format_duration, AtValue, ChannelValue, Command, Ho
 use crate::engine::events::EngineSnapshot;
 use crate::engine::fixture::Fixture;
 use crate::engine::fx::{
-    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamId, ParamRef, SubEffectSpec,
+    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamId, ParamRef, PhaseSpread,
+    SubEffectSpec, WaveDirection, WaveShape,
 };
 use crate::engine::target::Target;
 use crate::param::executor::{Executor, ExecutorPage};
@@ -16,6 +17,7 @@ use crate::store::cue_list_store::{CueList, CueListStepConfig, CueListStore};
 use crate::store::cue_store::{Cue, CueStore};
 use crate::store::group_store::GroupStore;
 use crate::store::layout_store::LayoutStore;
+use crate::store::playback_store::PlaybackConfig;
 use crate::store::preset_store::{PresetKind, PresetStore};
 use crate::store::show::Show;
 
@@ -39,11 +41,20 @@ pub enum EffectFnView {
         duration: EffectDuration,
         easing: Easing,
     },
-    Cycle {
-        min: ParamRefView,
-        max: ParamRefView,
-        duration: EffectDuration,
-        easing: Easing,
+    Wave {
+        shape: WaveShape,
+        height: ParamRefView,
+        time: EffectDuration,
+        width: ParamRefView,
+        phase: PhaseSpread,
+        split: usize,
+        mirror: bool,
+        group_by: usize,
+        direction: WaveDirection,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        loops: Option<u32>,
     },
     Random {
         min: ParamRefView,
@@ -51,6 +62,8 @@ pub enum EffectFnView {
         duration: EffectDuration,
         easing: Easing,
         zero_return: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        beat_offset: Option<Value>,
     },
     Follow {
         source: ParamId,
@@ -74,7 +87,8 @@ pub struct EffectSpecView {
     #[serde(flatten)]
     pub effect: EffectFnView,
     pub op: MathOp,
-    pub width: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ease_param: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -128,16 +142,30 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
             duration: duration.clone(),
             easing: *easing,
         },
-        EffectFn::Cycle {
-            min,
-            max,
-            duration,
-            easing,
-        } => EffectFnView::Cycle {
-            min: param_ref_view(min),
-            max: param_ref_view(max),
-            duration: duration.clone(),
-            easing: *easing,
+        EffectFn::Wave {
+            shape,
+            height,
+            time,
+            width,
+            phase,
+            split,
+            mirror,
+            group_by,
+            direction,
+            offset,
+            loops,
+        } => EffectFnView::Wave {
+            shape: *shape,
+            height: param_ref_view(height),
+            time: time.clone(),
+            width: param_ref_view(width),
+            phase: *phase,
+            split: *split,
+            mirror: *mirror,
+            group_by: *group_by,
+            direction: *direction,
+            offset: (offset.abs() >= 1e-5).then(|| format_number_json(*offset)),
+            loops: *loops,
         },
         EffectFn::Random {
             min,
@@ -145,12 +173,14 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
             duration,
             easing,
             zero_return,
+            beat_offset,
         } => EffectFnView::Random {
             min: param_ref_view(min),
             max: param_ref_view(max),
             duration: duration.clone(),
             easing: *easing,
             zero_return: *zero_return,
+            beat_offset: (beat_offset.abs() >= 1e-5).then(|| format_number_json(*beat_offset)),
         },
         EffectFn::Follow {
             source,
@@ -183,7 +213,11 @@ pub fn effect_spec_view(
         name,
         effect: effect_fn_view(&spec.effect),
         op: spec.op,
-        width: format_number_json(spec.width),
+        width: if matches!(spec.effect, EffectFn::Wave { .. }) {
+            None
+        } else {
+            Some(format_number_json(spec.width))
+        },
         ease_param: spec.ease_param.clone(),
         sub_effects: spec.sub_effects.iter().map(sub_effect_spec_view).collect(),
     }
@@ -253,6 +287,12 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                             row.effect_spec = Some(effect_spec_view(spec, None, None));
                         }
                     }
+                }
+                Command::FxControl { target, control } => {
+                    row.op = "fx_control";
+                    row.target = target.format_web();
+                    row.tgt = target.format_cli();
+                    row.value = Some(json!(control.format_cli()));
                 }
                 Command::StopEffect { target } => {
                     row.op = "stop_effect";
@@ -354,6 +394,7 @@ pub struct SetupView {
     pub cues: Vec<CueView>,
     pub cuelists: Vec<CueListView>,
     pub presets: PresetStore,
+    pub playbacks: BTreeMap<String, PlaybackConfig>,
     pub executors: HashMap<String, Executor>,
     pub executor_pages: Vec<ExecutorPage>,
     pub universes: Vec<u16>,
@@ -364,6 +405,8 @@ pub struct InitPayload {
     pub setup: SetupView,
     pub profiles: BTreeMap<String, ProfileView>,
     pub state: EngineSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi: Vec<crate::input::midi::MidiDeviceStatus>,
 }
 
 pub fn heads_and_profiles(
@@ -524,12 +567,14 @@ pub fn init_payload(
     show: &Show,
     fixtures: &HashMap<String, Arc<Fixture>>,
     state: EngineSnapshot,
+    midi: Vec<crate::input::midi::MidiDeviceStatus>,
 ) -> InitPayload {
     let layouts = show.layouts.read().unwrap();
     let groups = show.groups.read().unwrap();
     let cues = show.cues.read().unwrap();
     let cuelists = show.cuelists.read().unwrap();
     let presets = show.presets.read().unwrap();
+    let playbacks = show.playbacks.read().unwrap();
     let executors = show.executors.read().unwrap();
 
     let (heads, profiles) = heads_and_profiles(fixtures, &layouts);
@@ -540,12 +585,18 @@ pub fn init_payload(
             cues: cue_views(&cues, &presets),
             cuelists: cue_list_views(&cuelists),
             presets: presets.clone(),
+            playbacks: playbacks
+                .playbacks
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             executors: executors.executors.clone(),
             executor_pages: executors.pages.clone(),
             universes: vec![0],
         },
         profiles,
         state,
+        midi,
     }
 }
 
@@ -610,8 +661,8 @@ mod tests {
         assert_eq!(j4["missing"], true);
         assert_eq!(j4["value"], "Purpel");
 
-        // W5: 1..3@fx(cycle,0,255,1s)
-        let r5 = command_rows(&parse_with("1..3@fx(cycle,0,255,1s)"), &presets);
+        // W5: 1..3@fx(tri,h=100%,t=1s,op=abs)
+        let r5 = command_rows(&parse_with("1..3@fx(tri,h=100%,t=1s,op=abs)"), &presets);
         let j5 = serde_json::to_value(&r5[0]).unwrap();
         assert_eq!(j5["target"], "1..3");
         assert_eq!(j5["tgt"], "1..3");
@@ -620,13 +671,12 @@ mod tests {
         let fx = &j5["effect_spec"];
         assert_eq!(fx["id"], Value::Null);
         assert_eq!(fx["name"], Value::Null);
-        assert_eq!(fx["kind"], "cycle");
-        assert_eq!(fx["min"], 0);
-        assert_eq!(fx["max"], 255);
-        assert_eq!(fx["duration"], "1s");
-        assert_eq!(fx["easing"], "Linear");
-        assert_eq!(fx["op"], "Replace");
-        assert_eq!(fx["width"], 100);
+        assert_eq!(fx["kind"], "wave");
+        assert_eq!(fx["shape"], "triangle");
+        assert_eq!(fx["height"], 100);
+        assert_eq!(fx["time"], "1s");
+        assert_eq!(fx["op"], "Abs");
+        assert_eq!(fx.get("width"), Some(&json!(100)));
         assert_eq!(fx.get("sub_effects"), None);
     }
 
@@ -639,14 +689,22 @@ mod tests {
                 duration: EffectDuration::beats(2.0),
                 easing: Easing::Sine,
                 zero_return: true,
+                beat_offset: 0.0,
             },
             op: MathOp::Add,
             sub_effects: vec![SubEffectSpec {
-                effect: EffectFn::Cycle {
-                    min: ParamRef::Literal(50.0),
-                    max: ParamRef::Literal(255.0),
-                    duration: EffectDuration::seconds(4.0),
-                    easing: Easing::Linear,
+                effect: EffectFn::Wave {
+                    shape: WaveShape::Triangle,
+                    height: ParamRef::Literal(100.0),
+                    time: EffectDuration::seconds(4.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(100.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Forward,
+                    offset: 0.0,
+                    loops: None,
                 },
                 op: MathOp::Replace,
             }],
@@ -666,10 +724,11 @@ mod tests {
         assert_eq!(j["zero_return"], true);
         assert_eq!(j["op"], "Add");
         assert_eq!(j["width"], 50);
-        assert_eq!(j["sub_effects"][0]["kind"], "cycle");
-        assert_eq!(j["sub_effects"][0]["min"], 50);
-        assert_eq!(j["sub_effects"][0]["max"], 255);
-        assert_eq!(j["sub_effects"][0]["op"], "Replace");
+        assert_eq!(j["sub_effects"][0]["kind"], "wave");
+        assert_eq!(j["sub_effects"][0]["shape"], "triangle");
+        assert_eq!(j["sub_effects"][0]["height"], 100);
+        assert_eq!(j["sub_effects"][0]["time"], "4s");
+        assert_eq!(j["sub_effects"][0]["op"], "Abs");
     }
 
     #[test]
@@ -736,8 +795,8 @@ mod tests {
     fn test_b034_profile_view_uses_expanded_mode_channels() {
         use crate::engine::profile::OflProfile;
 
-        let stage = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
-        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let stage = Arc::new(OflProfile::load("config/profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("config/profiles/3in1_pixel_bar.json").unwrap());
         let fixtures = HashMap::from([
             ("W1".into(), Arc::new(Fixture::new("W1", 1, stage, 1))),
             ("B1".into(), Arc::new(Fixture::new("B1", 20, bar, 0))),
@@ -895,17 +954,17 @@ mod tests {
         assert_eq!(jl["missing"], false);
         assert_eq!(jl["value"], "Locate");
 
-        let r_inline = command_rows(&parse_with("f1@fx(cycle, 100/2s, sine, 1:2b)/3s"), &presets);
+        let r_inline = command_rows(&parse_with("f1@fx(bell, 100%/2s, 1:2b)/3s"), &presets);
         let ji = serde_json::to_value(&r_inline[0]).unwrap();
         assert_eq!(ji["ease_in"], "3s");
-        assert_eq!(ji["effect_spec"]["kind"], "cycle");
-        assert_eq!(ji["effect_spec"]["max"], json!({ "sub_effect": 0 }));
-        assert_eq!(ji["effect_spec"]["duration"], "0.5b");
+        assert_eq!(ji["effect_spec"]["kind"], "wave");
+        assert_eq!(ji["effect_spec"]["height"], json!({ "sub_effect": 0 }));
+        assert_eq!(ji["effect_spec"]["time"], "0.5b");
         assert_eq!(ji["effect_spec"]["sub_effects"][0]["kind"], "ease");
         assert_eq!(ji["effect_spec"]["sub_effects"][0]["to_val"], 100);
         assert_eq!(ji["effect_spec"]["sub_effects"][0]["duration"], "2s");
 
-        let r_ep = command_rows(&parse_with("f1@fx(cycle, 100, 255, 1s, ease_param=min)/2s"), &presets);
+        let r_ep = command_rows(&parse_with("f1@fx(rnd, 100, 255, 1s, ease_param=min)/2s"), &presets);
         let jep = serde_json::to_value(&r_ep[0]).unwrap();
         assert_eq!(jep["ease_in"], "2s");
         assert_eq!(jep["effect_spec"]["ease_param"], "min");
@@ -951,9 +1010,34 @@ mod tests {
                 priority: 80,
             },
         );
+        show.playbacks.write().unwrap().playbacks.insert(
+            "PB1".into(),
+            PlaybackConfig {
+                name: "PB1".into(),
+                cue_list: Some("s1".into()),
+                priority: 50,
+                min: 0.0,
+                max: 255.0,
+                at_min: Some(crate::store::playback_store::PlayCommand::Stop),
+                above_min: Some(crate::store::playback_store::PlayCommand::Go),
+                at_max: None,
+                below_max: None,
+            },
+        );
 
-        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default());
+        let midi_status = vec![crate::input::midi::MidiDeviceStatus {
+            id: "mc707".into(),
+            match_pattern: "MC-707".into(),
+            index: 0,
+            surface: "mc707".into(),
+            enabled: true,
+            connected_port: Some("MC-707".into()),
+            last_error: None,
+        }];
+        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default(), midi_status);
         let j = serde_json::to_value(&payload).unwrap();
+        assert_eq!(j["midi"][0]["id"], "mc707");
+        assert_eq!(j["midi"][0]["connected_port"], "MC-707");
         assert_eq!(j["setup"]["cuelists"][0]["priority"], 75);
         assert_eq!(j["setup"]["cuelists"][0]["ease_in"], "1.5s");
         assert_eq!(j["setup"]["cuelists"][0]["ease_out"], "2.5s");
@@ -962,6 +1046,10 @@ mod tests {
         assert_eq!(j["setup"]["universes"], json!([0]));
         assert_eq!(j["setup"]["presets"]["Red"]["kind"], "Color");
         assert_eq!(j["setup"]["presets"]["Red"]["params"]["Red"], 100.0);
+        assert!(j["setup"]["playbacks"].is_object());
+        assert_eq!(j["setup"]["playbacks"]["PB1"]["cue_list"], "s1");
+        assert_eq!(j["setup"]["playbacks"]["PB1"]["above_min"], "Go");
+        assert_eq!(j["setup"]["playbacks"]["PB1"]["at_min"], "Stop");
         assert_eq!(j["setup"]["executors"]["x1"]["ease_in"], "1s");
         assert_eq!(j["setup"]["executors"]["x1"]["ease_out"], "2s");
         assert_eq!(j["setup"]["executors"]["x1"]["priority"], 80);
@@ -1027,22 +1115,22 @@ mod tests {
         use crate::engine::profile::OflProfile;
         use crate::store::cue_store::Cue;
 
-        let sw = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
-        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
+        let sw = Arc::new(OflProfile::load("config/profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("config/profiles/3in1_pixel_bar.json").unwrap());
         let fixtures = HashMap::from([
             ("F1".into(), Arc::new(Fixture::new("F1", 1, sw, 1))),
             ("F2".into(), Arc::new(Fixture::new("F2", 21, bar, 0))),
         ]);
 
         let show = Show::default();
-        *show.presets.write().unwrap() = PresetStore::load_from_file("config/presets.json");
+        *show.presets.write().unwrap() = PresetStore::load_from_file("config/show/presets.json");
 
         let mut st = ParserState::default();
         st.set_fixture_cells(&fixtures);
         let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
         let raw_cmds = [
             "f2.p1..16@red",
-            "f2.rgb.red@fx(cycle,0,255,1s)",
+            "f2.rgb.red@fx(tri,h=100%,t=1s,op=abs)",
             "f2.p3.red@100",
         ];
         let mut parsed = Vec::new();
@@ -1053,7 +1141,7 @@ mod tests {
         q1.commands = raw_cmds.iter().map(|s| s.to_string()).collect();
         show.cues.write().unwrap().cues.insert("q1".into(), q1);
 
-        let payload = init_payload(&show, &fixtures, EngineSnapshot::default());
+        let payload = init_payload(&show, &fixtures, EngineSnapshot::default(), Vec::new());
         let j = serde_json::to_value(&payload).unwrap();
 
         let sw_ch = j["profiles"]["Stage Wash 12W x 7"]["channels"]
@@ -1080,7 +1168,7 @@ mod tests {
         assert_eq!(rows[0]["kind"], "Color");
         assert_eq!(rows[0]["value"], "red");
         assert_eq!(rows[1]["tgt"], "F2.RGB.Red");
-        assert_eq!(rows[1]["effect_spec"]["kind"], "cycle");
+        assert_eq!(rows[1]["effect_spec"]["kind"], "wave");
         assert_eq!(rows[2]["tgt"], "F2.P3.Red");
         assert_eq!(rows[2]["value"], 100);
     }
@@ -1089,9 +1177,9 @@ mod tests {
     fn test_profile_view_params_cells_and_groups() {
         use crate::engine::profile::OflProfile;
 
-        let sw = Arc::new(OflProfile::load("profiles/stage_wash_7x12w.json").unwrap());
-        let bar = Arc::new(OflProfile::load("profiles/3in1_pixel_bar.json").unwrap());
-        let rgb = Arc::new(OflProfile::load("profiles/generic_rgb.json").unwrap());
+        let sw = Arc::new(OflProfile::load("config/profiles/stage_wash_7x12w.json").unwrap());
+        let bar = Arc::new(OflProfile::load("config/profiles/3in1_pixel_bar.json").unwrap());
+        let rgb = Arc::new(OflProfile::load("config/profiles/generic_rgb.json").unwrap());
 
         let fixtures = HashMap::from([
             ("F1".into(), Arc::new(Fixture::new("F1", 1, sw, 1))),
@@ -1162,5 +1250,74 @@ mod tests {
         assert_eq!(groups["Beams"][11], "Beam_12");
         assert_eq!(groups["RGB"][0], "P1");
         assert_eq!(groups["RGB"][15], "P16");
+    }
+
+    #[test]
+    fn test_b048_wave_fx_control_and_short_mathop_views() {
+        use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
+
+        let wave_spec = EffectSpec {
+            effect: EffectFn::Wave {
+                shape: WaveShape::Bell,
+                height: ParamRef::Literal(-50.0),
+                time: EffectDuration::beats(0.25),
+                width: ParamRef::Literal(200.0),
+                phase: PhaseSpread::Percent(-100.0),
+                split: 2,
+                mirror: true,
+                group_by: 2,
+                direction: WaveDirection::Bounce,
+                offset: 0.5,
+                loops: Some(1),
+            },
+            op: MathOp::Multiply,
+            sub_effects: vec![],
+            width: 100.0,
+            ease_param: None,
+        };
+
+        let view = effect_spec_view(&wave_spec, None, None);
+        let j = serde_json::to_value(&view).unwrap();
+        assert_eq!(j["kind"], "wave");
+        assert_eq!(j["shape"], "bell");
+        assert_eq!(j["height"], -50);
+        assert_eq!(j["time"], "0.25b");
+        assert_eq!(j["width"], 200, "Wave.width must not collide with EffectSpecView.width");
+        assert_eq!(j["phase"], json!({ "percent": -100.0 }));
+        assert_eq!(j["split"], 2);
+        assert_eq!(j["mirror"], true);
+        assert_eq!(j["group_by"], 2);
+        assert_eq!(j["direction"], "bounce");
+        assert_eq!(j["offset"], 0.5);
+        assert_eq!(j["loops"], 1);
+        assert_eq!(j["op"], "Mul");
+
+        let presets = PresetStore::default();
+        let cmds = vec![
+            TimedCommand::untimed(Command::FxControl {
+                target: Target::Fixtures(vec!["F1".into(), "F2".into()]),
+                control: FxControl::Mutate(vec![
+                    FxParamPatch::Time(FxPatchValue::Multiply(2.0)),
+                    FxParamPatch::Height(FxPatchValue::Multiply(0.5)),
+                ]),
+            }),
+            TimedCommand::untimed(Command::FxControl {
+                target: Target::Fixtures(vec!["F1".into()]),
+                control: FxControl::Pause,
+            }),
+        ];
+        let rows = command_rows(&cmds, &presets);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].op, "fx_control");
+        assert_eq!(rows[0].tgt, "F1,F2");
+        assert_eq!(rows[0].value, Some(json!("fx(t=2x,h=0.5x)")));
+        assert_eq!(rows[1].op, "fx_control");
+        assert_eq!(rows[1].tgt, "F1");
+        assert_eq!(rows[1].value, Some(json!("fx(pause)")));
+
+        assert_eq!(serde_json::to_value(MathOp::Add).unwrap(), "Add");
+        assert_eq!(serde_json::to_value(MathOp::Subtract).unwrap(), "Sub");
+        assert_eq!(serde_json::to_value(MathOp::Multiply).unwrap(), "Mul");
+        assert_eq!(serde_json::to_value(MathOp::Replace).unwrap(), "Abs");
     }
 }

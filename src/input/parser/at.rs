@@ -1,5 +1,5 @@
 use crate::engine::command::{
-    AtValue, ChannelValue, Command, CueOrId, SystemCommand, TimedCommand, TimingSpec,
+    AtValue, ChannelValue, Command, CueOrId, FxControl, SystemCommand, TimedCommand, TimingSpec,
 };
 use crate::engine::fx::EffectSpec;
 use crate::engine::target::Target;
@@ -7,7 +7,7 @@ use crate::settings::TimeUnit;
 use crate::store::cue_store::Cue;
 
 use super::ParserState;
-use super::fx::{normalize_fx_call, parse_fx_spec};
+use super::fx::{is_fx_call, normalize_fx_call, parse_fx_expr, ParsedFx};
 use super::target::{parse_target, split_target};
 use super::timing::{parse_activation_timing_slots_with_unit, split_top_level_slashes};
 
@@ -73,7 +73,7 @@ fn normalize_raw_command_line(
     };
     let slash_parts = split_top_level_slashes(action_part.trim());
     let raw_val = slash_parts[0].trim();
-    let norm_val = if raw_val.starts_with("fx(") && raw_val.ends_with(')') {
+    let norm_val = if is_fx_call(raw_val) {
         normalize_fx_call(raw_val, default_unit)
     } else {
         raw_val.to_string()
@@ -176,13 +176,17 @@ fn parse_command_inner(
         Level(f32),
         Preset(String),
         Effect(EffectSpec),
+        FxControl(FxControl),
     }
 
-    let (parsed_val, timing) = if val_raw.starts_with("fx(") && val_raw.ends_with(')') {
+    let (parsed_val, timing) = if is_fx_call(val_raw) {
         let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
-        let spec = parse_fx_spec(val_raw, default_unit)
-            .ok_or_else(|| "Invalid fx() specification".to_string())?;
-        (ParsedVal::Effect(spec), timing)
+        match parse_fx_expr(val_raw, default_unit)
+            .ok_or_else(|| "Invalid fx() specification".to_string())?
+        {
+            ParsedFx::Spec(spec) => (ParsedVal::Effect(spec), timing),
+            ParsedFx::Control(ctrl) => (ParsedVal::FxControl(ctrl), timing),
+        }
     } else if let Some(saved_spec) = state.saved_effects.get(val_raw) {
         let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
         (ParsedVal::Effect(saved_spec.clone()), timing)
@@ -211,6 +215,13 @@ fn parse_command_inner(
         (pv, timing)
     };
 
+    if let ParsedVal::FxControl(control) = parsed_val {
+        return Ok(Some(vec![TimedCommand::new(
+            Command::FxControl { target, control },
+            timing,
+        )]));
+    }
+
     let (ch_opt, at_opt) = split_target(&target)?;
     let mut out = Vec::new();
 
@@ -221,6 +232,7 @@ fn parse_command_inner(
             ParsedVal::Preset(name) => {
                 return Err(format!("Presets ('{}') cannot be applied to raw channels", name));
             }
+            ParsedVal::FxControl(_) => unreachable!(),
         };
         out.push(TimedCommand::new(
             Command::Channel {
@@ -236,6 +248,7 @@ fn parse_command_inner(
             ParsedVal::Level(n) => AtValue::Level(n),
             ParsedVal::Preset(name) => AtValue::Preset(name),
             ParsedVal::Effect(spec) => AtValue::Effect(spec),
+            ParsedVal::FxControl(_) => unreachable!(),
         };
         out.push(TimedCommand::new(
             Command::At {

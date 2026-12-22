@@ -1,4 +1,4 @@
-use crate::engine::command::{CueOrId, SystemCommand};
+use crate::engine::command::{CueOrId, MidiCommand, SystemCommand};
 use crate::settings::TimeUnit;
 use crate::store::show::{LoadTarget, StoreKind};
 
@@ -244,4 +244,60 @@ pub(super) fn parse_sub(
         target,
         timing,
     })
+}
+
+pub(super) fn parse_midi(rest: &str) -> Result<SystemCommand, String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(sub) = tokens.first() else {
+        return Err(
+            "Usage: midi <list|status|connect <id>|disconnect <id>|surface <id> <surface>>"
+                .to_string(),
+        );
+    };
+    let cmd = match sub.to_ascii_lowercase().as_str() {
+        "list" => {
+            if tokens.len() != 1 {
+                return Err("Usage: midi list".to_string());
+            }
+            MidiCommand::List
+        }
+        "status" => {
+            if tokens.len() != 1 {
+                return Err("Usage: midi status".to_string());
+            }
+            MidiCommand::Status
+        }
+        "connect" => {
+            if tokens.len() != 2 {
+                return Err("Usage: midi connect <id>".to_string());
+            }
+            MidiCommand::Connect {
+                id: tokens[1].to_string(),
+            }
+        }
+        "disconnect" => {
+            if tokens.len() != 2 {
+                return Err("Usage: midi disconnect <id>".to_string());
+            }
+            MidiCommand::Disconnect {
+                id: tokens[1].to_string(),
+            }
+        }
+        "surface" => {
+            if tokens.len() != 3 {
+                return Err("Usage: midi surface <id> <surface>".to_string());
+            }
+            MidiCommand::SetSurface {
+                id: tokens[1].to_string(),
+                surface: tokens[2].to_string(),
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unknown midi subcommand '{}'. Usage: midi <list|status|connect <id>|disconnect <id>|surface <id> <surface>>",
+                other
+            ));
+        }
+    };
+    Ok(SystemCommand::Midi(cmd))
 }

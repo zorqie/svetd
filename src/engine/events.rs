@@ -57,6 +57,8 @@ pub enum EngineEvent {
         rows: Vec<CommandRow>,
     },
     ShowReloaded,
+    Warn(String),
+    Info(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -170,12 +172,13 @@ impl LifecycleTracker {
                     SrcState::Active => LifecycleState::Active,
                     SrcState::Releasing => LifecycleState::Releasing,
                 };
+                let root = orig.root();
                 origin_states
-                    .entry(orig.clone())
+                    .entry(root.clone())
                     .and_modify(|s| *s = s.merge(ls))
                     .or_insert(ls);
                 origin_param_states
-                    .entry((orig.clone(), pid))
+                    .entry((root.clone(), pid))
                     .and_modify(|s| *s = s.merge(ls))
                     .or_insert(ls);
             }
@@ -185,13 +188,14 @@ impl LifecycleTracker {
             if *phase_state == LifecycleState::Inactive {
                 continue;
             }
+            let root = orig.root();
             origin_states
-                .entry(orig.clone())
+                .entry(root.clone())
                 .and_modify(|s| *s = s.merge(*phase_state))
                 .or_insert(*phase_state);
             for &pid in pids {
                 origin_param_states
-                    .entry((orig.clone(), pid))
+                    .entry((root.clone(), pid))
                     .and_modify(|s| *s = s.merge(*phase_state))
                     .or_insert(*phase_state);
             }

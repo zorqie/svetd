@@ -205,7 +205,13 @@ fn resolve_strict_group(group_store: &GroupStore, head: &str) -> Option<String> 
     {
         return Some(id.clone());
     }
-    group_store.resolve_id_by_name(id_str)
+    if let Some(id) = group_store.resolve_id_by_name(id_str) {
+        return Some(id);
+    }
+    if id_str.eq_ignore_ascii_case("all") {
+        return Some("gAll".to_string());
+    }
+    None
 }
 
 fn fixture_token_has_param(
@@ -257,32 +263,30 @@ fn target_has_param(
         Target::Fixtures(fxs) => fxs
             .iter()
             .any(|tok| fixture_token_has_param(tok, param_name, fixtures)),
-        Target::Groups(gs) => {
-            let Some(gs_arc) = groups else {
-                return false;
-            };
-            let Ok(store) = gs_arc.read() else {
-                return false;
-            };
-            gs.iter().any(|g_name| {
-                let g_id = store
-                    .groups
-                    .iter()
-                    .find(|(id, g)| {
+        Target::Groups(gs) => gs.iter().any(|g_name| {
+            if let Some(gs_arc) = groups {
+                if let Ok(store) = gs_arc.read() {
+                    if let Some((_, g)) = store.groups.iter().find(|(id, g)| {
                         id.eq_ignore_ascii_case(g_name)
                             || g.name.eq_ignore_ascii_case(g_name)
                             || (g_name.to_lowercase().starts_with('g')
                                 && (id.eq_ignore_ascii_case(&g_name[1..])
                                     || g.name.eq_ignore_ascii_case(&g_name[1..])))
-                    })
-                    .map(|(id, _)| id);
-                g_id.and_then(|id| store.groups.get(id)).is_some_and(|g| {
-                    g.heads
-                        .iter()
-                        .any(|tok| fixture_token_has_param(tok, param_name, fixtures))
-                })
-            })
-        }
+                    }) {
+                        return g
+                            .heads
+                            .iter()
+                            .any(|tok| fixture_token_has_param(tok, param_name, fixtures));
+                    }
+                }
+            }
+            if g_name.eq_ignore_ascii_case("gAll") || g_name.eq_ignore_ascii_case("all") {
+                return fixtures
+                    .keys()
+                    .any(|tok| fixture_token_has_param(tok, param_name, fixtures));
+            }
+            false
+        }),
         Target::Mixed(items) => items
             .iter()
             .any(|item| target_has_param(item, param_name, fixtures, groups)),
@@ -338,7 +342,12 @@ pub(super) fn parse_target(
                     .next()
                     .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
                 {
-                    resolver("g", id_str)
+                    let res = resolver("g", id_str);
+                    if res.eq_ignore_ascii_case("gall") {
+                        "gAll".to_string()
+                    } else {
+                        res
+                    }
                 } else {
                     format!("g{}", id_str)
                 };

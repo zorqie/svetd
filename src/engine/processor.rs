@@ -68,6 +68,7 @@ pub struct CommandProcessor {
     pub ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
     timed_effects: Vec<TimedEffectEntry>,
     active_executors: HashMap<String, ActiveExecutor>,
+    midi_manager: Option<crate::input::midi::SharedMidiManager>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub show: Arc<Show>,
     #[allow(dead_code)] // unused until G7 (generic param command, e.g. global.tempo)
@@ -80,6 +81,8 @@ pub struct CommandProcessor {
     lifecycle: LifecycleTracker,
     event_tx: Option<tokio::sync::broadcast::Sender<EngineEvent>>,
     state_snapshot: Arc<RwLock<EngineSnapshot>>,
+    alternate_wave_toggle: HashMap<(Origin, Vec<ParamId>), bool>,
+    wave_rng_state: u64,
 }
 
 /// Phase 1/2 easeability rules:
@@ -108,6 +111,21 @@ pub fn is_fixture_param_easeable(fix: &Fixture, param_name: &str) -> bool {
         return true;
     }
     false
+}
+
+fn sorted_fixture_ids(fixtures: &HashMap<String, Arc<Fixture>>) -> Vec<String> {
+    let parse_fnum = |s: &str| -> Option<u32> {
+        let rest = s.strip_prefix('F').or_else(|| s.strip_prefix('f'))?;
+        rest.parse::<u32>().ok()
+    };
+    let mut ids: Vec<String> = fixtures.keys().cloned().collect();
+    ids.sort_by(|a, b| match (parse_fnum(a), parse_fnum(b)) {
+        (Some(na), Some(nb)) => na.cmp(&nb).then_with(|| a.cmp(b)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+    });
+    ids
 }
 
 struct ResolvedFixtureTarget {
@@ -222,6 +240,7 @@ impl CommandProcessor {
             ptr_to_param_id,
             timed_effects: Vec::new(),
             active_executors: HashMap::new(),
+            midi_manager: None,
             effect_engine,
             show,
             timing,
@@ -233,6 +252,8 @@ impl CommandProcessor {
             lifecycle: LifecycleTracker::default(),
             event_tx: None,
             state_snapshot: Arc::new(RwLock::new(EngineSnapshot::default())),
+            alternate_wave_toggle: HashMap::new(),
+            wave_rng_state: 0xD1B5_4A32_D192_ED03,
         }
     }
 
@@ -244,6 +265,10 @@ impl CommandProcessor {
         *snapshot.write().unwrap() = self.lifecycle.snapshot();
         self.event_tx = Some(tx);
         self.state_snapshot = snapshot;
+    }
+
+    pub fn attach_midi_manager(&mut self, mgr: crate::input::midi::SharedMidiManager) {
+        self.midi_manager = Some(mgr);
     }
 
     pub fn is_live_empty(&self) -> bool {
@@ -261,7 +286,7 @@ impl CommandProcessor {
         use crate::store::show::{LoadTarget, LoadedStore, ShowData};
 
         if !self.is_live_empty() {
-            let msg = "Refusing load: Live is not empty".to_string();
+            let msg = "Unable to load: output is active (run 'clear all' first)".to_string();
             log::warn!("{}", msg);
             return Err(msg);
         }
@@ -295,6 +320,7 @@ impl CommandProcessor {
                 *self.show.layouts.write().unwrap() = data.layouts;
                 *self.show.playbacks.write().unwrap() = data.playbacks;
                 *self.show.executors.write().unwrap() = data.executors;
+                *self.show.bindings.write().unwrap() = data.bindings;
             }
             LoadTarget::Store(kind) => {
                 let loaded =
@@ -315,6 +341,7 @@ impl CommandProcessor {
                     LoadedStore::Layouts(s) => *self.show.layouts.write().unwrap() = s,
                     LoadedStore::Playbacks(s) => *self.show.playbacks.write().unwrap() = s,
                     LoadedStore::Executors(s) => *self.show.executors.write().unwrap() = s,
+                    LoadedStore::Bindings(s) => *self.show.bindings.write().unwrap() = s,
                 }
             }
         }
@@ -371,6 +398,13 @@ impl CommandProcessor {
             self.show.cues.write().unwrap().reparse_all(&st);
         }
 
+        let (active_levels, active_buttons) = self.show.bindings.read().unwrap().active_control_ids();
+        if let Some(ref mgr) = self.midi_manager {
+            mgr.lock()
+                .unwrap()
+                .update_active_mask(active_levels, active_buttons);
+        }
+
         let had_pgm = !self.lifecycle.snapshot().pgm.commands.is_empty();
         self.lifecycle.reset();
         let mut events = Vec::new();
@@ -398,6 +432,18 @@ impl CommandProcessor {
             for ev in events {
                 let _ = tx.send(ev);
             }
+        }
+    }
+
+    fn emit_warn(&self, msg: impl Into<String>) {
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(EngineEvent::Warn(msg.into()));
+        }
+    }
+
+    fn emit_info(&self, msg: impl Into<String>) {
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(EngineEvent::Info(msg.into()));
         }
     }
 
@@ -633,7 +679,7 @@ impl CommandProcessor {
                             self.programmer.clear();
                             let pgm_orig = Origin::Cue("pgm".to_string());
                             self.release_timed_effects_for_origins(
-                                |o| o == &pgm_orig,
+                                |o| o.is_or_child_of(&pgm_orig),
                                 None,
                                 CancelScheduled::MatchingOrigins,
                                 &timing,
@@ -655,7 +701,7 @@ impl CommandProcessor {
                             self.blind.clear();
                             let blind_orig = Origin::Cue("blind".to_string());
                             self.release_timed_effects_for_origins(
-                                |o| o == &blind_orig,
+                                |o| o.is_or_child_of(&blind_orig),
                                 None,
                                 CancelScheduled::MatchingOrigins,
                                 &timing,
@@ -684,7 +730,7 @@ impl CommandProcessor {
                                 current_beat,
                             );
                             self.release_timed_effects_for_origins(
-                                |o| match o {
+                                |o| match o.root() {
                                     Origin::Default => false,
                                     Origin::Cue(id) => id != "pgm" && id != "blind",
                                     _ => true,
@@ -739,7 +785,10 @@ impl CommandProcessor {
                     let mut store = self.show.cues.write().unwrap();
                     let new_id = if let Some(i) = id {
                         if store.cues.contains_key(&i) {
-                            log::warn!("Cue ID {} already exists, cannot overwrite.", i);
+                            drop(store);
+                            let msg = format!("Cue ID {} already exists, cannot overwrite.", i);
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
                             continue;
                         }
                         i
@@ -763,12 +812,13 @@ impl CommandProcessor {
                     drop(store);
                     self.show.save_cues();
                     log::info!("Saved as {} [{}]", new_id, name);
+                    self.emit_info(format!("Saved cue {} ({})", new_id, name));
                 }
                 SystemCommand::SwapWorkspaces => {
                     std::mem::swap(&mut self.programmer, &mut self.blind);
                     let pgm_orig = Origin::Cue("pgm".to_string());
                     self.release_timed_effects_for_origins(
-                        |o| o == &pgm_orig,
+                        |o| o.is_or_child_of(&pgm_orig),
                         None,
                         CancelScheduled::MatchingOrigins,
                         &TimingSpec::default(),
@@ -786,12 +836,12 @@ impl CommandProcessor {
                         bpm,
                     );
                     let flat = self.flatten_commands(
+                        &pgm_orig,
                         &self.programmer.commands.clone(),
                         &TimingSpec::default(),
                         false,
                     );
                     let _ = self.activate_flat_commands_into(
-                        &pgm_orig,
                         self.programmer_priority,
                         &flat,
                         &mut update,
@@ -812,70 +862,32 @@ impl CommandProcessor {
                             let store = self.show.cues.read().unwrap();
                             self.programmer.remove_origin(&resolved_id, &store);
                         }
-                        let pgm_orig = Origin::Cue("pgm".to_string());
-                        let removed_params = self
-                            .programmer
-                            .cue_params
-                            .remove(&resolved_id)
-                            .unwrap_or_default();
-
-                        if !removed_params.is_empty() {
-                            let flat = self.flatten_commands(
-                                &self.programmer.commands,
-                                &TimingSpec::default(),
-                                false,
-                            );
-                            let (covered_values, covered_fx) = self.collect_covered_state(&flat);
-
-                            let to_release: HashSet<ParamId> = removed_params
-                                .iter()
-                                .copied()
-                                .filter(|pid| {
-                                    !covered_values.contains_key(pid) && !covered_fx.contains(pid)
-                                })
-                                .collect();
-
-                            let mut update = WorkspaceUpdate::default();
-                            if !to_release.is_empty() {
-                                self.release_timed_effects_for_origins(
-                                    |o| o == &pgm_orig,
-                                    Some(&to_release),
-                                    CancelScheduled::None,
-                                    &timing,
-                                    now,
-                                    current_beat,
-                                    bpm,
-                                );
-                                update.extend(self.live_workspace.release_origin(
-                                    &pgm_orig,
-                                    Some(&to_release),
-                                    CancelScheduled::None,
-                                    &timing,
-                                    now,
-                                    current_beat,
-                                    bpm,
-                                ));
-                            }
-
-                            // A10: Re-activate remaining programmer commands on params that `sub qN` left covered.
-                            for pid in removed_params {
-                                if let Some((param, val, env)) = covered_values.get(&pid) {
-                                    update.extend(self.live_workspace.activate(
-                                        pid,
-                                        param,
-                                        pgm_orig.clone(),
-                                        self.programmer_priority,
-                                        *val,
-                                        env.clone(),
-                                        now,
-                                        current_beat,
-                                        bpm,
-                                    ));
-                                }
-                            }
-
-                            self.apply_workspace_updates(update, now, current_beat, bpm);
+                        {
+                            let store = self.show.cues.read().unwrap();
+                            self.programmer.remove_origin(&resolved_id, &store);
                         }
+                        let pgm_orig = Origin::Cue("pgm".to_string());
+                        let pgm_child = Origin::child(&pgm_orig, &resolved_id);
+                        self.programmer.cue_params.remove(&resolved_id);
+                        self.release_timed_effects_for_origins(
+                            |o| o.is_or_child_of(&pgm_child),
+                            None,
+                            CancelScheduled::MatchingOrigins,
+                            &timing,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        let update = self.live_workspace.release_origin(
+                            &pgm_child,
+                            None,
+                            CancelScheduled::MatchingOrigins,
+                            &timing,
+                            now,
+                            current_beat,
+                            bpm,
+                        );
+                        self.apply_workspace_updates(update, now, current_beat, bpm);
                     } else if workspace == "blind" {
                         {
                             let store = self.show.cues.read().unwrap();
@@ -885,7 +897,7 @@ impl CommandProcessor {
                     } else {
                         let origin = Origin::Cue(resolved_id);
                         self.release_timed_effects_for_origins(
-                            |o| o == &origin,
+                            |o| o.is_or_child_of(&origin),
                             None,
                             CancelScheduled::MatchingOrigins,
                             &timing,
@@ -911,11 +923,17 @@ impl CommandProcessor {
                     timing,
                 } => {
                     if workspace == "pgm" {
-                        let flat_before = self.flatten_commands(
-                            &self.programmer.commands,
-                            &TimingSpec::default(),
-                            false,
-                        );
+                        let pgm_orig = Origin::Cue("pgm".to_string());
+                        let flat_before: Vec<_> = self
+                            .flatten_commands(
+                                &pgm_orig,
+                                &self.programmer.commands,
+                                &TimingSpec::default(),
+                                false,
+                            )
+                            .into_iter()
+                            .filter(|(o, _, _)| o == &pgm_orig)
+                            .collect();
                         let (before_vals, before_fx) = self.collect_covered_state(&flat_before);
                         let before_pids: HashSet<ParamId> = before_vals
                             .keys()
@@ -929,11 +947,16 @@ impl CommandProcessor {
                         };
 
                         if changed && !before_pids.is_empty() {
-                            let flat_after = self.flatten_commands(
-                                &self.programmer.commands,
-                                &TimingSpec::default(),
-                                false,
-                            );
+                            let flat_after: Vec<_> = self
+                                .flatten_commands(
+                                    &pgm_orig,
+                                    &self.programmer.commands,
+                                    &TimingSpec::default(),
+                                    false,
+                                )
+                                .into_iter()
+                                .filter(|(o, _, _)| o == &pgm_orig)
+                                .collect();
                             let (after_vals, after_fx) = self.collect_covered_state(&flat_after);
 
                             let to_release: HashSet<ParamId> = before_pids
@@ -949,7 +972,6 @@ impl CommandProcessor {
                                 .filter(|pid| !after_fx.contains(pid))
                                 .collect();
 
-                            let pgm_orig = Origin::Cue("pgm".to_string());
                             let mut update = WorkspaceUpdate::default();
                             if !fx_to_release.is_empty() {
                                 self.release_timed_effects_for_origins(
@@ -963,7 +985,7 @@ impl CommandProcessor {
                                 );
                             }
                             if !to_release.is_empty() {
-                                update.extend(self.live_workspace.release_origin(
+                                update.extend(self.live_workspace.release_exact_origin(
                                     &pgm_orig,
                                     Some(&to_release),
                                     CancelScheduled::None,
@@ -1014,9 +1036,8 @@ impl CommandProcessor {
                             let cmds = self.blind.commands.clone();
                             self.blind.clear();
                             let blind_orig = Origin::Cue("blind".to_string());
-                            let flat = self.flatten_commands(&cmds, &cli_timing, false);
+                            let flat = self.flatten_commands(&blind_orig, &cmds, &cli_timing, false);
                             let (update, _) = self.activate_flat_commands(
-                                &blind_orig,
                                 self.blind_priority,
                                 &flat,
                                 now,
@@ -1053,13 +1074,14 @@ impl CommandProcessor {
                                     let effective_cue_timing =
                                         cue.timing_spec().overridden(&cli_timing);
                                     let pgm_orig = Origin::Cue("pgm".to_string());
+                                    let child_orig = Origin::child(&pgm_orig, &resolved_id);
                                     let flat = self.flatten_commands(
+                                        &child_orig,
                                         &cue.parsed_commands,
                                         &effective_cue_timing,
                                         cue.override_times,
                                     );
                                     let (update, touched) = self.activate_flat_commands(
-                                        &pgm_orig,
                                         self.programmer_priority,
                                         &flat,
                                         now,
@@ -1093,6 +1115,7 @@ impl CommandProcessor {
                                     let effective_cue_timing =
                                         cue.timing_spec().overridden(&cli_timing);
                                     let flat = self.flatten_commands(
+                                        &origin,
                                         &cue.parsed_commands,
                                         &effective_cue_timing,
                                         cue.override_times,
@@ -1104,7 +1127,6 @@ impl CommandProcessor {
                                             .unwrap_or(0),
                                     );
                                     let (update, _) = self.activate_flat_commands(
-                                        &origin,
                                         eff_priority,
                                         &flat,
                                         now,
@@ -1126,12 +1148,12 @@ impl CommandProcessor {
                                 let pgm_orig = Origin::Cue("pgm".to_string());
                                 let effective_timing = cue.timing_spec().overridden(&cli_timing);
                                 let flat = self.flatten_commands(
+                                    &pgm_orig,
                                     &cue.parsed_commands,
                                     &effective_timing,
                                     cue.override_times,
                                 );
                                 let (update, _) = self.activate_flat_commands(
-                                    &pgm_orig,
                                     self.programmer_priority,
                                     &flat,
                                     now,
@@ -1151,6 +1173,7 @@ impl CommandProcessor {
                                 };
                                 let effective_timing = cue.timing_spec().overridden(&cli_timing);
                                 let flat = self.flatten_commands(
+                                    &origin,
                                     &cue.parsed_commands,
                                     &effective_timing,
                                     cue.override_times,
@@ -1162,7 +1185,6 @@ impl CommandProcessor {
                                         .unwrap_or(0),
                                 );
                                 let (update, _) = self.activate_flat_commands(
-                                    &origin,
                                     eff_priority,
                                     &flat,
                                     now,
@@ -1295,8 +1317,183 @@ impl CommandProcessor {
                 }
                 SystemCommand::LoadStore { target, path } => {
                     let path_ref = path.as_deref().map(std::path::Path::new);
-                    if let Err(e) = self.reload(target, path_ref) {
-                        log::warn!("LoadStore failed: {}", e);
+                    match self.reload(target, path_ref) {
+                        Ok(()) => {
+                            let what = match target {
+                                crate::store::show::LoadTarget::Show => "show".to_string(),
+                                crate::store::show::LoadTarget::Store(k) => {
+                                    k.filename().trim_end_matches(".json").to_string()
+                                }
+                            };
+                            let msg = match path {
+                                Some(p) => format!("Loaded {} from {}", what, p),
+                                None => format!("Loaded {}", what),
+                            };
+                            self.emit_info(msg);
+                        }
+                        Err(e) => {
+                            log::warn!("LoadStore failed: {}", e);
+                            self.emit_warn(e);
+                        }
+                    }
+                }
+                SystemCommand::Midi(midi_cmd) => {
+                    use crate::engine::command::MidiCommand;
+                    use crate::input::midi::MidiManager;
+
+                    match midi_cmd {
+                        MidiCommand::List => match MidiManager::list_input_ports() {
+                            Ok(ports) => {
+                                let msg = if ports.is_empty() {
+                                    "No MIDI input ports found".to_string()
+                                } else {
+                                    format!("MIDI input ports: {}", ports.join(", "))
+                                };
+                                log::info!("{}", msg);
+                                self.emit_info(msg);
+                            }
+                            Err(e) => {
+                                log::warn!("{}", e);
+                                self.emit_warn(e);
+                            }
+                        },
+                        MidiCommand::Status => match self.midi_manager {
+                            Some(ref mgr_arc) => {
+                                let statuses = mgr_arc.lock().unwrap().status();
+                                let msg = if statuses.is_empty() {
+                                    "No MIDI devices configured".to_string()
+                                } else {
+                                    statuses
+                                        .iter()
+                                        .map(|s| {
+                                            let state = match &s.connected_port {
+                                                Some(p) => format!("connected ({})", p),
+                                                None => "disconnected".to_string(),
+                                            };
+                                            match &s.last_error {
+                                                Some(err) => format!(
+                                                    "{} [surface={}] {} (err: {})",
+                                                    s.id, s.surface, state, err
+                                                ),
+                                                None => format!(
+                                                    "{} [surface={}] {}",
+                                                    s.id, s.surface, state
+                                                ),
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                };
+                                log::info!("MIDI status: {}", msg);
+                                self.emit_info(format!("MIDI status: {}", msg));
+                            }
+                            None => {
+                                let msg = "MIDI manager not initialized".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                            }
+                        },
+                        MidiCommand::Connect { id } => match self.midi_manager {
+                            Some(ref mgr_arc) => {
+                                let mut mgr = mgr_arc.lock().unwrap();
+                                if id.eq_ignore_ascii_case("all") {
+                                    let ids = mgr.enabled_device_ids();
+                                    let mut ok = Vec::new();
+                                    let mut errs = Vec::new();
+                                    for dev_id in ids {
+                                        match mgr.connect_device(&dev_id) {
+                                            Ok(port) => ok.push(format!("{} -> {}", dev_id, port)),
+                                            Err(e) => errs.push(format!("{}: {}", dev_id, e)),
+                                        }
+                                    }
+                                    if !ok.is_empty() {
+                                        let msg = format!("MIDI connected: {}", ok.join(", "));
+                                        log::info!("{}", msg);
+                                        self.emit_info(msg);
+                                    }
+                                    if !errs.is_empty() {
+                                        let msg = format!("MIDI connect errors: {}", errs.join("; "));
+                                        log::warn!("{}", msg);
+                                        self.emit_warn(msg);
+                                    } else if ok.is_empty() {
+                                        let msg = "No enabled MIDI devices to connect".to_string();
+                                        log::info!("{}", msg);
+                                        self.emit_info(msg);
+                                    }
+                                } else {
+                                    match mgr.connect_device(&id) {
+                                        Ok(port) => {
+                                            let msg = format!("MIDI connected '{}' -> '{}'", id, port);
+                                            log::info!("{}", msg);
+                                            self.emit_info(msg);
+                                        }
+                                        Err(e) => {
+                                            log::warn!("{}", e);
+                                            self.emit_warn(e);
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                let msg = "MIDI manager not initialized".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                            }
+                        },
+                        MidiCommand::Disconnect { id } => match self.midi_manager {
+                            Some(ref mgr_arc) => {
+                                let mut mgr = mgr_arc.lock().unwrap();
+                                if id.eq_ignore_ascii_case("all") {
+                                    let ids = mgr.device_ids();
+                                    for dev_id in &ids {
+                                        let _ = mgr.disconnect_device(dev_id);
+                                    }
+                                    let msg = format!("MIDI disconnected {} device(s)", ids.len());
+                                    log::info!("{}", msg);
+                                    self.emit_info(msg);
+                                } else {
+                                    match mgr.disconnect_device(&id) {
+                                        Ok(()) => {
+                                            let msg = format!("MIDI disconnected '{}'", id);
+                                            log::info!("{}", msg);
+                                            self.emit_info(msg);
+                                        }
+                                        Err(e) => {
+                                            log::warn!("{}", e);
+                                            self.emit_warn(e);
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                let msg = "MIDI manager not initialized".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                            }
+                        },
+                        MidiCommand::SetSurface { id, surface } => match self.midi_manager {
+                            Some(ref mgr_arc) => {
+                                match mgr_arc.lock().unwrap().set_surface(&id, &surface) {
+                                    Ok(()) => {
+                                        let msg = format!(
+                                            "MIDI device '{}' surface set to '{}'",
+                                            id, surface
+                                        );
+                                        log::info!("{}", msg);
+                                        self.emit_info(msg);
+                                    }
+                                    Err(e) => {
+                                        log::warn!("{}", e);
+                                        self.emit_warn(e);
+                                    }
+                                }
+                            }
+                            None => {
+                                let msg = "MIDI manager not initialized".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                            }
+                        },
                     }
                 }
             }
@@ -1510,13 +1707,13 @@ impl CommandProcessor {
                     if let Some(cue) = cue_opt {
                         let effective_cue_timing = cue.timing_spec().overridden(&cli_timing);
                         let flat = self.flatten_commands(
+                            &origin,
                             &cue.parsed_commands,
                             &effective_cue_timing,
                             cue.override_times,
                         );
                         let eff_priority = cue.priority.max(exec_priority);
                         let (update, _) = self.activate_flat_commands(
-                            &origin,
                             eff_priority,
                             &flat,
                             now,
@@ -1532,11 +1729,17 @@ impl CommandProcessor {
                     timing,
                 } => {
                     if workspace == "pgm" {
-                        let flat_before = self.flatten_commands(
-                            &self.programmer.commands,
-                            &TimingSpec::default(),
-                            false,
-                        );
+                        let pgm_orig = Origin::Cue("pgm".to_string());
+                        let flat_before: Vec<_> = self
+                            .flatten_commands(
+                                &pgm_orig,
+                                &self.programmer.commands,
+                                &TimingSpec::default(),
+                                false,
+                            )
+                            .into_iter()
+                            .filter(|(o, _, _)| o == &pgm_orig)
+                            .collect();
                         let (before_vals, before_fx) = self.collect_covered_state(&flat_before);
                         let before_pids: HashSet<ParamId> = before_vals
                             .keys()
@@ -1550,11 +1753,16 @@ impl CommandProcessor {
                         };
 
                         if changed && !before_pids.is_empty() {
-                            let flat_after = self.flatten_commands(
-                                &self.programmer.commands,
-                                &TimingSpec::default(),
-                                false,
-                            );
+                            let flat_after: Vec<_> = self
+                                .flatten_commands(
+                                    &pgm_orig,
+                                    &self.programmer.commands,
+                                    &TimingSpec::default(),
+                                    false,
+                                )
+                                .into_iter()
+                                .filter(|(o, _, _)| o == &pgm_orig)
+                                .collect();
                             let (after_vals, after_fx) = self.collect_covered_state(&flat_after);
 
                             let to_release: HashSet<ParamId> = before_pids
@@ -1570,7 +1778,6 @@ impl CommandProcessor {
                                 .filter(|pid| !after_fx.contains(pid))
                                 .collect();
 
-                            let pgm_orig = Origin::Cue("pgm".to_string());
                             let mut update = WorkspaceUpdate::default();
                             if !fx_to_release.is_empty() {
                                 self.release_timed_effects_for_origins(
@@ -1584,7 +1791,7 @@ impl CommandProcessor {
                                 );
                             }
                             if !to_release.is_empty() {
-                                update.extend(self.live_workspace.release_origin(
+                                update.extend(self.live_workspace.release_exact_origin(
                                     &pgm_orig,
                                     Some(&to_release),
                                     CancelScheduled::None,
@@ -1631,12 +1838,12 @@ impl CommandProcessor {
                 } => {
                     let effective_timing = cue.timing_spec().overridden(&cli_timing);
                     let flat = self.flatten_commands(
+                        &origin,
                         &cue.parsed_commands,
                         &effective_timing,
                         cue.override_times,
                     );
                     let (update, _) = self.activate_flat_commands(
-                        &origin,
                         exec_priority,
                         &flat,
                         now,
@@ -1674,7 +1881,7 @@ impl CommandProcessor {
         let origin = Origin::Executor(exec_id.to_string());
         self.playback_manager.stop_lists_for_origin(&origin);
         self.release_timed_effects_for_origins(
-            |o| o == &origin,
+            |o| o.is_or_child_of(&origin),
             None,
             CancelScheduled::MatchingOrigins,
             &TimingSpec::default(),
@@ -1759,7 +1966,7 @@ impl CommandProcessor {
                 release_timing,
             } => {
                 self.release_timed_effects_for_origins(
-                    |o| o == &origin,
+                    |o| o.is_or_child_of(&origin),
                     None,
                     CancelScheduled::MatchingOrigins,
                     &release_timing,
@@ -1782,11 +1989,11 @@ impl CommandProcessor {
                     .live_workspace
                     .param_states
                     .values()
-                    .any(|ps| ps.active_sources.contains_key(&origin));
+                    .any(|ps| ps.active_sources.keys().any(|o| o.is_or_child_of(&origin)));
                 let has_live_te = self
                     .timed_effects
                     .iter()
-                    .any(|te| te.origin == origin && te.phase != TimedEffectPhase::Delayed);
+                    .any(|te| te.origin.is_or_child_of(&origin) && te.phase != TimedEffectPhase::Delayed);
                 if !has_live_ws && !has_live_te {
                     self.effect_engine
                         .write()
@@ -1821,27 +2028,33 @@ impl CommandProcessor {
         if step_trig.release_on_advance {
             self.live_workspace
                 .cancel_scheduled_for_origin(&step_trig.origin);
-            self.timed_effects
-                .retain(|te| !(te.origin == step_trig.origin && te.phase == TimedEffectPhase::Delayed));
+            self.timed_effects.retain(|te| {
+                !(te.origin.is_or_child_of(&step_trig.origin)
+                    && te.phase == TimedEffectPhase::Delayed)
+            });
         }
 
         // A6 (R2 two-layer timing):
         // Layer 1: Cue overrides commands per `cue.override_times`.
         // Layer 2: Step overrides the result per `step_trig.step_override_times`.
         let cue_flat = self.flatten_commands(
+            &step_trig.origin,
             &cue.parsed_commands,
             &cue.timing_spec(),
             cue.override_times,
         );
-        let step_flat: Vec<(Command, TimingSpec)> = cue_flat
+        let step_flat: Vec<(Origin, Command, TimingSpec)> = cue_flat
             .into_iter()
-            .map(|(c, t)| {
+            .map(|(o, c, t)| {
                 (
+                    o,
                     c,
                     t.apply_outer(&step_trig.step_timing, step_trig.step_override_times),
                 )
             })
             .collect();
+        let activated_origins: HashSet<Origin> =
+            step_flat.iter().map(|(o, _, _)| o.clone()).collect();
 
         let owner_prio = match &step_trig.origin {
             Origin::Playback(pb) => self.playback_priority(pb),
@@ -1851,7 +2064,6 @@ impl CommandProcessor {
         let eff_priority = cue.priority.max(step_trig.list_priority).max(owner_prio);
 
         let (mut update, new_params) = self.activate_flat_commands(
-            &step_trig.origin,
             eff_priority,
             &step_flat,
             now,
@@ -1859,10 +2071,47 @@ impl CommandProcessor {
             bpm,
         );
 
-        // If `release_on_advance` is enabled, release any parameters from the previous step
-        // that were NOT touched by the new step:
-        // - A4: release effects of this origin on untouched params (respecting step/cue out under R2)
-        // - A6: pass no ease_out override so each param uses its own resolved `out` under R2
+        // If `release_on_advance` is enabled:
+        // - Release stale child origins on `new_params` that this step no longer activates
+        //   (so step 0's `s1.q1` effect doesn't leak into step 1's `s1.q2`).
+        // - Release any parameters from the previous step that were NOT touched by the new step.
+        if step_trig.release_on_advance {
+            let stale_child_origins: HashSet<Origin> = self
+                .live_workspace
+                .param_states
+                .iter()
+                .filter(|(pid, _)| new_params.contains(pid))
+                .flat_map(|(_, ps)| ps.active_sources.keys())
+                .chain(
+                    self.timed_effects
+                        .iter()
+                        .filter(|te| te.params.iter().any(|(pid, _)| new_params.contains(pid)))
+                        .map(|te| &te.origin),
+                )
+                .filter(|o| o.is_or_child_of(&step_trig.origin) && !activated_origins.contains(*o))
+                .cloned()
+                .collect();
+            if !stale_child_origins.is_empty() {
+                self.release_timed_effects_for_origins(
+                    |o| stale_child_origins.contains(o),
+                    Some(&new_params),
+                    CancelScheduled::MatchingOrigins,
+                    &TimingSpec::default(),
+                    now,
+                    current_beat,
+                    bpm,
+                );
+                update.extend(self.live_workspace.release_origins(
+                    &stale_child_origins,
+                    Some(&new_params),
+                    CancelScheduled::MatchingOrigins,
+                    &TimingSpec::default(),
+                    now,
+                    current_beat,
+                    bpm,
+                ));
+            }
+        }
         if step_trig.release_on_advance && !step_trig.prev_step_params.is_empty() {
             let untouched: HashSet<ParamId> = step_trig
                 .prev_step_params
@@ -1871,7 +2120,7 @@ impl CommandProcessor {
                 .collect();
             if !untouched.is_empty() {
                 self.release_timed_effects_for_origins(
-                    |o| o == &step_trig.origin,
+                    |o| o.is_or_child_of(&step_trig.origin),
                     Some(&untouched),
                     CancelScheduled::None,
                     &TimingSpec::default(),
@@ -1952,24 +2201,27 @@ impl CommandProcessor {
             .unwrap_or_else(|| name_or_id.to_string())
     }
 
-    /// Flatten `IncludeCue` and resolve timings from innermost command to outermost cue.
+    /// Flatten `IncludeCue` into scoped child origins (`Origin::Child`) and resolve timings
+    /// from innermost command to outermost cue.
     fn flatten_commands(
         &self,
+        root_origin: &Origin,
         commands: &[TimedCommand],
         outer_timing: &TimingSpec,
         outer_override: bool,
-    ) -> Vec<(Command, TimingSpec)> {
+    ) -> Vec<(Origin, Command, TimingSpec)> {
         let mut flat = Vec::new();
-        self.flatten_inner(commands, outer_timing, outer_override, &mut flat);
+        self.flatten_inner(root_origin, commands, outer_timing, outer_override, &mut flat);
         flat
     }
 
     fn flatten_inner(
         &self,
+        cur_origin: &Origin,
         commands: &[TimedCommand],
         layer_timing: &TimingSpec,
         layer_override: bool,
-        out: &mut Vec<(Command, TimingSpec)>,
+        out: &mut Vec<(Origin, Command, TimingSpec)>,
     ) {
         for tc in commands {
             match &tc.cmd {
@@ -1984,32 +2236,34 @@ impl CommandProcessor {
                         .get(&resolved_id)
                         .cloned();
                     if let Some(nested) = cue_opt {
+                        let child_origin = Origin::child(cur_origin, &resolved_id);
                         // First collect nested cue with its own timing & override flag,
                         // then apply the outer layer's timing according to `layer_override`.
                         let mut nested_out = Vec::new();
                         let nested_timing = nested.timing_spec().apply_outer(&tc.timing, true);
                         self.flatten_inner(
+                            &child_origin,
                             &nested.parsed_commands,
                             &nested_timing,
                             nested.override_times,
                             &mut nested_out,
                         );
-                        for (c, t) in nested_out {
+                        for (o, c, t) in nested_out {
                             let merged_t = t.apply_outer(layer_timing, layer_override);
-                            out.push((c, merged_t));
+                            out.push((o, c, merged_t));
                         }
                     }
                 }
                 other => {
                     let eff_timing = tc.timing.apply_outer(layer_timing, layer_override);
-                    out.push((other.clone(), eff_timing));
+                    out.push((cur_origin.clone(), other.clone(), eff_timing));
                 }
             }
         }
     }
 
     fn collect_covered_params(&self, commands: &[TimedCommand]) -> HashSet<ParamId> {
-        let flat = self.flatten_commands(commands, &TimingSpec::default(), false);
+        let flat = self.flatten_commands(&Origin::Default, commands, &TimingSpec::default(), false);
         let (covered_values, covered_fx) = self.collect_covered_state(&flat);
         covered_values
             .into_keys()
@@ -2021,7 +2275,7 @@ impl CommandProcessor {
     /// plus any ParamIds targeted by `At{Effect}` / `Channel{Effect}`.
     fn collect_covered_state(
         &self,
-        flat: &[(Command, TimingSpec)],
+        flat: &[(Origin, Command, TimingSpec)],
     ) -> (
         HashMap<ParamId, (Arc<FloatParam>, f32, Envelope)>,
         HashSet<ParamId>,
@@ -2030,7 +2284,7 @@ impl CommandProcessor {
         let mut covered_values = HashMap::new();
         let mut covered_fx = HashSet::new();
 
-        for (cmd, timing_spec) in flat {
+        for (_, cmd, timing_spec) in flat {
             let env = timing_spec.resolve(self.default_easing);
             match cmd {
                 Command::At { target, value } => match value {
@@ -2212,6 +2466,7 @@ impl CommandProcessor {
                 let store = self.show.groups.read().unwrap();
                 for g_name in groups {
                     let mut found_heads = Vec::new();
+                    let mut matched_stored = false;
                     for (id, group) in &store.groups {
                         let is_match = id.eq_ignore_ascii_case(g_name)
                             || group.name.eq_ignore_ascii_case(g_name)
@@ -2220,8 +2475,15 @@ impl CommandProcessor {
                                     || group.name.eq_ignore_ascii_case(&g_name[1..])));
                         if is_match {
                             found_heads.extend(group.heads.clone());
+                            matched_stored = true;
                             break;
                         }
+                    }
+                    if !matched_stored
+                        && (g_name.eq_ignore_ascii_case("gAll")
+                            || g_name.eq_ignore_ascii_case("all"))
+                    {
+                        found_heads.extend(sorted_fixture_ids(&self.fixtures));
                     }
                     for fx_name in found_heads {
                         push_fixture_token(&fx_name);
@@ -2285,16 +2547,14 @@ impl CommandProcessor {
 
     fn activate_flat_commands(
         &mut self,
-        origin: &Origin,
         priority: u8,
-        flat: &[(Command, TimingSpec)],
+        flat: &[(Origin, Command, TimingSpec)],
         now: Instant,
         current_beat: f32,
         bpm: f32,
     ) -> (WorkspaceUpdate, HashSet<ParamId>) {
         let mut update = WorkspaceUpdate::default();
         let touched = self.activate_flat_commands_into(
-            origin,
             priority,
             flat,
             &mut update,
@@ -2433,9 +2693,8 @@ impl CommandProcessor {
 
     fn activate_flat_commands_into(
         &mut self,
-        origin: &Origin,
         priority: u8,
-        flat: &[(Command, TimingSpec)],
+        flat: &[(Origin, Command, TimingSpec)],
         update: &mut WorkspaceUpdate,
         now: Instant,
         current_beat: f32,
@@ -2445,7 +2704,7 @@ impl CommandProcessor {
         let mut warned_missing = HashSet::new();
         let mut touched_params = HashSet::new();
 
-        for (cmd, timing_spec) in flat {
+        for (origin, cmd, timing_spec) in flat {
             let env = timing_spec.resolve(self.default_easing);
 
             match cmd {
@@ -2542,6 +2801,44 @@ impl CommandProcessor {
                         }
                     }
                 }
+                Command::FxControl { target, control } => {
+                    let pending = std::mem::take(update);
+                    self.apply_workspace_updates(pending, now, current_beat, bpm);
+                    let params = self.resolve_stop_effect_params(target);
+                    let mut seen = HashSet::new();
+                    let mut target_pids = Vec::new();
+                    for p in &params {
+                        if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(p) as usize)) {
+                            if seen.insert(pid) {
+                                target_pids.push(pid);
+                            }
+                        }
+                    }
+                    let res = self
+                        .effect_engine
+                        .write()
+                        .unwrap()
+                        .apply_fx_control(&target_pids, control, now, current_beat, bpm);
+                    match res {
+                        crate::engine::fx::engine::FxControlResult::Applied(_) => {}
+                        crate::engine::fx::engine::FxControlResult::PartialMatch => {
+                            let msg = format!(
+                                "Refusing partial fx control on '{}': target must match the full running effect group",
+                                target.format_cli()
+                            );
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                        }
+                        crate::engine::fx::engine::FxControlResult::NoMatch => {
+                            let msg = format!(
+                                "No matching running effect group for '{}'",
+                                target.format_cli()
+                            );
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                        }
+                    }
+                }
                 Command::StopEffect { target } => {
                     let pending = std::mem::take(update);
                     self.apply_workspace_updates(pending, now, current_beat, bpm);
@@ -2556,7 +2853,7 @@ impl CommandProcessor {
                         Some(&target_pids)
                     };
                     self.release_timed_effects_for_origins(
-                        |o| o == origin,
+                        |o| o.is_or_child_of(origin),
                         filter,
                         CancelScheduled::MatchingOrigins,
                         &TimingSpec::default(),
@@ -2595,12 +2892,14 @@ impl CommandProcessor {
         owned_params: &mut Vec<ParamId>,
     ) -> Option<(ParamId, f32, bool)> {
         let param_ref = match (root_effect, prop) {
-            (EffectFn::Cycle { max, .. } | EffectFn::Random { max, .. }, "max") => max,
-            (EffectFn::Cycle { min, .. } | EffectFn::Random { min, .. }, "min") => min,
-            (
-                EffectFn::Cycle { duration, .. } | EffectFn::Random { duration, .. },
-                "duration",
-            ) => match duration {
+            (EffectFn::Wave { height, .. }, "height") => height,
+            (EffectFn::Wave { width, .. }, "width") => width,
+            (EffectFn::Wave { time, .. }, "time" | "duration") => match time {
+                EffectDuration::Seconds(p) | EffectDuration::Beats(p) => p,
+            },
+            (EffectFn::Random { max, .. }, "max") => max,
+            (EffectFn::Random { min, .. }, "min") => min,
+            (EffectFn::Random { duration, .. }, "duration") => match duration {
                 EffectDuration::Seconds(p) | EffectDuration::Beats(p) => p,
             },
             _ => return None,
@@ -2664,7 +2963,7 @@ impl CommandProcessor {
 
     #[allow(clippy::too_many_arguments)]
     fn bind_effect_now(
-        &self,
+        &mut self,
         origin: &Origin,
         priority: u8,
         seq: u64,
@@ -2734,6 +3033,58 @@ impl CommandProcessor {
             None
         };
 
+        let wave_setup = match &root_effect {
+            EffectFn::Wave {
+                phase,
+                split,
+                mirror,
+                group_by,
+                direction,
+                ..
+            } => {
+                self.wave_rng_state = self
+                    .wave_rng_state
+                    .wrapping_add(seq)
+                    .wrapping_add(1);
+                let mut rng = self.wave_rng_state;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                self.wave_rng_state = rng;
+                let offsets =
+                    crate::engine::fx::compute_wave_offsets(fx_params.len(), *group_by, *split, *mirror, *phase, rng);
+                let min_off = offsets.iter().copied().fold(f32::INFINITY, f32::min);
+                let max_off = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let min_off = if min_off.is_finite() { min_off } else { 0.0 };
+                let max_off = if max_off.is_finite() { max_off } else { 0.0 };
+
+                let resolved_dir = match direction {
+                    crate::engine::fx::WaveDirection::Random => {
+                        if rng & 1 == 0 {
+                            crate::engine::fx::WaveDirection::Forward
+                        } else {
+                            crate::engine::fx::WaveDirection::Backward
+                        }
+                    }
+                    crate::engine::fx::WaveDirection::Alternate => {
+                        let pids: Vec<ParamId> = fx_params.iter().map(|(pid, _)| *pid).collect();
+                        let key = (origin.clone(), pids);
+                        let entry = self.alternate_wave_toggle.entry(key).or_insert(false);
+                        let dir = if *entry {
+                            crate::engine::fx::WaveDirection::Backward
+                        } else {
+                            crate::engine::fx::WaveDirection::Forward
+                        };
+                        *entry = !*entry;
+                        dir
+                    }
+                    other => *other,
+                };
+                Some((offsets, resolved_dir, min_off, max_off))
+            }
+            _ => None,
+        };
+
         let offset_step = if spec.width == 0.0 || (spec.width == 100.0 && fx_params.len() <= 1) {
             0.0
         } else {
@@ -2745,9 +3096,15 @@ impl CommandProcessor {
             }
         };
 
+        let mut group_pids = Vec::with_capacity(fx_params.len());
+        let mut group_eids = Vec::with_capacity(fx_params.len());
+
         for (i, (pid, param)) in fx_params.iter().enumerate() {
             ee.clear_non_master_effects_for_origin(*pid, origin, bpm);
-            let phase_offset = offset_step * i as f32;
+            let phase_offset = wave_setup
+                .as_ref()
+                .map(|(offs, _, _, _)| offs[i])
+                .unwrap_or(offset_step * i as f32);
             let eid = ee.add_effect_with_priority(
                 *pid,
                 root_effect.clone(),
@@ -2760,7 +3117,12 @@ impl CommandProcessor {
                 false,
                 now,
             );
+            if let Some((_, resolved_dir, min_off, max_off)) = &wave_setup {
+                ee.set_wave_state(eid, *resolved_dir, *min_off, *max_off);
+            }
             ee.register_owned_params(eid, owned_params.clone());
+            group_pids.push(*pid);
+            group_eids.push(eid);
             Self::attach_origin_masters_for_param(
                 &self.fixtures,
                 &list_masters,
@@ -2772,6 +3134,10 @@ impl CommandProcessor {
                 current_beat,
             );
             ee.update_suppression(*pid, self.live_workspace.controlling_static(*pid), bpm);
+        }
+
+        if !group_eids.is_empty() {
+            ee.register_effect_group(origin.clone(), group_pids, group_eids);
         }
 
         envelope_param
@@ -2933,6 +3299,23 @@ impl CommandProcessor {
             }
             self.reconcile_lifecycle();
         }
+
+        // Prune timed effect entries whose finite Wave instances have retired in EffectEngine.
+        let pruned_any = {
+            let ee = self.effect_engine.read().unwrap();
+            let before = self.timed_effects.len();
+            self.timed_effects.retain(|te| {
+                if te.phase == TimedEffectPhase::Delayed {
+                    return true;
+                }
+                let pids: Vec<ParamId> = te.params.iter().map(|(pid, _)| *pid).collect();
+                ee.has_non_master_effects_for(&te.origin, &pids)
+            });
+            self.timed_effects.len() != before
+        };
+        if pruned_any {
+            self.reconcile_lifecycle();
+        }
     }
 
     fn unbind_timed_effect(
@@ -2943,20 +3326,21 @@ impl CommandProcessor {
     ) {
         {
             let mut ee = self.effect_engine.write().unwrap();
+            let root = origin.root();
             for &(pid, _) in params {
                 ee.clear_non_master_effects_for_origin(pid, origin, bpm);
                 let has_static = self
                     .live_workspace
                     .param_states
                     .get(&pid)
-                    .map_or(false, |ps| ps.active_sources.contains_key(origin));
+                    .map_or(false, |ps| ps.active_sources.keys().any(|o| o.root() == root));
                 let has_other_te = self.timed_effects.iter().any(|te| {
-                    &te.origin == origin
+                    te.origin.root() == root
                         && te.phase != TimedEffectPhase::Delayed
                         && te.params.iter().any(|(p, _)| *p == pid)
                 });
                 if !has_static && !has_other_te {
-                    ee.remove_origin_masters(pid, origin, bpm);
+                    ee.remove_origin_masters(pid, root, bpm);
                 }
                 ee.update_suppression(pid, self.live_workspace.controlling_static(pid), bpm);
             }
@@ -3230,10 +3614,12 @@ impl CommandProcessor {
             .get_entry(pid)
             .map_or(false, |e| e.category == ParamCategory::Channel);
 
-        if let Origin::Playback(pb_name) = origin {
+        let root = origin.root();
+
+        if let Origin::Playback(pb_name) = root {
             if is_dimmer {
                 if let Some(pb_pid) = ee.registry.lookup(pb_name) {
-                    if !ee.has_origin_master(pid, origin, pb_pid) {
+                    if !ee.has_origin_master(pid, root, pb_pid) {
                         ee.add_effect_at(
                             pid,
                             EffectFn::Follow {
@@ -3244,7 +3630,7 @@ impl CommandProcessor {
                             },
                             MathOp::Multiply,
                             0.0,
-                            origin.clone(),
+                            root.clone(),
                             current_beat,
                             false,
                             now,
@@ -3254,10 +3640,10 @@ impl CommandProcessor {
             }
         }
 
-        if let Some(master_pids) = list_masters.get(origin) {
+        if let Some(master_pids) = list_masters.get(root) {
             if is_dimmer || is_channel {
                 for &master_pid in master_pids {
-                    if !ee.has_origin_master(pid, origin, master_pid) {
+                    if !ee.has_origin_master(pid, root, master_pid) {
                         ee.add_effect_at(
                             pid,
                             EffectFn::Follow {
@@ -3268,7 +3654,7 @@ impl CommandProcessor {
                             },
                             MathOp::Multiply,
                             0.0,
-                            origin.clone(),
+                            root.clone(),
                             current_beat,
                             false,
                             now,
@@ -3368,17 +3754,18 @@ impl CommandProcessor {
         // A3: Remove origin master Follow only when LiveWorkspace and timed_effects have removed that source
         for (pid, origin) in update.removed_sources {
             affected_pids.insert(pid);
+            let root = origin.root();
             let has_live_ws = live_workspace
                 .param_states
                 .get(&pid)
-                .map_or(false, |ps| ps.active_sources.contains_key(&origin));
+                .map_or(false, |ps| ps.active_sources.keys().any(|o| o.root() == root));
             let has_live_te = timed_effects.iter().any(|te| {
-                te.origin == origin
+                te.origin.root() == root
                     && te.phase != TimedEffectPhase::Delayed
                     && te.params.iter().any(|(p, _)| *p == pid)
             });
             if !has_live_ws && !has_live_te {
-                ee.remove_origin_masters(pid, &origin, bpm);
+                ee.remove_origin_masters(pid, root, bpm);
             }
         }
 
@@ -3391,15 +3778,22 @@ impl CommandProcessor {
 
 pub fn resolve_sub_effects(effect: &mut EffectFn, sub_param_ids: &[ParamId]) {
     match effect {
-        EffectFn::Cycle {
-            min, max, duration, ..
-        }
-        | EffectFn::Random {
+        EffectFn::Random {
             min, max, duration, ..
         } => {
             resolve_param_ref(min, sub_param_ids);
             resolve_param_ref(max, sub_param_ids);
             resolve_duration_ref(duration, sub_param_ids);
+        }
+        EffectFn::Wave {
+            height,
+            width,
+            time,
+            ..
+        } => {
+            resolve_param_ref(height, sub_param_ids);
+            resolve_param_ref(width, sub_param_ids);
+            resolve_duration_ref(time, sub_param_ids);
         }
         EffectFn::Follow { delay, .. } => {
             resolve_duration_ref(delay, sub_param_ids);
@@ -3642,7 +4036,7 @@ mod tests {
                 255,
                 playbacks,
                 parser_state,
-                "profiles".to_string(),
+                "config/profiles".to_string(),
             );
 
             Self {
@@ -4215,10 +4609,10 @@ mod tests {
 
     #[test]
     fn test_a1_raw_channels_do_not_hide_fixtures() {
-        // (a) f1@white, then f1@fx(cycle,0,255,1s) -> F1's colour channels cycle in DMX buffer (addr 1..=3)
+        // (a) f1@white, then f1@fx(tri,h=100%,t=1s,op=abs) -> F1's colour channels cycle in DMX buffer (addr 1..=3)
         let mut rig = TestRig::new();
         rig.exec("f1@white");
-        rig.exec("f1@fx(cycle,0,255,1s)");
+        rig.exec("f1@fx(tri,h=100%,t=1s,op=abs)");
         let mut min_v = u8::MAX;
         let mut max_v = 0u8;
         for step in 1..=20 {
@@ -4249,11 +4643,11 @@ mod tests {
             assert_eq!(rig4.dmx(addr), 255, "1..100@255 must output 255 on ch {}", addr);
         }
 
-        // (e) f1@fx(cycle,0,255,1s) in cue, then `2@100` in pgm -> ch 2 outputs 100 steady (NOT clamped cycle),
+        // (e) f1@fx(tri,h=100%,t=1s,op=abs) in cue, then `2@100` in pgm -> ch 2 outputs 100 steady (NOT clamped cycle),
         // ch 1 and 3 keep cycling; after `clear`, ch 2 resumes cycling!
         let mut rig5 = TestRig::new();
         let mut qfx = Cue::new("qfx", vec![]);
-        qfx.commands = vec!["f1@white".into(), "f1@fx(cycle,0,255,1s)".into()];
+        qfx.commands = vec!["f1@white".into(), "f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig5.add_cue("qfx", qfx);
         rig5.exec("go qfx");
         rig5.step_to(0.1);
@@ -4282,7 +4676,7 @@ mod tests {
 
         // (f) F1 new finding: effect on untouched unpatched raw channel 500 renders cleanly
         let mut rig6 = TestRig::new();
-        rig6.exec("500@fx(cycle,0,255,1s)");
+        rig6.exec("500@fx(tri,h=100%,t=1s,op=abs)");
         let mut min_500 = u8::MAX;
         let mut max_500 = 0u8;
         for step in 1..=20 {
@@ -4296,7 +4690,7 @@ mod tests {
 
     #[test]
     fn test_a2_static_level_clears_all_origins_effects() {
-        // Exact config/cues.json q1 repro: `1..5,10,12..14@80/3` followed by `gtop@fx(cycle,0,255,4b)`
+        // Exact config/cues.json q1 repro: `1..5,10,12..14@80/3` followed by `gtop@fx(tri,h=100%,t=4b,op=abs)`
         let mut rig = TestRig::new();
         rig.proc.show.groups.write().unwrap().groups.insert(
             "g1".to_string(),
@@ -4309,7 +4703,7 @@ mod tests {
         q1.commands = vec![
             "1..5,10,12..14@80/3".into(),
             "gtop@white".into(),
-            "gtop@fx(cycle,0,255,4b)".into(),
+            "gtop@fx(tri,h=100%,t=4b,op=abs)".into(),
         ];
         rig.add_cue("q1", q1);
 
@@ -4504,7 +4898,7 @@ mod tests {
         let setup = |release_on_advance: bool| {
             let mut rig = TestRig::new();
             let mut q1 = Cue::new("q1", vec![]);
-            q1.commands = vec!["f1@white".into(), "f1@fx(cycle,0,255,1s)".into()];
+            q1.commands = vec!["f1@white".into(), "f1@fx(tri,h=100%,t=1s,op=abs)".into()];
             rig.add_cue("q1", q1);
             let mut q2 = Cue::new("q2", vec![]);
             q2.commands = vec!["f2@red".into(), "f2@full".into()];
@@ -5322,7 +5716,7 @@ mod tests {
     fn test_l1_cue_parsing_uses_saved_effects() {
         let mut init_state = crate::input::parser::ParserState::default();
         let cmds = crate::input::parser::parse_command(
-            "1@fx(cycle,0,255,1b)",
+            "1@fx(tri,h=100%,t=1b,op=abs)",
             &mut init_state,
             &mut |p, n| format!("{}{}", p, n),
         )
@@ -5474,7 +5868,7 @@ mod tests {
         let mut rig = TestRig::new();
         rig.exec("f1@white");
         let mut q301 = Cue::new("List test step 1", vec![]);
-        q301.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q301.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig.add_cue("q301", q301);
 
         rig.exec("go q301/10s/2s/3s/4s");
@@ -5499,7 +5893,7 @@ mod tests {
         // 2. stop q301 while delayed cancels the scheduled effect
         let mut rig2 = TestRig::new();
         let mut q301b = Cue::new("q301", vec![]);
-        q301b.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q301b.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig2.add_cue("q301", q301b);
         rig2.exec("go q301/10s/2s/3s/4s");
         rig2.step_to(5.0);
@@ -5513,7 +5907,7 @@ mod tests {
         let mut rig3 = TestRig::new();
         rig3.exec("f1@white");
         let mut q301c = Cue::new("q301", vec![]);
-        q301c.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q301c.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig3.add_cue("q301", q301c);
         rig3.exec("go q301/10s///");
         rig3.step_to(2.0);
@@ -5546,7 +5940,7 @@ mod tests {
         let mut rig4 = TestRig::new();
         rig4.exec("f1@white");
         let mut q301d = Cue::new("q301", vec![]);
-        q301d.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q301d.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig4.add_cue("q301", q301d);
         rig4.exec("go q301/4b/0/2b/0");
         rig4.step_to(1.0); // beat 2
@@ -5572,7 +5966,7 @@ mod tests {
             let mut rig = TestRig::new();
             rig.exec("f1@white");
             let mut q301 = Cue::new("List test step 1", vec![]);
-            q301.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+            q301.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
             rig.add_cue("q301", q301);
             let mut q302 = Cue::new("List test step 2", vec![]);
             q302.commands = vec!["f2@red".into(), "f2@full".into()];
@@ -5828,7 +6222,7 @@ mod tests {
                 heads: vec!["F1".into()],
             },
         );
-        rig11.exec("gTop,f2@fx(cycle,0,255,1s)");
+        rig11.exec("gTop,f2@fx(tri,h=100%,t=1s,op=abs)");
         assert_eq!(rig11.proc.timed_effects.len(), 1);
         assert_eq!(rig11.proc.timed_effects[0].params.len(), 2);
     }
@@ -5853,11 +6247,11 @@ mod tests {
         q303.priority = 50;
         q303.commands = vec![
             "f1@0/2s".into(),
-            "f1@fx(cycle,0,255,0.5s)".into(),
+            "f1@fx(tri,h=100%,t=0.5s,op=abs)".into(),
             "@white".into(),
             "@red".into(),
             "@green".into(),
-            "f1.red@fx(cycle,0,255,1s)".into(),
+            "f1.red@fx(tri,h=100%,t=1s,op=abs)".into(),
         ];
         rig1.add_cue("q303", q303);
 
@@ -5908,7 +6302,7 @@ mod tests {
             r.exec("f1@white");
             let mut q_fx = Cue::new("q_fx", vec![]);
             q_fx.priority = 50;
-            q_fx.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+            q_fx.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
             r.add_cue("q_fx", q_fx);
             let mut q_hi = Cue::new("q_hi", vec![]);
             q_hi.priority = 80;
@@ -5951,7 +6345,7 @@ mod tests {
         q1.commands = vec![
             "1..5,10,12..14@80/3".into(),
             "gtop@white".into(),
-            "gtop@fx(cycle,0,255,4b)".into(),
+            "gtop@fx(tri,h=100%,t=4b,op=abs)".into(),
         ];
         rig3.add_cue("q1", q1);
         rig3.exec("go q1");
@@ -5969,7 +6363,7 @@ mod tests {
         rig4.exec("f1@white");
         let mut q_fx4 = Cue::new("q_fx4", vec![]);
         q_fx4.priority = 50;
-        q_fx4.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q_fx4.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig4.add_cue("q_fx4", q_fx4);
         let mut q_low4 = Cue::new("q_low4", vec![]);
         q_low4.priority = 30;
@@ -5988,7 +6382,7 @@ mod tests {
         rig5.exec("f1@white");
         let mut q_fx5 = Cue::new("q_fx5", vec![]);
         q_fx5.priority = 50;
-        q_fx5.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        q_fx5.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig5.add_cue("q_fx5", q_fx5);
         let mut q_stat5 = Cue::new("q_stat5", vec![]);
         q_stat5.priority = 50;
@@ -6013,7 +6407,7 @@ mod tests {
         // 6. Same-origin static clears own effect (clear does not resurrect cleared pgm fx)
         let mut rig6 = TestRig::new();
         rig6.exec("f1@white");
-        rig6.exec("f1@fx(cycle,0,255,1s)");
+        rig6.exec("f1@fx(tri,h=100%,t=1s,op=abs)");
         rig6.step_to(0.10);
         rig6.exec("f1@50");
         assert_eq!(rig6.dmx(1), 50);
@@ -7049,7 +7443,7 @@ mod tests {
         let mut rig_m = TestRig::new();
         rig_m.exec("f1@white");
         let mut qm = Cue::new("qm", vec![]);
-        qm.commands = vec!["f1@fx(cycle,0,255,1s)".into(), "f2@red".into(), "f2@200".into()];
+        qm.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into(), "f2@red".into(), "f2@200".into()];
         rig_m.add_cue("qm", qm);
         rig_m.proc.show.cuelists.write().unwrap().lists.insert(
             "s_m".into(),
@@ -7112,7 +7506,7 @@ mod tests {
         let mut rig_p = TestRig::new();
         rig_p.exec("f1@white");
         let mut qp0 = Cue::new("qp0", vec![]);
-        qp0.commands = vec!["f1@fx(cycle,0,255,1s)".into()];
+        qp0.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
         rig_p.add_cue("qp0", qp0);
         let mut qp1 = Cue::new("qp1", vec![]);
         qp1.commands = vec!["f2@red".into(), "f2@full".into()];
@@ -7195,13 +7589,13 @@ mod tests {
         let mut rig = TestRig::new();
         rig.exec("f1@white");
         let mut q301 = Cue::new("q301", vec![]);
-        q301.commands = vec!["f1@fx(cycle,0,255,0.2s)".into()];
+        q301.commands = vec!["f1@fx(tri,h=100%,t=0.2s,op=abs)".into()];
         rig.add_cue("q301", q301);
 
         rig.exec("go q301/0/2s/2s/2s");
         // Frame 0 right after trigger must be dark (envelope starts at 0 -> no flash)
         assert_eq!(rig.dmx(1), 0, "Envelope ease_in must start cycle at 0 amplitude");
-        assert!(rig.proc.effect_engine.read().unwrap().registry.lookup("_fx0.max").is_some());
+        assert!(rig.proc.effect_engine.read().unwrap().registry.lookup("_fx0.height").is_some());
 
         // Midpoint of ease_in (t = 0.8..1.2s): peak should be near ~127 (half amplitude)
         let mut peak_in = 0u8;
@@ -7241,14 +7635,14 @@ mod tests {
         {
             let ee = rig.proc.effect_engine.read().unwrap();
             assert!(!ee.has_active_effects(), "Effect must retire cleanly after ease_out");
-            assert!(ee.registry.lookup("_fx0.max").is_none(), "Owned _fx0.max must be GC'd");
+            assert!(ee.registry.lookup("_fx0.height").is_none(), "Owned _fx0.height must be GC'd");
         }
 
         // 2. Direct CLI envelope + late `clear/2s` release (clears both f1@white & fx, so dmx(1) = white(t)*dimmer(t)/255),
         // plus late `stop qfx/2s` while f1@white remains active (linear dimmer fade ~127 at midpoint).
         let mut rig2 = TestRig::new();
         rig2.exec("f1@white");
-        rig2.exec("f1@fx(cycle,0,255,0.2s)/2s");
+        rig2.exec("f1@fx(tri,h=100%,t=0.2s,op=abs)/2s");
         assert_eq!(rig2.dmx(1), 0);
         let mut mid_in2 = 0u8;
         for s in 16..=24 {
@@ -7279,11 +7673,11 @@ mod tests {
         );
         rig2.step_to(4.85);
         assert_eq!(rig2.dmx(1), 0);
-        assert!(rig2.proc.effect_engine.read().unwrap().registry.lookup("_fx0.max").is_none());
+        assert!(rig2.proc.effect_engine.read().unwrap().registry.lookup("_fx0.height").is_none());
 
         // Late stop qfx/2s with independent white base stays pure linear fade on dmx(1)
         let mut qfx = Cue::new("qfx", vec![]);
-        qfx.commands = vec!["f1@fx(cycle,0,255,0.2s)".into()];
+        qfx.commands = vec!["f1@fx(tri,h=100%,t=0.2s,op=abs)".into()];
         rig2.add_cue("qfx", qfx);
         rig2.exec("f1@white");
         rig2.exec("go qfx");
@@ -7298,57 +7692,51 @@ mod tests {
         rig2.step_to(7.40);
         assert_eq!(rig2.dmx(1), 0);
 
-        // 3. Inline parameter timing: f1@fx(cycle, 100/2s, sine, 1:2b)
-        // At 120 BPM, 1:2b = 0.25s period. max ramps 0->100 over 2s and STAYS at 100 after Ease retires!
+        // 3. Inline parameter timing: f1@fx(bell, 100/2s, 1:2b, op=abs)
+        // At 120 BPM, 1:2b = 0.25s period. height ramps 0->100% over 2s and STAYS at 100% after Ease retires!
         let mut rig3 = TestRig::new();
         rig3.exec("f1@white");
-        rig3.exec("f1@fx(cycle, 100/2s, sine, 1:2b)");
+        rig3.exec("f1@fx(bell, 100/2s, 1:2b, op=abs)");
         assert_eq!(rig3.dmx(1), 0);
 
         let mut peak_mid = 0u8;
         for s in 16..=24 {
-            rig3.step_to(s as f32 * 0.05); // 0.8..1.2s (~50)
+            rig3.step_to(s as f32 * 0.05); // 0.8..1.2s (~50% = ~127)
             peak_mid = peak_mid.max(rig3.dmx(1));
         }
-        assert!((35..=70).contains(&peak_mid), "Inline 100/2s midpoint got {}", peak_mid);
+        assert!((95..=165).contains(&peak_mid), "Inline 100/2s midpoint got {}", peak_mid);
 
         let mut peak_after_retire = 0u8;
         for s in 44..=64 {
-            rig3.step_to(s as f32 * 0.05); // 2.2..3.2s (after inline Ease retired; Sine @ 0.4 phase peaks at 90.45)
+            rig3.step_to(s as f32 * 0.05); // 2.2..3.2s (after inline Ease retired; Bell peaks near 255)
             peak_after_retire = peak_after_retire.max(rig3.dmx(1));
         }
         assert!(
-            (88..=102).contains(&peak_after_retire),
-            "After inline Ease retires, max must hold at 100 (not snap to 0), got {}",
+            (225..=255).contains(&peak_after_retire),
+            "After inline Ease retires, height must hold at 100% (not snap to 0), got {}",
             peak_after_retire
         );
         {
             let ee = rig3.proc.effect_engine.read().unwrap();
-            let sub_pid = ee.registry.lookup("_fx0.sub").expect("_fx0.sub stays alive with cycle");
+            let sub_pid = ee.registry.lookup("_fx0.sub").expect("_fx0.sub stays alive with wave");
             assert!((ee.registry.load_computed(sub_pid) - 100.0).abs() < 1e-3);
         }
 
-        // 4. Custom ease_param=min: eases min 0->100 while max stays at 255
+        // 4. Custom ease_param=width: eases width 0->100% while height stays at 100%
         let mut rig4 = TestRig::new();
         rig4.exec("f1@white");
-        rig4.exec("f1@fx(cycle, 100, 255, 0.2s, ease_param=min)/2s");
-        let mut min_early = u8::MAX;
-        let mut max_early = 0u8;
-        for s in 1..=5 {
-            rig4.step_to(s as f32 * 0.05); // 0.05..0.25s
-            min_early = min_early.min(rig4.dmx(1));
-            max_early = max_early.max(rig4.dmx(1));
+        rig4.exec("f1@fx(tri, 100%, 0.2s, w=100%, op=abs, ease_param=width)/2s");
+        {
+            let ee = rig4.proc.effect_engine.read().unwrap();
+            let w_pid = ee.registry.lookup("_fx0.width").expect("_fx0.width must be allocated");
+            assert!(ee.registry.load_computed(w_pid) < 1.0, "width must start near 0");
         }
-        assert!(min_early <= 25 && max_early >= 235, "Early ease_param=min expected ~0..255, got {}..{}", min_early, max_early);
-
-        let mut min_late = u8::MAX;
-        let mut max_late = 0u8;
-        for s in 44..=52 {
-            rig4.step_to(s as f32 * 0.05); // 2.2..2.6s
-            min_late = min_late.min(rig4.dmx(1));
-            max_late = max_late.max(rig4.dmx(1));
+        rig4.step_to(2.2);
+        {
+            let ee = rig4.proc.effect_engine.read().unwrap();
+            let w_pid = ee.registry.lookup("_fx0.width").expect("_fx0.width stays alive");
+            assert!((ee.registry.load_computed(w_pid) - 100.0).abs() < 1e-2, "width must reach 100%");
         }
-        assert!(min_late >= 95 && max_late >= 245, "Late ease_param=min expected ~100..255, got {}..{}", min_late, max_late);
 
         // 5. Static overwrite GCs owned fx params immediately
         rig4.exec("f1@50");
@@ -7356,7 +7744,7 @@ mod tests {
         {
             let ee = rig4.proc.effect_engine.read().unwrap();
             assert!(!ee.has_active_effects());
-            assert!(ee.registry.lookup("_fx0.min").is_none(), "Static overwrite must GC _fx0.min");
+            assert!(ee.registry.lookup("_fx0.width").is_none(), "Static overwrite must GC _fx0.width");
         }
     }
 
@@ -7683,24 +8071,24 @@ mod tests {
         exec_seq(
             &mut rig_q303,
             &[
-                "f1..32@fx(cycle,0,255,2s)",
+                "f1..32@fx(tri,h=100%,t=2s,op=abs)",
                 "@blue",
-                "f1..32@fx(cycle,0,255,1s)",
+                "f1..32@fx(tri,h=100%,t=1s,op=abs)",
                 "@full",
                 "@0/2s",
-                "f1..32@fx(cycle,0,255,0.5s)",
+                "f1..32@fx(tri,h=100%,t=0.5s,op=abs)",
                 "@white",
                 "@red",
                 "@green",
-                "f1..32.red@fx(cycle,0,255,1s)",
+                "f1..32.red@fx(tri,h=100%,t=1s,op=abs)",
             ],
         );
         assert_eq!(
             rig_q303.proc.programmer.raw_commands,
             vec![
-                "F1..32@fx(cycle,0,255,0.5s)",
+                "F1..32@fx(triangle,h=100%,t=0.5s,op=abs)",
                 "F1..32@green",
-                "F1..32.Red@fx(cycle,0,255,1s)",
+                "F1..32.Red@fx(triangle,h=100%,t=1s,op=abs)",
             ]
         );
 
@@ -8004,7 +8392,7 @@ mod tests {
         let mut fixtures = HashMap::new();
 
         let profile = Arc::new(
-            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+            crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
         let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
@@ -8092,7 +8480,7 @@ mod tests {
             255,
             playbacks,
             parser_state,
-            "profiles".to_string(),
+            "config/profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -8183,7 +8571,7 @@ mod tests {
         let mut fixtures = HashMap::new();
 
         let profile = Arc::new(
-            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+            crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
         let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
@@ -8276,7 +8664,7 @@ mod tests {
             255,
             playbacks,
             parser_state,
-            "profiles".to_string(),
+            "config/profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -8375,8 +8763,8 @@ mod tests {
 
         // 5. Render-level chase spread across F4.RGB and F4.Beams
         exec_line(&mut proc, "clear", now, beat);
-        exec_line(&mut proc, "f4.rgb.red@fx(cycle,0,255,1s)", now, beat);
-        exec_line(&mut proc, "f4.beams@fx(cycle,0,255,1s)", now, beat);
+        exec_line(&mut proc, "f4.rgb.red@fx(tri,h=100%,t=1s,op=abs)", now, beat);
+        exec_line(&mut proc, "f4.beams@fx(tri,h=100%,t=1s,op=abs)", now, beat);
         step_to(&mut proc, 0.25, &mut now, &mut beat);
         let dmx_fx = render(&proc);
 
@@ -8403,7 +8791,7 @@ mod tests {
         let mut fixtures = HashMap::new();
 
         let sw_profile = Arc::new(
-            crate::engine::profile::OflProfile::load("profiles/stage_wash_7x12w.json")
+            crate::engine::profile::OflProfile::load("config/profiles/stage_wash_7x12w.json")
                 .expect("stage_wash_7x12w.json should load"),
         );
         let f1 = Arc::new(Fixture::new("F1", 1, sw_profile, 1));
@@ -8418,7 +8806,7 @@ mod tests {
         fixtures.insert("F1".to_string(), f1);
 
         let bar_profile = Arc::new(
-            crate::engine::profile::OflProfile::load("profiles/3in1_pixel_bar.json")
+            crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
         let f2 = Arc::new(Fixture::new("F2", 21, bar_profile, 0));
@@ -8459,7 +8847,7 @@ mod tests {
         let show = Arc::new(Show::default());
         {
             let loaded =
-                crate::store::preset_store::PresetStore::load_from_file("config/presets.json");
+                crate::store::preset_store::PresetStore::load_from_file("config/show/presets.json");
             let mut ps = show.presets.write().unwrap();
             *ps = loaded;
             ps.insert(
@@ -8490,7 +8878,7 @@ mod tests {
             255,
             playbacks,
             parser_state,
-            "profiles".to_string(),
+            "config/profiles".to_string(),
         );
 
         let t0 = Instant::now();
@@ -8610,7 +8998,7 @@ mod tests {
         assert_eq!(&dmx_bar[0..4], &[128, 0, 128, 0]);
         assert_eq!(dmx_bar[6], 0);
 
-        exec_line(&mut proc, "f2.rgb.blue@fx(cycle,0,255,1s)", now, beat);
+        exec_line(&mut proc, "f2.rgb.blue@fx(tri,h=100%,t=1s,op=abs)", now, beat);
         step_to(&mut proc, 2.25, &mut now, &mut beat);
         let dmx_chase = render(&proc);
         let blue_vals: std::collections::HashSet<u8> =
@@ -8658,7 +9046,7 @@ mod tests {
         rig.add_cue("q1", q1);
         rig.exec("go q1");
         assert!(!rig.proc.is_live_empty());
-        assert!(rig.proc.reload(LoadTarget::Show, Some(std::path::Path::new("config"))).is_err());
+        assert!(rig.proc.reload(LoadTarget::Show, Some(std::path::Path::new("config/show"))).is_err());
         assert!((rig.ch(1) - 100.0).abs() < 1e-2);
         rig.exec("stop q1");
         rig.step_to(0.1);
@@ -8684,7 +9072,7 @@ mod tests {
             .proc
             .reload(
                 LoadTarget::Store(StoreKind::Cues),
-                Some(std::path::Path::new("config/cues.json"))
+                Some(std::path::Path::new("config/show/cues.json"))
             )
             .is_err());
         rig.exec("stop s1");
@@ -8839,14 +9227,22 @@ mod tests {
         rig.exec(&format!("load show \"{}\"", base.display()));
         assert!((rig.ch(1) - 100.0).abs() < 1e-2);
         assert!(rig.proc.show.patch.read().unwrap().fixtures.contains_key("F2"));
-        assert!(!drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
+        let refused_evs = drain_events(&mut rx);
+        assert!(!refused_evs.contains(&EngineEvent::ShowReloaded));
+        assert!(refused_evs
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Warn(m) if m.contains("Unable to load: output is active"))));
 
         // 2. Clear Live -> `load show "<zip_without_ext>"` reboots + updates G30 validation + render_frame
         rig.exec("clear all");
         rig.step_to(0.1);
         assert!(rig.proc.is_live_empty());
         rig.exec(&format!("load show \"{}\"", base.display()));
-        assert!(drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
+        let loaded_evs = drain_events(&mut rx);
+        assert!(loaded_evs.contains(&EngineEvent::ShowReloaded));
+        assert!(loaded_evs
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Info(m) if m.starts_with("Loaded show from "))));
         assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q_zip"));
         assert!(parse_command_line("f1@255", &rig.proc.parser_state).is_ok());
         assert!(
@@ -8891,7 +9287,7 @@ mod tests {
         let h1 = std::thread::spawn(|| {
             let mut r = TestRig::new();
             let fx = crate::store::effect_store::EffectStore::from_json_str(
-                r#"{"effects":{"fx_a":{"name":"A","raw":"fx(cycle,0,100,1s)"}}}"#,
+                r#"{"effects":{"fx_a":{"name":"A","raw":"fx(tri,h=40%,t=1s,op=abs)"}}}"#,
                 crate::settings::TimeUnit::Seconds,
             )
             .unwrap();
@@ -8906,7 +9302,7 @@ mod tests {
         let h2 = std::thread::spawn(|| {
             let mut r = TestRig::new();
             let fx = crate::store::effect_store::EffectStore::from_json_str(
-                r#"{"effects":{"fx_b":{"name":"B","raw":"fx(cycle,0,200,1s)"}}}"#,
+                r#"{"effects":{"fx_b":{"name":"B","raw":"fx(tri,h=80%,t=1s,op=abs)"}}}"#,
                 crate::settings::TimeUnit::Seconds,
             )
             .unwrap();
@@ -8920,5 +9316,633 @@ mod tests {
         });
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn test_virtual_group_all_execution_and_override() {
+        let mut rig = TestRig::new();
+
+        // 1. Without a stored "All" group, gAll targets all patched fixtures (F1, F2, F3)
+        rig.exec("gAll@200");
+        assert!((rig.f1_param("Dimmer") - 200.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 200.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 200.0).abs() < 1e-2);
+
+        rig.exec("sub gAll");
+        rig.step_to(0.1);
+        assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+
+        // Effect on gAll runs across all fixtures
+        rig.exec("gAll@fx(tri,h=100%,t=1s,op=abs)");
+        rig.step_to(0.35);
+        assert!(rig.f1_param("Dimmer") > 1.0 || rig.f2_param("Dimmer") > 1.0 || rig.f3_param("Dimmer") > 1.0);
+        rig.exec("clear all");
+        rig.step_to(0.5);
+
+        // 2. Stored group named "All" takes precedence over virtual gAll (both CLI and pre-parsed cues)
+        rig.proc.show.groups.write().unwrap().groups.insert(
+            "g_all".into(),
+            Group {
+                name: "All".into(),
+                heads: vec!["F1".into()],
+            },
+        );
+        rig.exec("gAll@100");
+        assert!((rig.f1_param("Dimmer") - 100.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+        rig.exec("clear all");
+        rig.step_to(0.6);
+
+        let cue = Cue::new_untimed(
+            "VirtualAllRef",
+            vec![Command::At {
+                target: Target::Groups(vec!["gAll".into()]),
+                value: AtValue::Level(150.0),
+            }],
+        );
+        rig.add_cue("q_all", cue);
+        rig.exec("go q_all");
+        assert!((rig.f1_param("Dimmer") - 150.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_b043_child_origins_stack_fx_in_programmer_and_live() {
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        let parse_fx = |s: &str, state: &crate::input::parser::SharedParserState| {
+            let sys = crate::input::parser::parse_command_line(s, state)
+                .unwrap()
+                .unwrap();
+            match sys.into_iter().next().unwrap() {
+                SystemCommand::AddCue {
+                    cue: CueOrId::Cue(cue),
+                    ..
+                } => cue.parsed_commands,
+                other => panic!("expected AddCue, got {:?}", other),
+            }
+        };
+        let fx_a = parse_fx("f1@fx(bell,h=40%,t=1s,op=abs)", &rig.proc.parser_state);
+        let fx_b = parse_fx("f1@fx(bell,h=20%,t=1s,op=add)", &rig.proc.parser_state);
+        rig.add_cue("q1", Cue::new("FxA", fx_a));
+        rig.add_cue("q2", Cue::new("FxB", fx_b));
+        rig.add_cue(
+            "q3",
+            Cue::new(
+                "Combo",
+                vec![
+                    TimedCommand::untimed(Command::IncludeCue { cue: "q1".into() }),
+                    TimedCommand::untimed(Command::IncludeCue { cue: "q2".into() }),
+                ],
+            ),
+        );
+
+        // 1. In Programmer: `add q1` + `add q2` run under pgm.q1 and pgm.q2 and stack (102 + 51 = 153 at peak t=0.5s)
+        rig.exec("add q1");
+        rig.exec("add q2");
+        rig.step_to(0.5);
+        assert!(
+            (rig.f1_param("Dimmer") - 153.0).abs() < 2.0,
+            "Expected stacked pgm.q1 + pgm.q2 ~153 at peak, got {}",
+            rig.f1_param("Dimmer")
+        );
+
+        // `sub q1` releases pgm.q1 while pgm.q2 keeps running (~51 at peak t=1.5s)
+        rig.exec("sub q1");
+        rig.step_to(1.5);
+        assert!(
+            (rig.f1_param("Dimmer") - 51.0).abs() < 2.0,
+            "Expected only pgm.q2 ~51 after sub q1, got {}",
+            rig.f1_param("Dimmer")
+        );
+
+        rig.exec("clear pgm");
+        rig.step_to(2.0);
+        assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
+
+        let _ = drain_events(&mut rx);
+
+        // 2. In Live: `go q3` stacks q3.q1 + q3.q2 identically (~153 at peak)
+        rig.exec("go q3");
+        rig.step_to(2.5);
+        assert!(
+            (rig.f1_param("Dimmer") - 153.0).abs() < 2.0,
+            "Expected stacked q3.q1 + q3.q2 ~153 at peak, got {}",
+            rig.f1_param("Dimmer")
+        );
+
+        // Lifecycle reports root `q3` Active, not `q1`/`q2` separately
+        let snap = rig.proc.state_snapshot();
+        {
+            let s = snap.read().unwrap();
+            assert_eq!(
+                s.cues.get("q3").copied(),
+                Some(crate::engine::events::LifecycleState::Active)
+            );
+            assert!(!s.cues.contains_key("q1"));
+            assert!(!s.cues.contains_key("q2"));
+        }
+
+        // `stop q3` cleanly removes both q3.q1 and q3.q2 back to default
+        rig.exec("stop q3");
+        rig.step_to(3.0);
+        assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
+        let snap = rig.proc.state_snapshot();
+        assert!(snap.read().unwrap().cues.is_empty());
+    }
+
+    #[test]
+    fn test_b043_cuelist_master_scales_included_child_cue_and_releases_on_advance() {
+        let mut rig = TestRig::new();
+        rig.add_cue(
+            "q1",
+            Cue::new_untimed(
+                "Inner1",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["F1".into()]),
+                    value: AtValue::Level(200.0),
+                }],
+            ),
+        );
+        rig.add_cue(
+            "q2",
+            Cue::new_untimed(
+                "Inner2",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["F1".into()]),
+                    value: AtValue::Level(100.0),
+                }],
+            ),
+        );
+        rig.add_cue(
+            "q3",
+            Cue::new(
+                "Outer1",
+                vec![TimedCommand::untimed(Command::IncludeCue {
+                    cue: "q1".into(),
+                })],
+            ),
+        );
+        rig.add_cue(
+            "q4",
+            Cue::new(
+                "Outer2",
+                vec![TimedCommand::untimed(Command::IncludeCue {
+                    cue: "q2".into(),
+                })],
+            ),
+        );
+
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
+            "s_child".into(),
+            crate::store::cue_list_store::CueList {
+                name: "ChildList".into(),
+                priority: 50,
+                release_on_advance: true,
+                loop_list: false,
+                ease_in: None,
+                ease_out: None,
+                override_times: false,
+                cues: vec![
+                    crate::store::cue_list_store::CueListStepConfig::Simple("q3".into()),
+                    crate::store::cue_list_store::CueListStepConfig::Simple("q4".into()),
+                ],
+            },
+        );
+
+        // Start s_child with a 2s master ease_in -> at t=1.0s master is 0.5 so F1 = 200 * 0.5 = 100
+        rig.exec("go s_child/2s");
+        rig.step_to(1.0);
+        let mid = rig.f1_param("Dimmer");
+        assert!(
+            mid > 85.0 && mid < 115.0,
+            "Expected s_child master ~0.5 to scale included child q1 (200) -> ~100, got {}",
+            mid
+        );
+
+        // Finish master ease_in -> F1 = 200
+        rig.step_to(2.0);
+        assert!(
+            (rig.f1_param("Dimmer") - 200.0).abs() < 2.0,
+            "Expected 200 at full master, got {}",
+            rig.f1_param("Dimmer")
+        );
+
+        // Advance to step 1 (q4 includes q2=100) -> stale child origin s_child.q3.q1 must NOT linger
+        rig.exec("next s_child");
+        rig.step_to(2.1);
+        assert!(
+            (rig.f1_param("Dimmer") - 100.0).abs() < 2.0,
+            "Expected step 1 child q2 = 100 after advance, got {}",
+            rig.f1_param("Dimmer")
+        );
+    }
+
+    #[test]
+    fn test_b043_sub_target_in_programmer_preserves_included_child_cue() {
+        let mut rig = TestRig::new();
+        rig.add_cue(
+            "q1",
+            Cue::new_untimed(
+                "ChildStatic",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["F1".into()]),
+                    value: AtValue::Level(200.0),
+                }],
+            ),
+        );
+
+        rig.exec("add q1");
+        assert!((rig.f1_param("Dimmer") - 200.0).abs() < 1e-2);
+
+        // Direct pgm override beats pgm.q1 (same priority, newer seq)
+        rig.exec("f1@50");
+        assert!((rig.f1_param("Dimmer") - 50.0).abs() < 1e-2);
+
+        // `sub f1` removes only direct pgm (50), preserving pgm.q1 (200)
+        rig.exec("sub f1");
+        rig.step_to(0.1);
+        assert!(
+            (rig.f1_param("Dimmer") - 200.0).abs() < 1e-2,
+            "Expected sub f1 to restore pgm.q1 = 200, got {}",
+            rig.f1_param("Dimmer")
+        );
+    }
+
+    #[test]
+    fn test_b045_wave_alternate_direction_and_once_cue_lifecycle() {
+        use crate::engine::events::LifecycleState;
+        use crate::engine::fx::{
+            EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PhaseSpread, WaveDirection,
+            WaveShape,
+        };
+
+        let mut rig = TestRig::new();
+        let _rx = attach_events(&mut rig.proc);
+
+        // 1. Alternate flips Forward -> Backward on consecutive activations
+        let alt_spec = EffectSpec {
+            effect: EffectFn::Wave {
+                shape: WaveShape::RampUp,
+                height: ParamRef::Literal(100.0),
+                time: EffectDuration::seconds(1.0),
+                width: ParamRef::Literal(100.0),
+                phase: PhaseSpread::Percent(0.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: WaveDirection::Alternate,
+                offset: 0.0,
+                loops: None,
+            },
+            op: MathOp::Add,
+            sub_effects: vec![],
+            width: 100.0,
+            ease_param: None,
+        };
+        rig.add_cue(
+            "q_alt",
+            Cue::new_untimed(
+                "AltWave",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["F1".into()]),
+                    value: AtValue::Effect(alt_spec),
+                }],
+            ),
+        );
+
+        rig.exec("go q_alt");
+        rig.step_to(0.2);
+        let fwd_val = rig.f1_param("Dimmer");
+        assert!(fwd_val < 100.0, "First Alternate run should be Forward (RampUp at 0.2 -> ~51), got {}", fwd_val);
+
+        rig.exec("stop q_alt");
+        rig.step_to(1.0); // aligned at 1.0s
+        rig.exec("go q_alt");
+        rig.step_to(1.2);
+        let bwd_val = rig.f1_param("Dimmer");
+        assert!(bwd_val > 150.0, "Second Alternate run should be Backward (RampUp at 0.2 -> ~204), got {}", bwd_val);
+
+        rig.exec("stop q_alt");
+        rig.step_to(2.0);
+
+        // 2. Finite `once` Wave cue transitions Active -> Inactive automatically upon retirement
+        let once_spec = EffectSpec {
+            effect: EffectFn::Wave {
+                shape: WaveShape::Bell,
+                height: ParamRef::Literal(100.0),
+                time: EffectDuration::seconds(1.0),
+                width: ParamRef::Literal(100.0),
+                phase: PhaseSpread::Percent(100.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: WaveDirection::Forward,
+                offset: 0.0,
+                loops: Some(1),
+            },
+            op: MathOp::Add,
+            sub_effects: vec![],
+            width: 100.0,
+            ease_param: None,
+        };
+        rig.add_cue(
+            "q_once",
+            Cue::new_untimed(
+                "OnceWave",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["F1".into(), "F2".into()]),
+                    value: AtValue::Effect(once_spec),
+                }],
+            ),
+        );
+
+        rig.exec("go q_once");
+        rig.step_to(2.5);
+        assert_eq!(
+            rig.proc.state_snapshot().read().unwrap().cues.get("q_once").copied(),
+            Some(LifecycleState::Active)
+        );
+        assert!(rig.f1_param("Dimmer") > 200.0);
+
+        // F1 (offset 0.0) finishes at 3.0s; F2 (offset 0.5) finishes at 3.5s
+        rig.step_to(3.6);
+        assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("q_once"));
+    }
+
+    #[test]
+    fn test_b046_programmer_folding_partial_warn_and_cue_fx_control() {
+        use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
+        use crate::engine::events::EngineEvent;
+        use crate::engine::fx::{
+            EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PhaseSpread, WaveDirection,
+            WaveShape,
+        };
+
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+
+        let wave_spec = EffectSpec {
+            effect: EffectFn::Wave {
+                shape: WaveShape::Square,
+                height: ParamRef::Literal(100.0),
+                time: EffectDuration::seconds(2.0),
+                width: ParamRef::Literal(100.0),
+                phase: PhaseSpread::Percent(0.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: WaveDirection::Forward,
+                offset: 0.0,
+                loops: None,
+            },
+            op: MathOp::Add,
+            sub_effects: vec![],
+            width: 100.0,
+            ease_param: None,
+        };
+        let target_f12 = Target::Fixtures(vec!["F1".into(), "F2".into()]);
+
+        // 1. Add Wave to Programmer, then apply consecutive FxControl mutations -> folds in place!
+        let add_wave = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "Wave12",
+                vec![Command::At {
+                    target: target_f12.clone(),
+                    value: AtValue::Effect(wave_spec.clone()),
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        rig.proc.handle(vec![add_wave], rig.now, rig.beat, rig.bpm);
+        rig.step_to(0.1);
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-1);
+
+        let mut_w = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "MutW",
+                vec![Command::FxControl {
+                    target: target_f12.clone(),
+                    control: FxControl::Mutate(vec![FxParamPatch::Width(FxPatchValue::Absolute(
+                        75.0,
+                    ))]),
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        let mut_h = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "MutH",
+                vec![Command::FxControl {
+                    target: target_f12.clone(),
+                    control: FxControl::Mutate(vec![FxParamPatch::Height(FxPatchValue::Multiply(
+                        0.5,
+                    ))]),
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        rig.proc.handle(vec![mut_w], rig.now, rig.beat, rig.bpm);
+        rig.proc.handle(vec![mut_h], rig.now, rig.beat, rig.bpm);
+        assert_eq!(
+            rig.proc.programmer.commands.len(),
+            1,
+            "Mutations should fold into the single Programmer Wave entry"
+        );
+        assert!(rig.proc.programmer.raw_commands[0].contains("h=50%"));
+        assert!(rig.proc.programmer.raw_commands[0].contains("w=75%"));
+        assert!((rig.f1_param("Dimmer") - 127.5).abs() < 1.0);
+
+        // 2. Partial subset (`F1` only) emits Warn and leaves `F1,F2` unchanged
+        let _ = drain_events(&mut rx);
+        let partial = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "Partial",
+                vec![Command::FxControl {
+                    target: Target::Fixtures(vec!["F1".into()]),
+                    control: FxControl::Reverse,
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        rig.proc.handle(vec![partial], rig.now, rig.beat, rig.bpm);
+        let warns: Vec<String> = drain_events(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Warn(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            warns.iter().any(|w| w.contains("partial")),
+            "Expected partial fx control warning, got {:?}",
+            warns
+        );
+
+        // 3. Standalone FxControl saved in Cue modifies another running Cue's live Wave
+        rig.exec("clear pgm");
+        rig.step_to(0.2);
+        rig.add_cue(
+            "q_wave",
+            Cue::new_untimed(
+                "LiveWave",
+                vec![Command::At {
+                    target: target_f12.clone(),
+                    value: AtValue::Effect(wave_spec),
+                }],
+            ),
+        );
+        rig.add_cue(
+            "q_mod",
+            Cue::new_untimed(
+                "LiveMod",
+                vec![Command::FxControl {
+                    target: target_f12,
+                    control: FxControl::Mutate(vec![FxParamPatch::Height(FxPatchValue::Multiply(
+                        0.5,
+                    ))]),
+                }],
+            ),
+        );
+
+        rig.exec("go q_wave");
+        rig.step_to(0.3);
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-1);
+        rig.exec("go q_mod");
+        assert!((rig.f1_param("Dimmer") - 127.5).abs() < 1.0);
+        assert!((rig.f2_param("Dimmer") - 127.5).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_b053_reload_bindings_updates_midi_active_mask() {
+        use crate::input::midi::{MidiEvent, MidiManager};
+        use crate::settings::MidiSettings;
+        use crate::store::show::{LoadTarget, StoreKind};
+
+        let mut rig = TestRig::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = Arc::new(Mutex::new(MidiManager::new(
+            MidiSettings {
+                config: "config/midi.json".into(),
+                surfaces_dir: "config/surfaces".into(),
+            },
+            tx,
+        )));
+        rig.proc.attach_midi_manager(mgr.clone());
+
+        let tmp_bindings = std::env::temp_dir().join(format!(
+            "svetd_b053_bindings_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &tmp_bindings,
+            r#"{"levels":{"ch2.lvl.1":{"kind":"playback","id":"PB1"}},"buttons":{}}"#,
+        )
+        .unwrap();
+
+        rig.proc
+            .reload(LoadTarget::Store(StoreKind::Bindings), Some(&tmp_bindings))
+            .expect("bindings reload should succeed when Live is empty");
+        let _ = std::fs::remove_file(&tmp_bindings);
+
+        let guard = mgr.lock().unwrap();
+        assert!(
+            guard
+                .map_for_test(
+                    "mc707",
+                    &MidiEvent::ControlChange { channel: 1, control: 80, value: 127 }
+                )
+                .is_empty(),
+            "ch1.lvl.1 should be masked out after reload"
+        );
+        assert_eq!(
+            guard
+                .map_for_test(
+                    "mc707",
+                    &MidiEvent::ControlChange { channel: 2, control: 80, value: 127 }
+                )
+                .len(),
+            1,
+            "ch2.lvl.1 should be active after reload"
+        );
+    }
+
+    #[test]
+    fn test_b054_midi_cli_dispatch_info_and_warn() {
+        use crate::engine::command::MidiCommand;
+        use crate::input::midi::MidiManager;
+        use crate::settings::MidiSettings;
+
+        let mut rig = TestRig::new();
+        let mut rx = attach_events(&mut rig.proc);
+        let tmp_dir = std::env::temp_dir().join(format!("svetd_b054_surf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let surf_path = tmp_dir.join("alt.json");
+        std::fs::write(&surf_path, r#"{"name":"Alt","rules":[]}"#).unwrap();
+
+        let (tx, _rx_in) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = Arc::new(Mutex::new(MidiManager::new(
+            MidiSettings {
+                config: "config/midi.json".into(),
+                surfaces_dir: tmp_dir.to_string_lossy().to_string(),
+            },
+            tx,
+        )));
+        rig.proc.attach_midi_manager(mgr);
+
+        rig.proc.handle(vec![SystemCommand::Midi(MidiCommand::Status)], rig.now, rig.beat, rig.bpm);
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("mc707"))));
+
+        rig.proc.handle(vec![SystemCommand::Midi(MidiCommand::List)], rig.now, rig.beat, rig.bpm);
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(_) | EngineEvent::Warn(_))));
+
+        rig.proc.handle(
+            vec![SystemCommand::Midi(MidiCommand::SetSurface {
+                id: "mc707".into(),
+                surface: "alt".into(),
+            })],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("surface set to 'alt'"))));
+
+        rig.proc.handle(
+            vec![SystemCommand::Midi(MidiCommand::Disconnect { id: "mc707".into() })],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("disconnected 'mc707'"))));
+
+        rig.proc.handle(
+            vec![SystemCommand::Midi(MidiCommand::Connect { id: "nope".into() })],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Warn(m) if m.contains("Unknown MIDI device 'nope'"))));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

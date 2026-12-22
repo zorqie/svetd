@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy)]
 pub enum MathOp {
     Add,
+    #[serde(rename = "Sub", alias = "Subtract")]
     Subtract,
+    #[serde(rename = "Mul", alias = "Multiply")]
     Multiply,
-    #[serde(alias = "Absolute")]
+    #[serde(rename = "Abs", alias = "Replace", alias = "Absolute")]
     Replace,
 }
 
@@ -22,6 +24,157 @@ impl MathOp {
     }
 }
 
+/// Reference full-scale factor used to convert `%` Wave height into parameter units
+/// on `Fixture`/`Channel` parameters. Ready to flip to `100.0` in OFL Phase 2.
+pub const WAVE_PARAM_FULL_SCALE: f32 = 255.0;
+
+/// Waveform shape for `EffectFn::Wave`. Each function evaluates `u ∈ [0, 1)`
+/// and returns a sample in `[-1.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveShape {
+    #[default]
+    Sine,
+    Bell,
+    #[serde(alias = "tri")]
+    Triangle,
+    #[serde(alias = "linear")]
+    RampUp,
+    RampDown,
+    #[serde(alias = "step")]
+    Square,
+}
+
+impl WaveShape {
+    pub fn eval(&self, u: f32) -> f32 {
+        match self {
+            WaveShape::Sine => (std::f32::consts::TAU * u).sin(),
+            WaveShape::Bell => (1.0 - (std::f32::consts::TAU * u).cos()) * 0.5,
+            WaveShape::Triangle => {
+                if u < 0.5 {
+                    u * 2.0
+                } else {
+                    2.0 - u * 2.0
+                }
+            }
+            WaveShape::RampUp => u,
+            WaveShape::RampDown => 1.0 - u,
+            WaveShape::Square => {
+                if u < 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            WaveShape::Sine => "sine",
+            WaveShape::Bell => "bell",
+            WaveShape::Triangle => "triangle",
+            WaveShape::RampUp => "ramp_up",
+            WaveShape::RampDown => "ramp_down",
+            WaveShape::Square => "square",
+        }
+    }
+}
+
+/// Phase spread across targets within a section of a `Wave`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseSpread {
+    Percent(f32),
+    Random,
+}
+
+impl Default for PhaseSpread {
+    fn default() -> Self {
+        PhaseSpread::Percent(100.0)
+    }
+}
+
+/// Time progression direction of a `Wave`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveDirection {
+    #[default]
+    Forward,
+    Backward,
+    Bounce,
+    Random,
+    Alternate,
+}
+
+impl WaveDirection {
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            WaveDirection::Forward => "forward",
+            WaveDirection::Backward => "backward",
+            WaveDirection::Bounce => "bounce",
+            WaveDirection::Random => "random",
+            WaveDirection::Alternate => "alternate",
+        }
+    }
+}
+
+/// Compute per-target spatial phase offsets for a `Wave` given `count` ordered targets.
+///
+/// Grouping (`group_by`) runs first into blocks, then `split` partitions blocks into sections.
+/// `mirror` flips alternate sections when `split >= 2` (ignored when `split == 1`).
+/// For `PhaseSpread::Random`, grouped targets share the same random offset.
+pub fn compute_wave_offsets(
+    count: usize,
+    group_by: usize,
+    split: usize,
+    mirror: bool,
+    phase: PhaseSpread,
+    seed: u64,
+) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let g = group_by.max(1);
+    let s = split.max(1);
+    let num_blocks = (count + g - 1) / g;
+    let m = ((num_blocks + s - 1) / s).max(1);
+
+    match phase {
+        PhaseSpread::Percent(p) => {
+            if m <= 1 || p.abs() < 1e-6 {
+                return vec![0.0; count];
+            }
+            let step = (p / 100.0) / (m as f32);
+            (0..count)
+                .map(|i| {
+                    let block_idx = i / g;
+                    let section_idx = block_idx / m;
+                    let local_in_sec = block_idx % m;
+                    let slot_idx = if mirror && s >= 2 && section_idx % 2 == 1 {
+                        m - 1 - local_in_sec
+                    } else {
+                        local_in_sec
+                    };
+                    (slot_idx as f32) * step
+                })
+                .collect()
+        }
+        PhaseSpread::Random => {
+            let mut rng = seed.max(1);
+            let block_offsets: Vec<f32> = (0..num_blocks)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    (rng as u32 as f32) / (u32::MAX as f32)
+                })
+                .collect();
+            (0..count).map(|i| block_offsets[i / g]).collect()
+        }
+    }
+}
+
 /// Easing function for oscillating effects and one-shot transitions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Default)]
 pub enum Easing {
@@ -32,29 +185,6 @@ pub enum Easing {
 }
 
 impl Easing {
-    /// Map a raw phase [0..1) to an eased value [0..1] for periodic oscillation.
-    pub fn apply(&self, phase: f32) -> f32 {
-        match self {
-            Easing::Linear => {
-                // Triangle wave: 0→1→0 over one cycle
-                if phase < 0.5 {
-                    phase * 2.0
-                } else {
-                    1.0 - (phase - 0.5) * 2.0
-                }
-            }
-            Easing::Sine => {
-                (std::f32::consts::PI * 2.0 * phase - std::f32::consts::FRAC_PI_2)
-                    .sin()
-                    * 0.5
-                    + 0.5
-            }
-            Easing::Step => {
-                if phase < 0.5 { 0.0 } else { 1.0 }
-            }
-        }
-    }
-
     /// Map a one-way progress [0..=1] to an eased progress [0..=1].
     /// Note: For `Step`, snaps immediately to 1.0 on start ("change state on start").
     pub fn apply_one_way(&self, progress: f32) -> f32 {
@@ -74,7 +204,7 @@ impl Easing {
 pub struct RandomState {
     pub prev_val: f32,
     pub next_val: f32,
-    pub last_period: u64,
+    pub last_period: i64,
     pub rng_state: u64,
 }
 
@@ -326,8 +456,8 @@ pub struct EffectSpec {
 impl EffectSpec {
     pub fn default_ease_param(&self) -> Option<&'static str> {
         match &self.effect {
-            super::instance::EffectFn::Cycle { .. }
-            | super::instance::EffectFn::Random { .. } => Some("max"),
+            super::instance::EffectFn::Wave { .. } => Some("height"),
+            super::instance::EffectFn::Random { .. } => Some("max"),
             _ => None,
         }
     }
@@ -411,6 +541,39 @@ fn format_param_ref(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
     }
 }
 
+fn format_param_ref_pct(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
+    match p {
+        ParamRef::Literal(v) => format!("{}%", format_f32(*v)),
+        ParamRef::SubEffect(idx) => {
+            if let Some(sub) = subs.get(*idx) {
+                if let SubEffectSpec {
+                    effect:
+                        super::instance::EffectFn::Ease {
+                            from_val: Some(f),
+                            to_val,
+                            duration,
+                            easing: Easing::Linear,
+                        },
+                    op: MathOp::Replace,
+                } = sub
+                {
+                    if f.abs() < 1e-5 {
+                        return format!(
+                            "{}%/{}",
+                            format_f32(*to_val),
+                            format_fx_duration(duration, subs).0
+                        );
+                    }
+                }
+                format_effect_fn(&sub.effect, sub.op, 100.0, None, subs)
+            } else {
+                "0%".to_string()
+            }
+        }
+        ParamRef::Param(id) => format!("p{}", id.0),
+    }
+}
+
 fn format_effect_fn(
     effect: &super::instance::EffectFn,
     op: MathOp,
@@ -420,25 +583,21 @@ fn format_effect_fn(
 ) -> String {
     use super::instance::EffectFn;
 
-    let (name, min, max, duration, easing) = match effect {
-        EffectFn::Cycle {
-            min,
-            max,
-            duration,
-            easing,
-        } => ("cycle", min, max, duration, *easing),
+    let (name, min, max, duration, easing, beat_offset) = match effect {
         EffectFn::Random {
             min,
             max,
             duration,
             easing,
             zero_return,
+            beat_offset,
         } => (
             if *zero_return { "rnd0" } else { "rnd" },
             min,
             max,
             duration,
             *easing,
+            *beat_offset,
         ),
         EffectFn::Static { value } => return format_f32(*value),
         EffectFn::Ease {
@@ -455,6 +614,65 @@ fn format_effect_fn(
                 format_f32(*to_val),
                 format_fx_duration(duration, subs).0
             );
+        }
+        EffectFn::Wave {
+            shape,
+            height,
+            time,
+            width,
+            phase,
+            split,
+            mirror,
+            group_by,
+            direction,
+            offset,
+            loops,
+        } => {
+            let mut args = Vec::with_capacity(12);
+            args.push(shape.cli_name().to_string());
+            args.push(format!("h={}", format_param_ref_pct(height, subs)));
+            let (t_str, _) = format_fx_duration(time, subs);
+            args.push(format!("t={}", t_str));
+            if !matches!(width, ParamRef::Literal(w) if (*w - 100.0).abs() < 1e-5) {
+                args.push(format!("w={}", format_param_ref_pct(width, subs)));
+            }
+            match phase {
+                PhaseSpread::Percent(p) if (*p - 100.0).abs() < 1e-5 => {}
+                PhaseSpread::Percent(p) => args.push(format!("ph={}%", format_f32(*p))),
+                PhaseSpread::Random => args.push("ph=random".to_string()),
+            }
+            match op {
+                MathOp::Add => {}
+                MathOp::Replace => args.push("op=abs".to_string()),
+                MathOp::Subtract => args.push("op=sub".to_string()),
+                MathOp::Multiply => args.push("op=mul".to_string()),
+            }
+            if *split > 1 {
+                args.push(format!("into={}", split));
+            }
+            if *mirror && *split >= 2 {
+                args.push("mirror".to_string());
+            }
+            if *group_by > 1 {
+                args.push(format!("by={}", group_by));
+            }
+            if *direction != WaveDirection::Forward {
+                args.push(direction.cli_name().to_string());
+            }
+            if offset.abs() >= 1e-5 {
+                args.push(format!("offset={}b", format_f32(*offset)));
+            }
+            match loops {
+                None => {}
+                Some(1) => args.push("once".to_string()),
+                Some(n) => args.push(format!("loop={}", n)),
+            }
+            if let Some(ep) = ease_param {
+                if ep != "height" {
+                    args.push(format!("ease_param={}", ep));
+                }
+            }
+            return format!("fx({})", args.join(","));
         }
         EffectFn::Follow { .. } => return "fx(follow)".to_string(),
     };
@@ -486,6 +704,10 @@ fn format_effect_fn(
 
     if (width - 100.0).abs() >= 1e-5 {
         args.push(format!("width={}", format_f32(width)));
+    }
+
+    if beat_offset.abs() >= 1e-5 {
+        args.push(format!("offset={}b", format_f32(beat_offset)));
     }
 
     if let Some(ep) = ease_param {

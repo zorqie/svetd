@@ -10,6 +10,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::engine::patch::PatchStore;
 use crate::input::parser::ParserState;
 use crate::settings::{StoreSettings, TimeUnit};
+use crate::store::binding_store::BindingStore;
 use crate::store::cue_list_store::CueListStore;
 use crate::store::cue_store::CueStore;
 use crate::store::effect_store::EffectStore;
@@ -30,11 +31,12 @@ pub enum StoreKind {
     Layouts,
     Playbacks,
     Executors,
+    Bindings,
 }
 
 impl StoreKind {
-    #[allow(dead_code)] // kept for uniform enumeration of all 9 stores
-    pub const ALL: [StoreKind; 9] = [
+    #[allow(dead_code)] // kept for uniform enumeration of all 10 stores
+    pub const ALL: [StoreKind; 10] = [
         StoreKind::Patch,
         StoreKind::Effects,
         StoreKind::Cues,
@@ -44,6 +46,7 @@ impl StoreKind {
         StoreKind::Layouts,
         StoreKind::Playbacks,
         StoreKind::Executors,
+        StoreKind::Bindings,
     ];
 
     pub fn filename(self) -> &'static str {
@@ -57,6 +60,7 @@ impl StoreKind {
             StoreKind::Layouts => "layouts.json",
             StoreKind::Playbacks => "playbacks.json",
             StoreKind::Executors => "executors.json",
+            StoreKind::Bindings => "bindings.json",
         }
     }
 
@@ -71,6 +75,7 @@ impl StoreKind {
             StoreKind::Layouts => &settings.layouts,
             StoreKind::Playbacks => &settings.playbacks,
             StoreKind::Executors => &settings.executors,
+            StoreKind::Bindings => &settings.bindings,
         }
     }
 
@@ -85,6 +90,7 @@ impl StoreKind {
             "layouts" => Some(StoreKind::Layouts),
             "playbacks" => Some(StoreKind::Playbacks),
             "executors" => Some(StoreKind::Executors),
+            "bindings" => Some(StoreKind::Bindings),
             _ => None,
         }
     }
@@ -107,6 +113,7 @@ pub enum LoadedStore {
     Layouts(LayoutStore),
     Playbacks(PlaybackStore),
     Executors(ExecutorStore),
+    Bindings(BindingStore),
 }
 
 #[derive(Debug)]
@@ -120,6 +127,7 @@ pub struct ShowData {
     pub layouts: LayoutStore,
     pub playbacks: PlaybackStore,
     pub executors: ExecutorStore,
+    pub bindings: BindingStore,
 }
 
 pub struct Show {
@@ -132,6 +140,7 @@ pub struct Show {
     pub layouts: Arc<RwLock<LayoutStore>>,
     pub playbacks: Arc<RwLock<PlaybackStore>>,
     pub executors: Arc<RwLock<ExecutorStore>>,
+    pub bindings: Arc<RwLock<BindingStore>>,
     paths: Option<StoreSettings>,
 }
 
@@ -147,6 +156,7 @@ impl Default for Show {
             layouts: Arc::new(RwLock::new(LayoutStore::default())),
             playbacks: Arc::new(RwLock::new(PlaybackStore::new())),
             executors: Arc::new(RwLock::new(ExecutorStore::new())),
+            bindings: Arc::new(RwLock::new(BindingStore::new())),
             paths: None,
         }
     }
@@ -250,6 +260,7 @@ fn parse_store_json(
         StoreKind::Layouts => LoadedStore::Layouts(LayoutStore::from_json_str(contents)?),
         StoreKind::Playbacks => LoadedStore::Playbacks(PlaybackStore::from_json_str(contents)?),
         StoreKind::Executors => LoadedStore::Executors(ExecutorStore::from_json_str(contents)?),
+        StoreKind::Bindings => LoadedStore::Bindings(BindingStore::from_json_str(contents)?),
     })
 }
 
@@ -438,6 +449,14 @@ impl ShowData {
             }
         };
 
+        let bindings = match read_entry(StoreKind::Bindings)? {
+            Some(s) => {
+                found_any = true;
+                BindingStore::from_json_str(&s)?
+            }
+            None => BindingStore::new(),
+        };
+
         if require_any && !found_any {
             return Err("No recognized show store files found".to_string());
         }
@@ -452,6 +471,7 @@ impl ShowData {
             layouts,
             playbacks,
             executors,
+            bindings,
         })
     }
 
@@ -568,6 +588,7 @@ impl Show {
         let layouts = LayoutStore::load_from_file(&store.layouts).unwrap_or_default();
         let playbacks = PlaybackStore::load_from_file(&store.playbacks);
         let executors = ExecutorStore::load_from_file(&store.executors);
+        let bindings = BindingStore::load_from_file(&store.bindings);
 
         Self {
             patch: Arc::new(RwLock::new(patch)),
@@ -579,6 +600,7 @@ impl Show {
             layouts: Arc::new(RwLock::new(layouts)),
             playbacks: Arc::new(RwLock::new(playbacks)),
             executors: Arc::new(RwLock::new(executors)),
+            bindings: Arc::new(RwLock::new(bindings)),
             paths: Some(store.clone()),
         }
     }
@@ -594,7 +616,7 @@ impl Show {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let entries: [(&str, String); 9] = [
+        let entries: [(&str, String); 10] = [
             (
                 StoreKind::Patch.filename(),
                 self.patch.read().unwrap().to_json_string()?,
@@ -630,6 +652,10 @@ impl Show {
             (
                 StoreKind::Executors.filename(),
                 self.executors.read().unwrap().to_json_string()?,
+            ),
+            (
+                StoreKind::Bindings.filename(),
+                self.bindings.read().unwrap().to_json_string()?,
             ),
         ];
 
@@ -757,6 +783,11 @@ mod tests {
                 LoadedStore::load_store(StoreKind::Presets, Some(src), None, &parse_state),
                 Ok(LoadedStore::Presets(_))
             ));
+            assert!(matches!(
+                LoadedStore::load_store(StoreKind::Bindings, Some(src), None, &parse_state),
+                Ok(LoadedStore::Bindings(b)) if b.levels.len() == loaded.bindings.levels.len()
+                    && b.buttons.len() == loaded.bindings.buttons.len()
+            ));
         }
 
         let _ = fs::remove_file(&zip_path);
@@ -766,20 +797,20 @@ mod tests {
     fn test_b040_dir_json_shorthand_and_error_handling() {
         let parse_state = ParserState::default();
 
-        // Full show from directory `config`
-        let dir_show = ShowData::load_show(Some(Path::new("config")), None, TimeUnit::Seconds)
-            .expect("config dir should load as a show");
+        // Full show from directory `config/show`
+        let dir_show = ShowData::load_show(Some(Path::new("config/show")), None, TimeUnit::Seconds)
+            .expect("config/show dir should load as a show");
         assert!(!dir_show.cues.cues.is_empty());
         assert!(!dir_show.layouts.layouts.is_empty());
 
         // Single store via `.json` shorthand
         let cues = LoadedStore::load_store(
             StoreKind::Cues,
-            Some(Path::new("config/cues")),
+            Some(Path::new("config/show/cues")),
             None,
             &parse_state,
         )
-        .expect("config/cues should resolve to config/cues.json");
+        .expect("config/show/cues should resolve to config/show/cues.json");
         assert!(matches!(cues, LoadedStore::Cues(c) if !c.cues.is_empty()));
 
         // Malformed JSON file -> Err

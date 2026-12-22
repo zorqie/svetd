@@ -1,0 +1,20 @@
+{
+  "name": "Roland MC-707",
+  "rules": [
+    {
+      "type": "cc",
+      "channel": [1, 8],
+      "cc": [80, 83],
+      "target": "ch{ch}.lvl.{n}",
+      "start": 1
+    },
+    {
+      "type": "note",
+      "channel": [1, 8],
+      "note": [60, 72],
+      "target": "ch{ch}.btn.{n}",
+      "velocity_target": "ch{ch}.vel.{n}",
+      "start": 1
+    }
+  ]
+}

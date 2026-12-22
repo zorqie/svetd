@@ -50,6 +50,390 @@ pub fn render_frame(
     }
 }
 
+pub(crate) struct InputRouterContext {
+    pub show: Arc<Show>,
+    pub playbacks: crate::param::playback::SharedPlaybacks,
+    pub timing: Option<Arc<RwLock<Timer>>>,
+    pub effect_engine: Arc<RwLock<EffectEngine>>,
+    pub parser_state: crate::input::parser::SharedParserState,
+    pub sys_tx: tokio::sync::mpsc::UnboundedSender<Vec<SystemCommand>>,
+    pub sync_tx: tokio::sync::broadcast::Sender<crate::input::SyncEvent>,
+}
+
+fn route_playback(
+    pb_name: &str,
+    play_cmd: crate::param::playback::PlayCommand,
+    cue_list: &Option<String>,
+) -> Vec<SystemCommand> {
+    if let Some(list_name) = cue_list {
+        match play_cmd {
+            crate::param::playback::PlayCommand::Go => vec![SystemCommand::StartCueList {
+                list: list_name.clone(),
+                playback: Some(pb_name.to_string()),
+                timing: crate::engine::command::TimingSpec::default(),
+            }],
+            crate::param::playback::PlayCommand::Stop => vec![SystemCommand::StopCueList {
+                list: list_name.clone(),
+                playback: Some(pb_name.to_string()),
+                timing: crate::engine::command::TimingSpec::default(),
+            }],
+            crate::param::playback::PlayCommand::Pause => vec![SystemCommand::PauseCueList {
+                list: list_name.clone(),
+            }],
+            _ => vec![],
+        }
+    } else {
+        vec![]
+    }
+}
+
+fn parse_button_command(
+    cmd_str: &str,
+    parser_state: &crate::input::parser::SharedParserState,
+) -> Vec<SystemCommand> {
+    let mut local_state = {
+        let st = parser_state.lock().unwrap();
+        crate::input::parser::ParserState {
+            cue_store: st.cue_store.clone(),
+            group_store: st.group_store.clone(),
+            saved_effects: st.saved_effects.clone(),
+            default_time_unit: st.default_time_unit,
+            fixture_cells: st.fixture_cells.clone(),
+            fixtures: st.fixtures.clone(),
+            ..Default::default()
+        }
+    };
+    match crate::input::parser::parse_command_line_with_state(cmd_str, &mut local_state) {
+        Ok(Some(cmds)) => cmds,
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            log::warn!("Button binding command parse error '{}': {}", cmd_str, e);
+            Vec::new()
+        }
+    }
+}
+
+fn apply_playback_level(
+    pb_id: &str,
+    value: f32,
+    source: crate::input::InputTriggerSource,
+    ctx: &InputRouterContext,
+) {
+    let exists = {
+        let playbacks = ctx.playbacks.read().unwrap();
+        if let Some(pb) = playbacks.get(pb_id) {
+            let scaled_level = value * 255.0;
+            if let Some(play_cmd) = pb.set_level(scaled_level) {
+                let sys_cmds = route_playback(pb_id, play_cmd, &pb.cue_list);
+                if !sys_cmds.is_empty() {
+                    let _ = ctx.sys_tx.send(sys_cmds);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if exists {
+        let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+            target: crate::input::SyncTarget::Playback {
+                id: pb_id.to_string(),
+                action: crate::input::PlaybackSyncAction::Level,
+            },
+            value,
+            source,
+        });
+    }
+}
+
+fn apply_playback_button(
+    pb_id: &str,
+    action: crate::store::binding_store::PlaybackButtonAction,
+    pressed: bool,
+    source: crate::input::InputTriggerSource,
+    ctx: &InputRouterContext,
+) {
+    use crate::input::PlaybackSyncAction;
+    use crate::store::binding_store::PlaybackButtonAction;
+
+    let cue_list = {
+        let playbacks = ctx.playbacks.read().unwrap();
+        let Some(pb) = playbacks.get(pb_id) else {
+            return;
+        };
+        if action == PlaybackButtonAction::Flash {
+            if let Some(play_cmd) = pb.handle_flash(pressed) {
+                let sys_cmds = route_playback(pb_id, play_cmd, &pb.cue_list);
+                if !sys_cmds.is_empty() {
+                    let _ = ctx.sys_tx.send(sys_cmds);
+                }
+            }
+            None
+        } else if pressed {
+            pb.cue_list.clone()
+        } else {
+            None
+        }
+    };
+
+    if let Some(list) = cue_list {
+        let sys_cmd = match action {
+            PlaybackButtonAction::Go => SystemCommand::StartCueList {
+                list,
+                playback: Some(pb_id.to_string()),
+                timing: crate::engine::command::TimingSpec::default(),
+            },
+            PlaybackButtonAction::Stop => SystemCommand::StopCueList {
+                list,
+                playback: Some(pb_id.to_string()),
+                timing: crate::engine::command::TimingSpec::default(),
+            },
+            PlaybackButtonAction::Pause => SystemCommand::PauseCueList { list },
+            PlaybackButtonAction::Next => SystemCommand::NextCueList {
+                list,
+                timing: crate::engine::command::TimingSpec::default(),
+            },
+            PlaybackButtonAction::Prev => SystemCommand::PrevCueList {
+                list,
+                timing: crate::engine::command::TimingSpec::default(),
+            },
+            PlaybackButtonAction::Flash => unreachable!(),
+        };
+        let _ = ctx.sys_tx.send(vec![sys_cmd]);
+    }
+
+    let sync_action = match action {
+        PlaybackButtonAction::Flash => PlaybackSyncAction::Flash,
+        PlaybackButtonAction::Go => PlaybackSyncAction::Go,
+        PlaybackButtonAction::Stop => PlaybackSyncAction::Stop,
+        PlaybackButtonAction::Pause => PlaybackSyncAction::Pause,
+        PlaybackButtonAction::Next => PlaybackSyncAction::Next,
+        PlaybackButtonAction::Prev => PlaybackSyncAction::Prev,
+    };
+    let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+        target: crate::input::SyncTarget::Playback {
+            id: pb_id.to_string(),
+            action: sync_action,
+        },
+        value: if pressed { 1.0 } else { 0.0 },
+        source,
+    });
+}
+
+fn apply_executor(
+    exec_id: &str,
+    pressed: bool,
+    source: crate::input::InputTriggerSource,
+    ctx: &InputRouterContext,
+) {
+    let exists = ctx
+        .show
+        .executors
+        .read()
+        .unwrap()
+        .executors
+        .contains_key(exec_id);
+    if !exists {
+        log::warn!("Executor binding references unknown executor '{}'", exec_id);
+        return;
+    }
+    let _ = ctx.sys_tx.send(vec![SystemCommand::TriggerExecutor {
+        id: exec_id.to_string(),
+        pressed,
+    }]);
+    let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+        target: crate::input::SyncTarget::Executor {
+            id: exec_id.to_string(),
+        },
+        value: if pressed { 1.0 } else { 0.0 },
+        source,
+    });
+}
+
+fn apply_param(
+    param_target: &str,
+    value: f32,
+    source: crate::input::InputTriggerSource,
+    ctx: &InputRouterContext,
+) {
+    let global_name = if param_target.len() > 7 && param_target[..7].eq_ignore_ascii_case("global.")
+    {
+        Some(&param_target[7..])
+    } else {
+        None
+    };
+
+    if param_target.eq_ignore_ascii_case("global.tempo") {
+        if let Some(ref timing) = ctx.timing {
+            timing.write().unwrap().change_beats_per_minute = value;
+        }
+        let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+            target: crate::input::SyncTarget::GlobalParam {
+                name: "tempo".to_string(),
+            },
+            value,
+            source,
+        });
+        return;
+    }
+
+    let applied = {
+        let ee = ctx.effect_engine.read().unwrap();
+        if let Some(pid) = ee.registry.lookup(param_target) {
+            if let Some(entry) = ee.registry.get_entry(pid) {
+                match entry.category {
+                    crate::engine::fx::ParamCategory::Input
+                    | crate::engine::fx::ParamCategory::Global => {
+                        entry.param.store(value);
+                        true
+                    }
+                    crate::engine::fx::ParamCategory::Fixture
+                    | crate::engine::fx::ParamCategory::Channel => {
+                        log::warn!(
+                            "Param binding '{}' targets a fixture/channel param (deferred to G46)",
+                            param_target
+                        );
+                        false
+                    }
+                    crate::engine::fx::ParamCategory::Effect => {
+                        log::warn!(
+                            "Param binding '{}' cannot write Effect param directly",
+                            param_target
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            log::warn!("Param binding references unknown param '{}'", param_target);
+            false
+        }
+    };
+
+    if applied {
+        if let Some(name) = global_name {
+            let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+                target: crate::input::SyncTarget::GlobalParam {
+                    name: name.to_string(),
+                },
+                value,
+                source,
+            });
+        }
+    }
+}
+
+pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRouterContext) {
+    use crate::input::{PlaybackSyncAction, SyncTarget};
+    use crate::store::binding_store::{ButtonBinding, LevelBinding, PlaybackButtonAction};
+
+    match cmd {
+        crate::input::InputCommand::SetLevel {
+            target,
+            value,
+            source,
+        } => {
+            let binding = ctx.show.bindings.read().unwrap().levels.get(&target).cloned();
+            match binding {
+                Some(LevelBinding::Playback { id }) => {
+                    apply_playback_level(&id, value, source, ctx);
+                }
+                Some(LevelBinding::Param {
+                    target: param_target,
+                    min,
+                    max,
+                }) => {
+                    let scaled = min + (max - min) * value.clamp(0.0, 1.0);
+                    apply_param(&param_target, scaled, source, ctx);
+                }
+                None => {
+                    if target.starts_with("PB") {
+                        apply_playback_level(&target, value, source, ctx);
+                    }
+                }
+            }
+        }
+        crate::input::InputCommand::SetButton {
+            target,
+            pressed,
+            source,
+        } => {
+            let binding = ctx.show.bindings.read().unwrap().buttons.get(&target).cloned();
+            match binding {
+                Some(ButtonBinding::Executor { id }) => {
+                    apply_executor(&id, pressed, source, ctx);
+                }
+                Some(ButtonBinding::Playback { id, action }) => {
+                    apply_playback_button(&id, action, pressed, source, ctx);
+                }
+                Some(ButtonBinding::Command {
+                    on_press,
+                    on_release,
+                }) => {
+                    let cmd_opt = if pressed { on_press } else { on_release };
+                    if let Some(cmd_str) = cmd_opt {
+                        if !cmd_str.trim().is_empty() {
+                            let cmds = parse_button_command(&cmd_str, &ctx.parser_state);
+                            if !cmds.is_empty() {
+                                let _ = ctx.sys_tx.send(cmds);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if target.starts_with("PB") {
+                        apply_playback_button(&target, PlaybackButtonAction::Flash, pressed, source, ctx);
+                    } else if let Some((page, row, col)) =
+                        crate::store::executor_store::ExecutorStore::parse_exec_target(&target)
+                    {
+                        let exec_id = ctx
+                            .show
+                            .executors
+                            .read()
+                            .unwrap()
+                            .resolve_grid_id(page, row, col);
+                        if let Some(id) = exec_id {
+                            apply_executor(&id, pressed, source, ctx);
+                        }
+                    }
+                }
+            }
+        }
+        crate::input::InputCommand::Direct {
+            target,
+            value,
+            source,
+        } => match target {
+            SyncTarget::Playback {
+                id,
+                action: PlaybackSyncAction::Level,
+            } => {
+                apply_playback_level(&id, value, source, ctx);
+            }
+            SyncTarget::Playback { id, action } => {
+                let btn_action = match action {
+                    PlaybackSyncAction::Flash => PlaybackButtonAction::Flash,
+                    PlaybackSyncAction::Go => PlaybackButtonAction::Go,
+                    PlaybackSyncAction::Stop => PlaybackButtonAction::Stop,
+                    PlaybackSyncAction::Pause => PlaybackButtonAction::Pause,
+                    PlaybackSyncAction::Next => PlaybackButtonAction::Next,
+                    PlaybackSyncAction::Prev => PlaybackButtonAction::Prev,
+                    PlaybackSyncAction::Level => unreachable!(),
+                };
+                apply_playback_button(&id, btn_action, value >= 0.5, source, ctx);
+            }
+            SyncTarget::Executor { id } => {
+                apply_executor(&id, value >= 0.5, source, ctx);
+            }
+            SyncTarget::GlobalParam { name } => {
+                apply_param(&format!("global.{}", name), value, source, ctx);
+            }
+        },
+    }
+}
+
 pub type SharedFixtures = Arc<RwLock<Arc<HashMap<String, Arc<Fixture>>>>>;
 
 pub struct Engine {
@@ -268,6 +652,18 @@ impl Engine {
             }
         });
 
+        let midi_manager = Arc::new(Mutex::new(crate::input::midi::MidiManager::new(
+            self.settings.midi.clone(),
+            bus.inputs.clone(),
+        )));
+        {
+            let (active_levels, active_buttons) =
+                self.show.bindings.read().unwrap().active_control_ids();
+            let mut mgr = midi_manager.lock().unwrap();
+            mgr.update_active_mask(active_levels, active_buttons);
+            mgr.connect_boot_devices();
+        }
+
         crate::input::cli::start_cli_thread(bus.commands.clone(), self.parser_state.clone());
         crate::input::web::start_web_server(
             self.settings.web.clone(),
@@ -275,111 +671,25 @@ impl Engine {
             self.fixtures.clone(),
             bus.clone(),
             self.parser_state.clone(),
+            midi_manager.clone(),
         );
 
         crate::input::osc::start_osc_thread(self.settings.osc.clone(), bus.clone());
-        crate::input::midi::start_midi_thread(self.settings.midi.clone(), bus.clone());
-        let sys_tx_input = bus.commands.clone();
-        let sync_tx_input = bus.sync.clone();
-        let show_input = self.show.clone();
-        let playbacks_input = self.playbacks.clone();
+        let _midi_manager_router = midi_manager.clone();
+        let router_ctx = InputRouterContext {
+            show: self.show.clone(),
+            playbacks: self.playbacks.clone(),
+            timing: Some(self.timing.clone()),
+            effect_engine: self.effect_engine.clone(),
+            parser_state: self.parser_state.clone(),
+            sys_tx: bus.commands.clone(),
+            sync_tx: bus.sync.clone(),
+        };
 
         thread::spawn(move || {
-            let route_playback =
-                |pb_name: &str,
-                 play_cmd: crate::param::playback::PlayCommand,
-                 cue_list: &Option<String>|
-                 -> Vec<SystemCommand> {
-                    if let Some(list_name) = cue_list {
-                        match play_cmd {
-                            crate::param::playback::PlayCommand::Go => {
-                                vec![SystemCommand::StartCueList {
-                                    list: list_name.clone(),
-                                    playback: Some(pb_name.to_string()),
-                                    timing: crate::engine::command::TimingSpec::default(),
-                                }]
-                            }
-                            crate::param::playback::PlayCommand::Stop => {
-                                vec![SystemCommand::StopCueList {
-                                    list: list_name.clone(),
-                                    playback: Some(pb_name.to_string()),
-                                    timing: crate::engine::command::TimingSpec::default(),
-                                }]
-                            }
-                            crate::param::playback::PlayCommand::Pause => {
-                                vec![SystemCommand::PauseCueList {
-                                    list: list_name.clone(),
-                                }]
-                            }
-                            _ => vec![],
-                        }
-                    } else {
-                        vec![]
-                    }
-                };
-
             while let Some(cmd) = receivers.inputs.blocking_recv() {
-                match cmd {
-                    crate::input::InputCommand::SetLevel {
-                        target,
-                        value,
-                        source: _,
-                    } => {
-                        if target.starts_with("PB") {
-                            let playbacks = playbacks_input.read().unwrap();
-                            if let Some(pb) = playbacks.get(&target) {
-                                let scaled_level = value * 255.0;
-                                if let Some(play_cmd) = pb.set_level(scaled_level) {
-                                    let sys_cmds =
-                                        route_playback(&target, play_cmd, &pb.cue_list);
-                                    if !sys_cmds.is_empty() {
-                                        let _ = sys_tx_input.send(sys_cmds);
-                                    }
-                                }
-                            }
-                        }
-                        let _ = sync_tx_input.send(crate::input::SyncEvent::Level {
-                            target: target.clone(),
-                            value,
-                        });
-                    }
-                    crate::input::InputCommand::SetButton {
-                        target,
-                        pressed,
-                        source: _,
-                    } => {
-                        if target.starts_with("PB") {
-                            let playbacks = playbacks_input.read().unwrap();
-                            if let Some(pb) = playbacks.get(&target) {
-                                if let Some(play_cmd) = pb.handle_flash(pressed) {
-                                    let sys_cmds =
-                                        route_playback(&target, play_cmd, &pb.cue_list);
-                                    if !sys_cmds.is_empty() {
-                                        let _ = sys_tx_input.send(sys_cmds);
-                                    }
-                                }
-                            }
-                        } else if let Some((page, row, col)) =
-                            crate::store::executor_store::ExecutorStore::parse_exec_target(&target)
-                        {
-                            let exec_id = show_input
-                                .executors
-                                .read()
-                                .unwrap()
-                                .resolve_grid_id(page, row, col);
-                            if let Some(id) = exec_id {
-                                let _ = sys_tx_input.send(vec![SystemCommand::TriggerExecutor {
-                                    id,
-                                    pressed,
-                                }]);
-                            }
-                        }
-                        let _ = sync_tx_input.send(crate::input::SyncEvent::Button {
-                            target: target.clone(),
-                            pressed,
-                        });
-                    }
-                }
+                let _keep_midi_alive = &_midi_manager_router;
+                route_input_command(cmd, &router_ctx);
             }
         });
 
@@ -398,6 +708,7 @@ impl Engine {
             self.settings.store.profiles_dir.clone(),
         );
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
+        processor.attach_midi_manager(midi_manager.clone());
 
         let timing_exec = self.timing.clone();
 
@@ -481,7 +792,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("svetd_hydrate_test_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
 
-        fs::copy("profiles/generic_rgb.json", dir.join("generic_rgb.json")).unwrap();
+        fs::copy("config/profiles/generic_rgb.json", dir.join("generic_rgb.json")).unwrap();
         fs::write(dir.join("corrupt.json"), "{ invalid json").unwrap();
 
         let mut patch = PatchStore::default();
@@ -522,5 +833,528 @@ mod tests {
         assert!(fixtures.contains_key("F1"));
         assert!(!fixtures.contains_key("F2"));
         assert!(!fixtures.contains_key("F3"));
+    }
+
+    #[test]
+    fn test_b053_tier2_routing_levels_buttons_and_passthrough() {
+        use crate::engine::target::Target;
+        use crate::input::{
+            InputCommand, InputTriggerSource, PlaybackSyncAction, SyncEvent, SyncTarget,
+        };
+        use crate::param::playback::Playback;
+        use crate::param::executor::{Executor, ExecutorType};
+        use crate::store::binding_store::{ButtonBinding, LevelBinding, PlaybackButtonAction};
+
+        let show = Arc::new(Show::default());
+        {
+            let mut b = show.bindings.write().unwrap();
+            b.levels.insert("ch1.lvl.1".into(), LevelBinding::Playback { id: "PB1".into() });
+            b.levels.insert(
+                "ch1.lvl.3".into(),
+                LevelBinding::Param {
+                    target: "global.tempo".into(),
+                    min: 60.0,
+                    max: 180.0,
+                },
+            );
+            b.levels.insert(
+                "ch1.lvl.4".into(),
+                LevelBinding::Param {
+                    target: "input.custom".into(),
+                    min: 0.0,
+                    max: 100.0,
+                },
+            );
+            b.levels.insert(
+                "ch1.lvl.5".into(),
+                LevelBinding::Param {
+                    target: "F1.Red".into(),
+                    min: 0.0,
+                    max: 255.0,
+                },
+            );
+            b.buttons.insert("ch1.btn.1".into(), ButtonBinding::Executor { id: "x1".into() });
+            b.buttons.insert(
+                "ch1.btn.3".into(),
+                ButtonBinding::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackButtonAction::Flash,
+                },
+            );
+            b.buttons.insert(
+                "ch1.btn.4".into(),
+                ButtonBinding::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackButtonAction::Next,
+                },
+            );
+            b.buttons.insert(
+                "ch1.btn.5".into(),
+                ButtonBinding::Command {
+                    on_press: Some("next s1".into()),
+                    on_release: Some("pause s1".into()),
+                },
+            );
+        }
+        {
+            let mut ex = show.executors.write().unwrap();
+            ex.executors.insert(
+                "x1".into(),
+                Executor {
+                    name: "X1".into(),
+                    exec_type: ExecutorType::Button,
+                    on_cmd: Some("go q1".into()),
+                    off_cmd: None,
+                    ease_in: None,
+                    ease_out: None,
+                    priority: 50,
+                },
+            );
+            ex.page_ids.push(vec![vec!["x1".into()]]);
+        }
+
+        let pb1 = Arc::new(Playback::new(
+            "PB1".into(),
+            Some("s1".into()),
+            0.0,
+            255.0,
+            50,
+            Some(crate::param::playback::PlayCommand::Stop),
+            Some(crate::param::playback::PlayCommand::Go),
+            None,
+            None,
+        ));
+        let pb2 = Arc::new(Playback::new(
+            "PB2".into(),
+            Some("s2".into()),
+            0.0,
+            255.0,
+            50,
+            Some(crate::param::playback::PlayCommand::Stop),
+            Some(crate::param::playback::PlayCommand::Go),
+            None,
+            None,
+        ));
+        let mut pb_map = HashMap::new();
+        pb_map.insert("PB1".into(), pb1.clone());
+        pb_map.insert("PB2".into(), pb2.clone());
+        let playbacks = Arc::new(RwLock::new(pb_map));
+
+        let mut ee = EffectEngine::new();
+        let custom_param = Arc::new(FloatParam::new(0.0));
+        ee.registry.register(
+            "input.custom".into(),
+            custom_param.clone(),
+            crate::engine::fx::ParamCategory::Input,
+        );
+        let fixture_param = Arc::new(FloatParam::new(10.0));
+        ee.registry.register(
+            "F1.Red".into(),
+            fixture_param.clone(),
+            crate::engine::fx::ParamCategory::Fixture,
+        );
+        let effect_engine = Arc::new(RwLock::new(ee));
+
+        let timing = Arc::new(RwLock::new(Timer::default()));
+        let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState {
+            last_target: Some(Target::Fixtures(vec!["F1".into()])),
+            ..Default::default()
+        }));
+
+        let (sys_tx, mut sys_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sync_tx, mut sync_rx) = tokio::sync::broadcast::channel(64);
+        let ctx = InputRouterContext {
+            show,
+            playbacks,
+            timing: Some(timing.clone()),
+            effect_engine,
+            parser_state: parser_state.clone(),
+            sys_tx,
+            sync_tx,
+        };
+
+        // 1. ch1.lvl.1 -> PB1 Go/Stop + SyncEvent(/PB/1/Level, Midi)
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.1".into(),
+                value: 0.5,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((pb1.fader_param.load_base() - 127.5).abs() < 1e-2);
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::StartCueList { ref list, ref playback, .. }
+                if list == "s1" && playback.as_deref() == Some("PB1")
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Level,
+                },
+                value: 0.5,
+                source: InputTriggerSource::Midi,
+            }
+        );
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.1".into(),
+                value: 0.0,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::StopCueList { ref list, .. } if list == "s1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Level,
+                },
+                value: 0.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+
+        // 2. ch1.lvl.3 -> global.tempo (60..180, emits scaled domain value); ch1.lvl.4 -> Input FloatParam (no sync); ch1.lvl.5 -> Fixture deferred (no sync)
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.3".into(),
+                value: 0.5,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((timing.read().unwrap().change_beats_per_minute - 120.0).abs() < 1e-3);
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::GlobalParam {
+                    name: "tempo".into(),
+                },
+                value: 120.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.3".into(),
+                value: 1.0,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((timing.read().unwrap().change_beats_per_minute - 180.0).abs() < 1e-3);
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::GlobalParam {
+                    name: "tempo".into(),
+                },
+                value: 180.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.4".into(),
+                value: 0.75,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((custom_param.load_base() - 75.0).abs() < 1e-3);
+        assert!(sync_rx.try_recv().is_err(), "non-global param must not emit SyncEvent");
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "ch1.lvl.5".into(),
+                value: 1.0,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((fixture_param.load_base() - 10.0).abs() < 1e-3, "Fixture param must stay untouched until G46");
+        assert!(sync_rx.try_recv().is_err(), "Fixture param must not emit SyncEvent");
+
+        // 3. ch1.btn.1 -> Executor x1
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.1".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "x1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Executor { id: "x1".into() },
+                value: 1.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+
+        // 4. ch1.btn.3 -> PB1 Flash; ch1.btn.4 -> PB1 Next (command press only; sync press & release)
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.3".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!((pb1.fader_param.load_base() - 255.0).abs() < 1e-2);
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::StartCueList { ref list, .. } if list == "s1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Flash,
+                },
+                value: 1.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.4".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Next,
+                },
+                value: 1.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.4".into(),
+                pressed: false,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(sys_rx.try_recv().is_err());
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Next,
+                },
+                value: 0.0,
+                source: InputTriggerSource::Midi,
+            }
+        );
+
+        // 5. ch1.btn.5 -> Command (on_press / on_release), no SyncEvent, does not mutate CLI last_target
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.5".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+        ));
+        assert!(sync_rx.try_recv().is_err(), "Command binding must not emit SyncEvent");
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.5".into(),
+                pressed: false,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::PauseCueList { ref list } if list == "s1"
+        ));
+        assert!(sync_rx.try_recv().is_err(), "Command binding must not emit SyncEvent");
+        assert_eq!(
+            parser_state.lock().unwrap().last_target,
+            Some(Target::Fixtures(vec!["F1".into()]))
+        );
+
+        // 6. Direct OSC passthrough (PB2, Exec 1.1.1 -> x1) emits canonical SyncEvents
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "PB2".into(),
+                value: 1.0,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        assert!((pb2.fader_param.load_base() - 255.0).abs() < 1e-2);
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::StartCueList { ref list, ref playback, .. }
+                if list == "s2" && playback.as_deref() == Some("PB2")
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB2".into(),
+                    action: PlaybackSyncAction::Level,
+                },
+                value: 1.0,
+                source: InputTriggerSource::Osc,
+            }
+        );
+        route_input_command(
+            InputCommand::SetButton {
+                target: "Exec 1.1.1".into(),
+                pressed: true,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "x1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Executor { id: "x1".into() },
+                value: 1.0,
+                source: InputTriggerSource::Osc,
+            }
+        );
+
+        // 7. Direct WebSocket inputs preserve sender socket ID
+        let ws_src = InputTriggerSource::WebSocket(Some("sid-1".into()));
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::from_path("/PB/1/Next").unwrap(),
+                value: 1.0,
+                source: ws_src.clone(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Playback {
+                    id: "PB1".into(),
+                    action: PlaybackSyncAction::Next,
+                },
+                value: 1.0,
+                source: ws_src.clone(),
+            }
+        );
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::from_path("/Exec/x1").unwrap(),
+                value: 0.0,
+                source: ws_src.clone(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sys_rx.try_recv().unwrap()[0],
+            SystemCommand::TriggerExecutor { ref id, pressed: false } if id == "x1"
+        ));
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::Executor { id: "x1".into() },
+                value: 0.0,
+                source: ws_src.clone(),
+            }
+        );
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::from_path("/Global/tempo").unwrap(),
+                value: 135.0,
+                source: ws_src.clone(),
+            },
+            &ctx,
+        );
+        assert!((timing.read().unwrap().change_beats_per_minute - 135.0).abs() < 1e-3);
+        assert_eq!(
+            sync_rx.try_recv().unwrap(),
+            SyncEvent {
+                target: SyncTarget::GlobalParam {
+                    name: "tempo".into(),
+                },
+                value: 135.0,
+                source: ws_src,
+            }
+        );
+
+        // 8. Unmapped / unknown targets emit no SyncEvent
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "unmapped.lvl".into(),
+                value: 0.5,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::SetButton {
+                target: "unmapped.btn".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::Playback {
+                    id: "PB99".into(),
+                    action: PlaybackSyncAction::Next,
+                },
+                value: 1.0,
+                source: InputTriggerSource::WebSocket(Some("sid-1".into())),
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::Executor { id: "x99".into() },
+                value: 1.0,
+                source: InputTriggerSource::WebSocket(Some("sid-1".into())),
+            },
+            &ctx,
+        );
+        assert!(sys_rx.try_recv().is_err());
+        assert!(sync_rx.try_recv().is_err());
     }
 }

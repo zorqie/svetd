@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn test_ps6_load_config_presets_json() {
-        let store = PresetStore::load_from_file("config/presets.json");
+        let store = PresetStore::load_from_file("config/show/presets.json");
         assert_eq!(store.len(), 33);
         assert_eq!(store.get("Orange").unwrap().kind, Some(PresetKind::Color));
         assert_eq!(store.get("Left").unwrap().kind, Some(PresetKind::Position));

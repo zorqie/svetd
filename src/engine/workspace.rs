@@ -18,6 +18,36 @@ pub enum Origin {
     Executor(String),
     CueList(String),
     Cue(String),
+    Child {
+        parent: Box<Origin>,
+        cue: String,
+    },
+}
+
+impl Origin {
+    pub fn child(parent: &Origin, cue: impl Into<String>) -> Origin {
+        Origin::Child {
+            parent: Box::new(parent.clone()),
+            cue: cue.into(),
+        }
+    }
+
+    pub fn root(&self) -> &Origin {
+        match self {
+            Origin::Child { parent, .. } => parent.root(),
+            other => other,
+        }
+    }
+
+    pub fn is_or_child_of(&self, target: &Origin) -> bool {
+        if self == target {
+            return true;
+        }
+        match self {
+            Origin::Child { parent, .. } => parent.is_or_child_of(target),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,14 +452,64 @@ impl ParameterState {
         release_override: &TimingSpec,
         now: Instant,
         current_beat: f32,
+        bpm: f32,
+    ) -> WorkspaceUpdate {
+        self.release_origins_inner(
+            origins,
+            true,
+            cancel_scheduled,
+            release_override,
+            now,
+            current_beat,
+            bpm,
+        )
+    }
+
+    pub fn release_exact_origin(
+        &mut self,
+        origin: &Origin,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> WorkspaceUpdate {
+        let mut origins = HashSet::new();
+        origins.insert(origin.clone());
+        self.release_origins_inner(
+            &origins,
+            false,
+            cancel_scheduled,
+            release_override,
+            now,
+            current_beat,
+            bpm,
+        )
+    }
+
+    fn release_origins_inner(
+        &mut self,
+        origins: &HashSet<Origin>,
+        include_children: bool,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
+        now: Instant,
+        current_beat: f32,
         _bpm: f32,
     ) -> WorkspaceUpdate {
         let mut update = WorkspaceUpdate::default();
+        let matches = |o: &Origin| {
+            if include_children {
+                origins.iter().any(|root| o.is_or_child_of(root))
+            } else {
+                origins.contains(o)
+            }
+        };
 
         match cancel_scheduled {
             CancelScheduled::None => {}
             CancelScheduled::MatchingOrigins => {
-                self.scheduled.retain(|s| !origins.contains(&s.origin));
+                self.scheduled.retain(|s| !matches(&s.origin));
             }
             CancelScheduled::All => {
                 self.scheduled.clear();
@@ -439,7 +519,7 @@ impl ParameterState {
         let matching: Vec<Origin> = self
             .active_sources
             .keys()
-            .filter(|o| *o != &Origin::Default && origins.contains(*o))
+            .filter(|o| *o != &Origin::Default && matches(o))
             .cloned()
             .collect();
 
@@ -798,7 +878,7 @@ impl LiveWorkspace {
 
     pub fn cancel_scheduled_for_origin(&mut self, origin: &Origin) {
         for state in self.param_states.values_mut() {
-            state.scheduled.retain(|s| &s.origin != origin);
+            state.scheduled.retain(|s| !s.origin.is_or_child_of(origin));
         }
     }
 
@@ -857,6 +937,37 @@ impl LiveWorkspace {
         )
     }
 
+    /// Release exact `origin` (without matching `Origin::Child` descendants) across either
+    /// a specific set of `ParamId`s (`Some(pids)`) or all parameters (`None`).
+    pub fn release_exact_origin(
+        &mut self,
+        origin: &Origin,
+        only_params: Option<&HashSet<ParamId>>,
+        cancel_scheduled: CancelScheduled,
+        release_override: &TimingSpec,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> WorkspaceUpdate {
+        let mut total = WorkspaceUpdate::default();
+        for (pid, state) in &mut self.param_states {
+            if let Some(filter) = only_params {
+                if !filter.contains(pid) {
+                    continue;
+                }
+            }
+            total.extend(state.release_exact_origin(
+                origin,
+                cancel_scheduled,
+                release_override,
+                now,
+                current_beat,
+                bpm,
+            ));
+        }
+        total
+    }
+
     /// Release all live origins (everything except `Default`, `Cue("pgm")`, `Cue("blind")`),
     /// and cancel all scheduled entries of every origin (N5).
     pub fn release_live(
@@ -871,7 +982,7 @@ impl LiveWorkspace {
             let live_origins: HashSet<Origin> = state
                 .active_sources
                 .keys()
-                .filter(|orig| match orig {
+                .filter(|orig| match orig.root() {
                     Origin::Default => false,
                     Origin::Cue(id) => id != "pgm" && id != "blind",
                     _ => true,
@@ -1389,6 +1500,53 @@ impl ProgrammerWorkspace {
                         ));
                     }
                 }
+            }
+            Command::FxControl {
+                target: target_b,
+                control,
+            } => {
+                let (elems_b, params_b) = extract_target_parts(target_b);
+                let keys_b: Vec<TargetKey> = elems_b.iter().map(TargetElem::key).collect();
+                let mut chs_b = HashSet::new();
+                collect_target_channels(target_b, &mut chs_b);
+                let mut cmds: Vec<TimedCommand> = self.commands.drain(..).collect();
+                let mut folded = false;
+
+                for tc_a in cmds.iter_mut().rev() {
+                    match &mut tc_a.cmd {
+                        Command::At {
+                            target: target_a,
+                            value: AtValue::Effect(spec),
+                        } if !keys_b.is_empty() => {
+                            let (elems_a, params_a) = extract_target_parts(target_a);
+                            let keys_a: Vec<TargetKey> =
+                                elems_a.iter().map(TargetElem::key).collect();
+                            if keys_a == keys_b && params_a == params_b {
+                                if crate::engine::command::apply_fx_control_to_spec(spec, control) {
+                                    folded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Command::Channel {
+                            channels: chs_a,
+                            value: ChannelValue::Effect(spec),
+                        } if !chs_b.is_empty() && params_b.is_none() => {
+                            let set_a: HashSet<u16> = chs_a.0.iter().copied().collect();
+                            if set_a == chs_b {
+                                if crate::engine::command::apply_fx_control_to_spec(spec, control) {
+                                    folded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !folded {
+                    cmds.push(incoming);
+                }
+                new_commands = cmds;
             }
             _ => {
                 new_commands.extend(self.commands.drain(..).filter(|x| x != &incoming));
