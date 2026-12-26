@@ -96,6 +96,8 @@ fn parse_button_command(
         crate::input::parser::ParserState {
             cue_store: st.cue_store.clone(),
             group_store: st.group_store.clone(),
+            cuelist_store: st.cuelist_store.clone(),
+            effect_store: st.effect_store.clone(),
             saved_effects: st.saved_effects.clone(),
             default_time_unit: st.default_time_unit,
             fixture_cells: st.fixture_cells.clone(),
@@ -350,7 +352,8 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                 }
                 None => {
                     if target.starts_with("PB") {
-                        apply_playback_level(&target, value, source, ctx);
+                        let pb_id = target.strip_prefix("PB").unwrap_or(&target);
+                        apply_playback_level(pb_id, value, source, ctx);
                     }
                 }
             }
@@ -384,16 +387,17 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                 }
                 None => {
                     if target.starts_with("PB") {
-                        apply_playback_button(&target, PlaybackButtonAction::Flash, pressed, source, ctx);
+                        let pb_id = target.strip_prefix("PB").unwrap_or(&target);
+                        apply_playback_button(pb_id, PlaybackButtonAction::Flash, pressed, source, ctx);
                     } else if let Some((page, row, col)) =
                         crate::store::executor_store::ExecutorStore::parse_exec_target(&target)
                     {
                         let exec_id = ctx
                             .show
-                            .executors
+                            .layouts
                             .read()
                             .unwrap()
-                            .resolve_grid_id(page, row, col);
+                            .resolve_executor_grid_id(page, row, col);
                         if let Some(id) = exec_id {
                             apply_executor(&id, pressed, source, ctx);
                         }
@@ -536,14 +540,14 @@ pub(crate) fn build_effect_engine_and_ptrs(
     // Register Playbacks faders and values in ParamRegistry
     for (pb_name, pb) in playbacks.iter() {
         let fader_pid = effect_engine.registry.register(
-            pb_name.clone(),
+            format!("pb.{}", pb_name),
             pb.fader_param.clone(),
             crate::engine::fx::ParamCategory::Input,
         );
         ptr_to_param_id.insert(Arc::as_ptr(&pb.fader_param) as usize, fader_pid);
 
         let value_pid = effect_engine.registry.register(
-            format!("{}.value", pb_name),
+            format!("pb.{}.value", pb_name),
             pb.value_param.clone(),
             crate::engine::fx::ParamCategory::Input,
         );
@@ -570,6 +574,8 @@ impl Engine {
                 saved_effects: show.effects.read().unwrap().parsed_specs(),
                 cue_store: Some(show.cues.clone()),
                 group_store: Some(show.groups.clone()),
+                cuelist_store: Some(show.cuelists.clone()),
+                effect_store: Some(show.effects.clone()),
                 default_time_unit: settings.default.time_unit,
                 fixtures: Some(fixtures.clone()),
                 ..Default::default()
@@ -848,7 +854,7 @@ mod tests {
         let show = Arc::new(Show::default());
         {
             let mut b = show.bindings.write().unwrap();
-            b.levels.insert("ch1.lvl.1".into(), LevelBinding::Playback { id: "PB1".into() });
+            b.levels.insert("ch1.lvl.1".into(), LevelBinding::Playback { id: "1".into() });
             b.levels.insert(
                 "ch1.lvl.3".into(),
                 LevelBinding::Param {
@@ -868,23 +874,23 @@ mod tests {
             b.levels.insert(
                 "ch1.lvl.5".into(),
                 LevelBinding::Param {
-                    target: "F1.Red".into(),
+                    target: "1.Red".into(),
                     min: 0.0,
                     max: 255.0,
                 },
             );
-            b.buttons.insert("ch1.btn.1".into(), ButtonBinding::Executor { id: "x1".into() });
+            b.buttons.insert("ch1.btn.1".into(), ButtonBinding::Executor { id: "1".into() });
             b.buttons.insert(
                 "ch1.btn.3".into(),
                 ButtonBinding::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackButtonAction::Flash,
                 },
             );
             b.buttons.insert(
                 "ch1.btn.4".into(),
                 ButtonBinding::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackButtonAction::Next,
                 },
             );
@@ -899,7 +905,7 @@ mod tests {
         {
             let mut ex = show.executors.write().unwrap();
             ex.executors.insert(
-                "x1".into(),
+                "1".into(),
                 Executor {
                     name: "X1".into(),
                     exec_type: ExecutorType::Button,
@@ -910,12 +916,28 @@ mod tests {
                     priority: 50,
                 },
             );
-            ex.page_ids.push(vec![vec!["x1".into()]]);
+            show.layouts.write().unwrap().executors.push(
+                crate::store::layout_store::LayoutPage {
+                    name: "Page 1".into(),
+                    rows: 1,
+                    cols: 1,
+                    items: vec![crate::store::layout_store::LayoutItem {
+                        id: "1".into(),
+                        row: 1,
+                        col: 1,
+                        color: None,
+                        label: None,
+                        row_span: 1,
+                        col_span: 1,
+                        kind: None,
+                    }],
+                },
+            );
         }
 
         let pb1 = Arc::new(Playback::new(
             "PB1".into(),
-            Some("s1".into()),
+            Some("1".into()),
             0.0,
             255.0,
             50,
@@ -926,7 +948,7 @@ mod tests {
         ));
         let pb2 = Arc::new(Playback::new(
             "PB2".into(),
-            Some("s2".into()),
+            Some("2".into()),
             0.0,
             255.0,
             50,
@@ -936,8 +958,8 @@ mod tests {
             None,
         ));
         let mut pb_map = HashMap::new();
-        pb_map.insert("PB1".into(), pb1.clone());
-        pb_map.insert("PB2".into(), pb2.clone());
+        pb_map.insert("1".into(), pb1.clone());
+        pb_map.insert("2".into(), pb2.clone());
         let playbacks = Arc::new(RwLock::new(pb_map));
 
         let mut ee = EffectEngine::new();
@@ -949,7 +971,7 @@ mod tests {
         );
         let fixture_param = Arc::new(FloatParam::new(10.0));
         ee.registry.register(
-            "F1.Red".into(),
+            "1.Red".into(),
             fixture_param.clone(),
             crate::engine::fx::ParamCategory::Fixture,
         );
@@ -957,7 +979,7 @@ mod tests {
 
         let timing = Arc::new(RwLock::new(Timer::default()));
         let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState {
-            last_target: Some(Target::Fixtures(vec!["F1".into()])),
+            last_target: Some(Target::Fixtures(vec!["1".into()])),
             ..Default::default()
         }));
 
@@ -986,13 +1008,13 @@ mod tests {
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
             SystemCommand::StartCueList { ref list, ref playback, .. }
-                if list == "s1" && playback.as_deref() == Some("PB1")
+                if list == "1" && playback.as_deref() == Some("1")
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Level,
                 },
                 value: 0.5,
@@ -1009,13 +1031,13 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::StopCueList { ref list, .. } if list == "s1"
+            SystemCommand::StopCueList { ref list, .. } if list == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Level,
                 },
                 value: 0.0,
@@ -1083,7 +1105,7 @@ mod tests {
         assert!((fixture_param.load_base() - 10.0).abs() < 1e-3, "Fixture param must stay untouched until G46");
         assert!(sync_rx.try_recv().is_err(), "Fixture param must not emit SyncEvent");
 
-        // 3. ch1.btn.1 -> Executor x1
+        // 3. ch1.btn.1 -> Executor 1
         route_input_command(
             InputCommand::SetButton {
                 target: "ch1.btn.1".into(),
@@ -1094,18 +1116,18 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "x1"
+            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
-                target: SyncTarget::Executor { id: "x1".into() },
+                target: SyncTarget::Executor { id: "1".into() },
                 value: 1.0,
                 source: InputTriggerSource::Midi,
             }
         );
 
-        // 4. ch1.btn.3 -> PB1 Flash; ch1.btn.4 -> PB1 Next (command press only; sync press & release)
+        // 4. ch1.btn.3 -> PB 1 Flash; ch1.btn.4 -> PB 1 Next (command press only; sync press & release)
         route_input_command(
             InputCommand::SetButton {
                 target: "ch1.btn.3".into(),
@@ -1117,13 +1139,13 @@ mod tests {
         assert!((pb1.fader_param.load_base() - 255.0).abs() < 1e-2);
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::StartCueList { ref list, .. } if list == "s1"
+            SystemCommand::StartCueList { ref list, .. } if list == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Flash,
                 },
                 value: 1.0,
@@ -1140,13 +1162,13 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+            SystemCommand::NextCueList { ref list, .. } if list == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Next,
                 },
                 value: 1.0,
@@ -1166,7 +1188,7 @@ mod tests {
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Next,
                 },
                 value: 0.0,
@@ -1185,7 +1207,7 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+            SystemCommand::NextCueList { ref list, .. } if list == "1"
         ));
         assert!(sync_rx.try_recv().is_err(), "Command binding must not emit SyncEvent");
         route_input_command(
@@ -1198,15 +1220,15 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::PauseCueList { ref list } if list == "s1"
+            SystemCommand::PauseCueList { ref list } if list == "1"
         ));
         assert!(sync_rx.try_recv().is_err(), "Command binding must not emit SyncEvent");
         assert_eq!(
             parser_state.lock().unwrap().last_target,
-            Some(Target::Fixtures(vec!["F1".into()]))
+            Some(Target::Fixtures(vec!["1".into()]))
         );
 
-        // 6. Direct OSC passthrough (PB2, Exec 1.1.1 -> x1) emits canonical SyncEvents
+        // 6. Direct OSC passthrough (PB2 -> "2", Exec 1.1.1 -> "1") emits canonical SyncEvents
         route_input_command(
             InputCommand::SetLevel {
                 target: "PB2".into(),
@@ -1219,13 +1241,13 @@ mod tests {
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
             SystemCommand::StartCueList { ref list, ref playback, .. }
-                if list == "s2" && playback.as_deref() == Some("PB2")
+                if list == "2" && playback.as_deref() == Some("2")
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB2".into(),
+                    id: "2".into(),
                     action: PlaybackSyncAction::Level,
                 },
                 value: 1.0,
@@ -1242,12 +1264,12 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "x1"
+            SystemCommand::TriggerExecutor { ref id, pressed: true } if id == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
-                target: SyncTarget::Executor { id: "x1".into() },
+                target: SyncTarget::Executor { id: "1".into() },
                 value: 1.0,
                 source: InputTriggerSource::Osc,
             }
@@ -1265,13 +1287,13 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::NextCueList { ref list, .. } if list == "s1"
+            SystemCommand::NextCueList { ref list, .. } if list == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
                 target: SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Next,
                 },
                 value: 1.0,
@@ -1280,7 +1302,7 @@ mod tests {
         );
         route_input_command(
             InputCommand::Direct {
-                target: SyncTarget::from_path("/Exec/x1").unwrap(),
+                target: SyncTarget::from_path("/Exec/1").unwrap(),
                 value: 0.0,
                 source: ws_src.clone(),
             },
@@ -1288,12 +1310,12 @@ mod tests {
         );
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::TriggerExecutor { ref id, pressed: false } if id == "x1"
+            SystemCommand::TriggerExecutor { ref id, pressed: false } if id == "1"
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
-                target: SyncTarget::Executor { id: "x1".into() },
+                target: SyncTarget::Executor { id: "1".into() },
                 value: 0.0,
                 source: ws_src.clone(),
             }

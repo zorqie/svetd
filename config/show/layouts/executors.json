@@ -1,0 +1,15 @@
+{
+  "pages": [
+    {
+      "name": "Page 1",
+      "rows": 6,
+      "cols": 8,
+      "items": [
+        { "id": "1", "row": 1, "col": 1 },
+        { "id": "2", "row": 1, "col": 2 },
+        { "id": "3", "row": 2, "col": 1 },
+        { "id": "4", "row": 2, "col": 2 }
+      ]
+    }
+  ]
+}

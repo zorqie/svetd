@@ -1,6 +1,6 @@
 {
   "executors": {
-    "x1": {
+    "1": {
       "name": "Exec TEST",
       "exec_type": "Button",
       "on_cmd": "go q77",
@@ -9,7 +9,7 @@
       "ease_out": "0.2s",
       "priority": 50
     },
-    "x2": {
+    "2": {
       "name": "Exec 2",
       "exec_type": "Button",
       "on_cmd": "f1..10@locate",
@@ -18,7 +18,7 @@
       "ease_out": null,
       "priority": 50
     },
-    "x3": {
+    "3": {
       "name": "Exec FX",
       "exec_type": "Toggle",
       "on_cmd": "f1..16@fx1",
@@ -27,7 +27,7 @@
       "ease_out": "0.5s",
       "priority": 50
     },
-    "x4": {
+    "4": {
       "name": "Exec RED",
       "exec_type": "Toggle",
       "on_cmd": "f1..10@red",
@@ -36,15 +36,5 @@
       "ease_out": null,
       "priority": 50
     }
-  },
-  "pages": [
-    {
-      "cols": 8,
-      "rows": 6,
-      "grid": [
-        ["x1", "x2"],
-        ["x3", "x4"]
-      ]
-    }
-  ]
+  }
 }

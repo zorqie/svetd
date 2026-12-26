@@ -8,9 +8,10 @@ pub type SharedPlaybacks = Arc<RwLock<HashMap<String, Arc<Playback>>>>;
 pub fn default_playbacks() -> HashMap<String, Arc<Playback>> {
     let mut m = HashMap::new();
     for p in 1..30 {
+        let id = p.to_string();
         let name = format!("PB{p}");
         m.insert(
-            name.clone(),
+            id,
             Arc::new(Playback::new(
                 name,
                 None,
@@ -29,11 +30,11 @@ pub fn default_playbacks() -> HashMap<String, Arc<Playback>> {
 
 pub fn hydrate_playbacks(store: &PlaybackStore) -> HashMap<String, Arc<Playback>> {
     let mut map = default_playbacks();
-    for (name, config) in &store.playbacks {
+    for (id, config) in &store.playbacks {
         map.insert(
-            name.clone(),
+            id.clone(),
             Arc::new(Playback::new(
-                name.clone(),
+                config.name.clone(),
                 config.cue_list.clone(),
                 config.min,
                 config.max,

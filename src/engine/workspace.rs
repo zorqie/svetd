@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::command::{AtValue, ChannelValue, Command, Envelope, Hold, TimedCommand, TimingSpec};
 use crate::engine::fx::{Easing, EffectDuration, ParamId, ParamRef};
-use crate::engine::target::{ChannelList, Target};
+use crate::engine::target::{ChannelList, GroupExclusion, GroupSelector, Target};
 use crate::param::FloatParam;
 use crate::store::cue_store::CueStore;
 use crate::store::preset_store::PresetStore;
@@ -1107,14 +1107,14 @@ enum ParamSet {
 #[derive(Clone)]
 enum TargetElem {
     Fixture(String),
-    Group(String),
+    Group(GroupSelector),
     Parameter(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TargetKey {
     Fixture(String),
-    Group(String),
+    Group(GroupSelector),
     Parameter(String),
 }
 
@@ -1122,7 +1122,7 @@ impl TargetElem {
     fn key(&self) -> TargetKey {
         match self {
             TargetElem::Fixture(s) => TargetKey::Fixture(s.to_lowercase()),
-            TargetElem::Group(s) => TargetKey::Group(s.to_lowercase()),
+            TargetElem::Group(g) => TargetKey::Group(g.normalized_key()),
             TargetElem::Parameter(s) => TargetKey::Parameter(s.to_lowercase()),
         }
     }
@@ -1261,6 +1261,127 @@ pub struct ProgrammerWorkspace {
     pub commands: Vec<TimedCommand>,
     pub raw_commands: Vec<String>,
     pub cue_params: HashMap<String, HashSet<ParamId>>,
+}
+
+enum GroupSubOutcome {
+    Unchanged,
+    Removed,
+    Updated(GroupSelector, Vec<TargetElem>),
+}
+
+fn subtract_from_group_selector(
+    sel: &GroupSelector,
+    sub_elems_vec: &[TargetElem],
+    sub_elems: &HashSet<TargetKey>,
+    group_store: &crate::store::group_store::GroupStore,
+    fixtures: &HashMap<String, Arc<crate::engine::fixture::Fixture>>,
+) -> GroupSubOutcome {
+    // 1. Direct removal: exact GroupSelector match, or whole base group (`sub g1` removes `g1-f3`/`g1*2`)
+    if sub_elems.contains(&TargetKey::Group(sel.normalized_key())) {
+        return GroupSubOutcome::Removed;
+    }
+    for sub in sub_elems_vec {
+        if let TargetElem::Group(sub_g) = sub {
+            if sub_g.step.is_none()
+                && sub_g.exclude.is_empty()
+                && sub_g.id.eq_ignore_ascii_case(&sel.id)
+            {
+                return GroupSubOutcome::Removed;
+            }
+        }
+    }
+
+    // 2. Compute currently resolved tokens of `sel`
+    let resolved_before =
+        crate::engine::processor::resolve_group_selector_tokens(sel, Some(group_store), fixtures);
+    if resolved_before.is_empty() {
+        return GroupSubOutcome::Unchanged;
+    }
+    let mut resolved_lower = HashSet::new();
+    let mut resolved_parents = HashSet::new();
+    for tok in &resolved_before {
+        let lower = tok.to_lowercase();
+        if let Some((parent, _)) = lower.split_once('.') {
+            resolved_parents.insert(parent.to_string());
+        }
+        resolved_lower.insert(lower);
+    }
+
+    // 3. Collect applicable exclusions
+    let mut next = sel.clone();
+    let mut existing_ex: HashSet<GroupExclusion> = next
+        .exclude
+        .iter()
+        .map(|ex| match ex {
+            GroupExclusion::Fixture(f) => GroupExclusion::Fixture(f.to_lowercase()),
+            GroupExclusion::Group(g) => GroupExclusion::Group(g.to_lowercase()),
+        })
+        .collect();
+    let mut matched_sub_elems = Vec::new();
+    let mut modified = false;
+
+    for sub in sub_elems_vec {
+        match sub {
+            TargetElem::Fixture(fx) => {
+                let fx_lower = fx.to_lowercase();
+                if resolved_lower.contains(&fx_lower) || resolved_parents.contains(&fx_lower) {
+                    let norm = GroupExclusion::Fixture(fx_lower);
+                    if existing_ex.insert(norm) {
+                        next.exclude.push(GroupExclusion::Fixture(fx.clone()));
+                        modified = true;
+                    }
+                    matched_sub_elems.push(TargetElem::Fixture(fx.clone()));
+                }
+            }
+            TargetElem::Group(sub_g) => {
+                let sub_tokens = crate::engine::processor::resolve_group_selector_tokens(
+                    sub_g,
+                    Some(group_store),
+                    fixtures,
+                );
+                let overlapping: Vec<String> = sub_tokens
+                    .into_iter()
+                    .filter(|tok| {
+                        let tl = tok.to_lowercase();
+                        resolved_lower.contains(&tl) || resolved_parents.contains(&tl)
+                    })
+                    .collect();
+                if !overlapping.is_empty() {
+                    if sub_g.step.is_none() && sub_g.exclude.is_empty() {
+                        let norm = GroupExclusion::Group(sub_g.id.to_lowercase());
+                        if existing_ex.insert(norm) {
+                            next.exclude.push(GroupExclusion::Group(sub_g.id.clone()));
+                            modified = true;
+                        }
+                        matched_sub_elems.push(TargetElem::Group(sub_g.clone()));
+                    } else {
+                        for tok in overlapping {
+                            let norm = GroupExclusion::Fixture(tok.to_lowercase());
+                            if existing_ex.insert(norm) {
+                                next.exclude.push(GroupExclusion::Fixture(tok.clone()));
+                                modified = true;
+                            }
+                            matched_sub_elems.push(TargetElem::Fixture(tok));
+                        }
+                    }
+                }
+            }
+            TargetElem::Parameter(_) => {}
+        }
+    }
+
+    if !modified {
+        return GroupSubOutcome::Unchanged;
+    }
+
+    // 4. Drop emptied group command rather than leaving a ghost no-op
+    let resolved_after =
+        crate::engine::processor::resolve_group_selector_tokens(&next, Some(group_store), fixtures);
+    if resolved_after.is_empty() {
+        GroupSubOutcome::Removed
+    } else {
+        GroupSubOutcome::Updated(next, matched_sub_elems)
+    }
 }
 
 impl ProgrammerWorkspace {
@@ -1558,9 +1679,16 @@ impl ProgrammerWorkspace {
         self.rebuild_raw_commands();
     }
 
-    /// B031: Remove explicitly referenced targets (or specific dot-params) from `commands`
-    /// without splitting groups (`G31`). Returns `true` if any entry changed.
-    pub fn remove_target(&mut self, target: &Target, presets: &PresetStore) -> bool {
+    /// B031 / B068 (`G31`): Remove explicitly referenced targets (or specific dot-params)
+    /// from `commands`, appending symbolic exclusions onto matching group selectors instead
+    /// of expanding groups into static fixture lists. Returns `true` if any entry changed.
+    pub fn remove_target(
+        &mut self,
+        target: &Target,
+        presets: &PresetStore,
+        group_store: &crate::store::group_store::GroupStore,
+        fixtures: &HashMap<String, Arc<crate::engine::fixture::Fixture>>,
+    ) -> bool {
         let mut sub_channels = HashSet::new();
         collect_target_channels(target, &mut sub_channels);
         let (sub_elems_vec, sub_params_opt) = extract_target_parts(target);
@@ -1609,7 +1737,20 @@ impl ProgrammerWorkspace {
                     value: val_a,
                 } if !sub_elems.is_empty() => {
                     let (elems_a, params_a) = extract_target_parts(&target_a);
-                    if !elems_a.iter().any(|e| sub_elems.contains(&e.key())) {
+                    let has_any_match = elems_a.iter().any(|e| match e {
+                        TargetElem::Group(sel) => !matches!(
+                            subtract_from_group_selector(
+                                sel,
+                                &sub_elems_vec,
+                                &sub_elems,
+                                group_store,
+                                fixtures,
+                            ),
+                            GroupSubOutcome::Unchanged
+                        ),
+                        _ => sub_elems.contains(&e.key()),
+                    });
+                    if !has_any_match {
                         new_commands.push(TimedCommand::new(
                             Command::At {
                                 target: target_a,
@@ -1622,11 +1763,36 @@ impl ProgrammerWorkspace {
 
                     match &sub_params {
                         None => {
-                            changed = true;
-                            let remaining: Vec<TargetElem> = elems_a
-                                .into_iter()
-                                .filter(|e| !sub_elems.contains(&e.key()))
-                                .collect();
+                            let mut remaining = Vec::with_capacity(elems_a.len());
+                            for elem in elems_a {
+                                match elem {
+                                    TargetElem::Group(sel) => match subtract_from_group_selector(
+                                        &sel,
+                                        &sub_elems_vec,
+                                        &sub_elems,
+                                        group_store,
+                                        fixtures,
+                                    ) {
+                                        GroupSubOutcome::Unchanged => {
+                                            remaining.push(TargetElem::Group(sel));
+                                        }
+                                        GroupSubOutcome::Removed => {
+                                            changed = true;
+                                        }
+                                        GroupSubOutcome::Updated(next, _) => {
+                                            changed = true;
+                                            remaining.push(TargetElem::Group(next));
+                                        }
+                                    },
+                                    other => {
+                                        if sub_elems.contains(&other.key()) {
+                                            changed = true;
+                                        } else {
+                                            remaining.push(other);
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(rem_target) = build_target(remaining, params_a) {
                                 new_commands.push(TimedCommand::new(
                                     Command::At {
@@ -1640,11 +1806,38 @@ impl ProgrammerWorkspace {
                         Some(ps_sub) => {
                             let pset_a = param_set_of_at(&target_a, &val_a, presets);
                             if is_param_subset(&pset_a, &ParamSet::Known(ps_sub.clone())) {
-                                changed = true;
-                                let remaining: Vec<TargetElem> = elems_a
-                                    .into_iter()
-                                    .filter(|e| !sub_elems.contains(&e.key()))
-                                    .collect();
+                                let mut remaining = Vec::with_capacity(elems_a.len());
+                                for elem in elems_a {
+                                    match elem {
+                                        TargetElem::Group(sel) => {
+                                            match subtract_from_group_selector(
+                                                &sel,
+                                                &sub_elems_vec,
+                                                &sub_elems,
+                                                group_store,
+                                                fixtures,
+                                            ) {
+                                                GroupSubOutcome::Unchanged => {
+                                                    remaining.push(TargetElem::Group(sel));
+                                                }
+                                                GroupSubOutcome::Removed => {
+                                                    changed = true;
+                                                }
+                                                GroupSubOutcome::Updated(next, _) => {
+                                                    changed = true;
+                                                    remaining.push(TargetElem::Group(next));
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            if sub_elems.contains(&other.key()) {
+                                                changed = true;
+                                            } else {
+                                                remaining.push(other);
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(rem_target) = build_target(remaining, params_a) {
                                     new_commands.push(TimedCommand::new(
                                         Command::At {
@@ -1661,14 +1854,40 @@ impl ProgrammerWorkspace {
                                     .cloned()
                                     .collect();
                                 if !remaining_ps.is_empty() && remaining_ps.len() < ps_a.len() {
-                                    changed = true;
                                     let mut non_overlap = Vec::new();
                                     let mut overlap = Vec::new();
                                     for elem in elems_a {
-                                        if sub_elems.contains(&elem.key()) {
-                                            overlap.push(elem);
-                                        } else {
-                                            non_overlap.push(elem);
+                                        match elem {
+                                            TargetElem::Group(sel) => {
+                                                match subtract_from_group_selector(
+                                                    &sel,
+                                                    &sub_elems_vec,
+                                                    &sub_elems,
+                                                    group_store,
+                                                    fixtures,
+                                                ) {
+                                                    GroupSubOutcome::Unchanged => {
+                                                        non_overlap.push(TargetElem::Group(sel));
+                                                    }
+                                                    GroupSubOutcome::Removed => {
+                                                        changed = true;
+                                                        overlap.push(TargetElem::Group(sel));
+                                                    }
+                                                    GroupSubOutcome::Updated(next, matched) => {
+                                                        changed = true;
+                                                        non_overlap.push(TargetElem::Group(next));
+                                                        overlap.extend(matched);
+                                                    }
+                                                }
+                                            }
+                                            other => {
+                                                if sub_elems.contains(&other.key()) {
+                                                    changed = true;
+                                                    overlap.push(other);
+                                                } else {
+                                                    non_overlap.push(other);
+                                                }
+                                            }
                                         }
                                     }
                                     if let Some(t) = build_target(non_overlap, Some(ps_a)) {

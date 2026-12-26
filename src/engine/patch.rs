@@ -30,4 +30,17 @@ impl PatchStore {
         let contents = fs::read_to_string(path).ok()?;
         Self::from_json_str(&contents).ok()
     }
+
+    #[allow(dead_code)] // wired in B064/B065
+    pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
+        if self.fixtures.contains_key(query) {
+            return Some(query.to_string());
+        }
+        for (id, entry) in &self.fixtures {
+            if crate::store::id::matches_entity_name(&entry.name, query) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
 }

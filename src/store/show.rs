@@ -16,7 +16,7 @@ use crate::store::cue_store::CueStore;
 use crate::store::effect_store::EffectStore;
 use crate::store::executor_store::ExecutorStore;
 use crate::store::group_store::GroupStore;
-use crate::store::layout_store::LayoutStore;
+use crate::store::layout_store::{CategoryLayout, LayoutCategory, LayoutStore};
 use crate::store::playback_store::PlaybackStore;
 use crate::store::preset_store::PresetStore;
 
@@ -57,7 +57,7 @@ impl StoreKind {
             StoreKind::CueLists => "cuelists.json",
             StoreKind::Presets => "presets.json",
             StoreKind::Groups => "groups.json",
-            StoreKind::Layouts => "layouts.json",
+            StoreKind::Layouts => "layouts",
             StoreKind::Playbacks => "playbacks.json",
             StoreKind::Executors => "executors.json",
             StoreKind::Bindings => "bindings.json",
@@ -242,6 +242,68 @@ fn read_zip_entry(zip_path: &Path, filename: &str) -> Result<Option<String>, Str
     Ok(Some(contents))
 }
 
+fn read_layouts_from_zip_archive(
+    archive: &mut ZipArchive<File>,
+    zip_path: &Path,
+) -> Result<(LayoutStore, bool), String> {
+    let mut store = LayoutStore::default();
+    let mut found_any = false;
+    let mut entry_names: Vec<(LayoutCategory, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        let parts: Vec<&str> = norm.split('/').collect();
+        let cat_opt = match parts.as_slice() {
+            [dir, file] if dir.eq_ignore_ascii_case("layouts") => {
+                LayoutCategory::from_filename(file)
+            }
+            [_root, dir, file] if dir.eq_ignore_ascii_case("layouts") => {
+                LayoutCategory::from_filename(file)
+            }
+            _ => None,
+        };
+        if let Some(cat) = cat_opt {
+            entry_names.push((cat, entry.name().to_string()));
+        }
+    }
+    for (cat, entry_name) in entry_names {
+        let mut entry = archive.by_name(&entry_name).map_err(|e| {
+            format!(
+                "Failed to read '{}' from '{}': {}",
+                entry_name,
+                zip_path.display(),
+                e
+            )
+        })?;
+        let mut contents = String::new();
+        entry.read_to_string(&mut contents).map_err(|e| {
+            format!(
+                "Failed to read UTF-8 content for '{}' from '{}': {}",
+                entry_name,
+                zip_path.display(),
+                e
+            )
+        })?;
+        let parsed = CategoryLayout::from_json_str(cat, &contents)?;
+        *store.pages_mut(cat) = parsed.pages;
+        found_any = true;
+    }
+    Ok((store, found_any))
+}
+
+fn read_layouts_from_zip(zip_path: &Path) -> Result<(LayoutStore, bool), String> {
+    let file = File::open(zip_path)
+        .map_err(|e| format!("Failed to open zip archive '{}': {}", zip_path.display(), e))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Invalid zip archive '{}': {}", zip_path.display(), e))?;
+    read_layouts_from_zip_archive(&mut archive, zip_path)
+}
+
 #[allow(dead_code)] // wired in B041/B042
 fn parse_store_json(
     kind: StoreKind,
@@ -257,7 +319,12 @@ fn parse_store_json(
         StoreKind::CueLists => LoadedStore::CueLists(CueListStore::from_json_str(contents)?),
         StoreKind::Presets => LoadedStore::Presets(PresetStore::from_json_str(contents)?),
         StoreKind::Groups => LoadedStore::Groups(GroupStore::from_json_str(contents)?),
-        StoreKind::Layouts => LoadedStore::Layouts(LayoutStore::from_json_str(contents)?),
+        StoreKind::Layouts => {
+            return Err(
+                "Layouts are directory-backed and cannot be parsed from a single JSON file"
+                    .to_string(),
+            )
+        }
         StoreKind::Playbacks => LoadedStore::Playbacks(PlaybackStore::from_json_str(contents)?),
         StoreKind::Executors => LoadedStore::Executors(ExecutorStore::from_json_str(contents)?),
         StoreKind::Bindings => LoadedStore::Bindings(BindingStore::from_json_str(contents)?),
@@ -272,6 +339,57 @@ impl LoadedStore {
         configured: Option<&StoreSettings>,
         parse_state: &ParserState,
     ) -> Result<LoadedStore, String> {
+        if kind == StoreKind::Layouts {
+            return match path {
+                None => {
+                    let settings = configured
+                        .ok_or_else(|| "No configured store paths available".to_string())?;
+                    Ok(LoadedStore::Layouts(LayoutStore::load_from_dir(Path::new(
+                        &settings.layouts,
+                    ))?))
+                }
+                Some(p) => {
+                    if p.is_dir() {
+                        let nested = p.join("layouts");
+                        let dir = if nested.is_dir() {
+                            nested.as_path()
+                        } else {
+                            p
+                        };
+                        return Ok(LoadedStore::Layouts(LayoutStore::load_from_dir(dir)?));
+                    }
+                    if p.is_file() {
+                        if is_zip_file(p) {
+                            let (store, found) = read_layouts_from_zip(p)?;
+                            if !found {
+                                return Err(format!(
+                                    "Archive '{}' does not contain any 'layouts/*.json' files",
+                                    p.display()
+                                ));
+                            }
+                            return Ok(LoadedStore::Layouts(store));
+                        }
+                        return Err(format!(
+                            "Layouts must be loaded from a directory or '.zip' archive, not single file '{}'",
+                            p.display()
+                        ));
+                    }
+                    let zip_path = append_ext(p, "zip");
+                    if zip_path.is_file() {
+                        let (store, found) = read_layouts_from_zip(&zip_path)?;
+                        if !found {
+                            return Err(format!(
+                                "Archive '{}' does not contain any 'layouts/*.json' files",
+                                zip_path.display()
+                            ));
+                        }
+                        return Ok(LoadedStore::Layouts(store));
+                    }
+                    Err(format!("Could not find layouts at '{}'", p.display()))
+                }
+            };
+        }
+
         match path {
             None => {
                 let settings = configured
@@ -339,9 +457,15 @@ impl LoadedStore {
 
 #[allow(dead_code)] // wired in B041/B042
 impl ShowData {
-    fn from_reader<F>(mut read_entry: F, default_time_unit: TimeUnit, require_any: bool) -> Result<Self, String>
+    fn from_reader<F, L>(
+        mut read_entry: F,
+        read_layouts: L,
+        default_time_unit: TimeUnit,
+        require_any: bool,
+    ) -> Result<Self, String>
     where
         F: FnMut(StoreKind) -> Result<Option<String>, String>,
+        L: FnOnce() -> Result<Option<LayoutStore>, String>,
     {
         let mut found_any = false;
 
@@ -416,15 +540,14 @@ impl ShowData {
             }
         };
 
-        let layouts = match read_entry(StoreKind::Layouts)? {
-            Some(s) => {
-                found_any = true;
-                LayoutStore::from_json_str(&s)?
+        let layouts = match read_layouts()? {
+            Some(l) => {
+                if !l.is_empty() {
+                    found_any = true;
+                }
+                l
             }
-            None => {
-                log::warn!("Missing '{}'; using empty default", StoreKind::Layouts.filename());
-                LayoutStore::default()
-            }
+            None => LayoutStore::default(),
         };
 
         let playbacks = match read_entry(StoreKind::Playbacks)? {
@@ -495,6 +618,14 @@ impl ShowData {
                             }
                         }
                     },
+                    || {
+                        let dir = Path::new(&settings.layouts);
+                        if dir.is_dir() {
+                            Ok(Some(LayoutStore::load_from_dir(dir)?))
+                        } else {
+                            Ok(None)
+                        }
+                    },
                     default_time_unit,
                     false,
                 )
@@ -510,6 +641,14 @@ impl ShowData {
                                 Err(e) => {
                                     Err(format!("Failed to read '{}': {}", file_path.display(), e))
                                 }
+                            }
+                        },
+                        || {
+                            let dir = p.join("layouts");
+                            if dir.is_dir() {
+                                Ok(Some(LayoutStore::load_from_dir(&dir)?))
+                            } else {
+                                Ok(None)
                             }
                         },
                         default_time_unit,
@@ -535,6 +674,13 @@ impl ShowData {
                 let mut archive = ZipArchive::new(file).map_err(|e| {
                     format!("Invalid zip archive '{}': {}", zip_path.display(), e)
                 })?;
+                let (zip_layouts, found_layouts) =
+                    read_layouts_from_zip_archive(&mut archive, &zip_path)?;
+                let zip_layouts = if found_layouts {
+                    Some(zip_layouts)
+                } else {
+                    None
+                };
 
                 Self::from_reader(
                     |kind| {
@@ -561,6 +707,7 @@ impl ShowData {
                         })?;
                         Ok(Some(contents))
                     },
+                    || Ok(zip_layouts),
                     default_time_unit,
                     true,
                 )
@@ -585,7 +732,7 @@ impl Show {
         let cuelists = CueListStore::load_from_file(&store.cuelists).unwrap_or_default();
         let presets = PresetStore::load_from_file(&store.presets);
         let groups = GroupStore::load_from_file(&store.groups).unwrap_or_default();
-        let layouts = LayoutStore::load_from_file(&store.layouts).unwrap_or_default();
+        let layouts = LayoutStore::load_from_dir_lenient(&store.layouts);
         let playbacks = PlaybackStore::load_from_file(&store.playbacks);
         let executors = ExecutorStore::load_from_file(&store.executors);
         let bindings = BindingStore::load_from_file(&store.bindings);
@@ -616,7 +763,7 @@ impl Show {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let entries: [(&str, String); 10] = [
+        let entries: [(&str, String); 9] = [
             (
                 StoreKind::Patch.filename(),
                 self.patch.read().unwrap().to_json_string()?,
@@ -642,10 +789,6 @@ impl Show {
                 self.groups.read().unwrap().to_json_string()?,
             ),
             (
-                StoreKind::Layouts.filename(),
-                self.layouts.read().unwrap().to_json_string()?,
-            ),
-            (
                 StoreKind::Playbacks.filename(),
                 self.playbacks.read().unwrap().to_json_string()?,
             ),
@@ -664,6 +807,23 @@ impl Show {
                 .map_err(|e| format!("Failed to start zip entry '{}': {}", name, e))?;
             zip.write_all(json.as_bytes())
                 .map_err(|e| format!("Failed to write zip entry '{}': {}", name, e))?;
+        }
+
+        let layouts = self.layouts.read().unwrap();
+        for cat in LayoutCategory::ALL {
+            let pages = layouts.pages(cat);
+            if pages.is_empty() {
+                continue;
+            }
+            let entry_name = format!("layouts/{}", cat.filename());
+            let json = CategoryLayout {
+                pages: pages.to_vec(),
+            }
+            .to_json_string()?;
+            zip.start_file(&entry_name, options)
+                .map_err(|e| format!("Failed to start zip entry '{}': {}", entry_name, e))?;
+            zip.write_all(json.as_bytes())
+                .map_err(|e| format!("Failed to write zip entry '{}': {}", entry_name, e))?;
         }
 
         zip.finish()
@@ -741,24 +901,21 @@ mod tests {
             loaded.groups.groups.len(),
             show.groups.read().unwrap().groups.len()
         );
-        // Verify bare HashMap format round-tripped for layouts
-        assert_eq!(
-            loaded.layouts.layouts.len(),
-            show.layouts.read().unwrap().layouts.len()
-        );
-        assert!(loaded.layouts.get_default_layout().is_some());
+        // Verify directory-backed LayoutStore round-tripped inside zip
+        {
+            let orig_layouts = show.layouts.read().unwrap();
+            assert_eq!(loaded.layouts.fixtures, orig_layouts.fixtures);
+            assert_eq!(loaded.layouts.executors, orig_layouts.executors);
+            assert!(!loaded.layouts.fixtures.is_empty());
+            assert!(!loaded.layouts.executors.is_empty());
+        }
         assert_eq!(
             loaded.playbacks.playbacks.len(),
             show.playbacks.read().unwrap().playbacks.len()
         );
-        // Verify RawStore grid/pages round-tripped for executors
         assert_eq!(
             loaded.executors.executors.len(),
             show.executors.read().unwrap().executors.len()
-        );
-        assert_eq!(
-            loaded.executors.pages.len(),
-            show.executors.read().unwrap().pages.len()
         );
 
         let mut parse_state = ParserState::default();
@@ -773,7 +930,8 @@ mod tests {
             ));
             assert!(matches!(
                 LoadedStore::load_store(StoreKind::Layouts, Some(src), None, &parse_state),
-                Ok(LoadedStore::Layouts(l)) if l.layouts.len() == loaded.layouts.layouts.len()
+                Ok(LoadedStore::Layouts(l))
+                    if l.fixtures == loaded.layouts.fixtures && l.executors == loaded.layouts.executors
             ));
             assert!(matches!(
                 LoadedStore::load_store(StoreKind::Executors, Some(src), None, &parse_state),
@@ -801,7 +959,44 @@ mod tests {
         let dir_show = ShowData::load_show(Some(Path::new("config/show")), None, TimeUnit::Seconds)
             .expect("config/show dir should load as a show");
         assert!(!dir_show.cues.cues.is_empty());
-        assert!(!dir_show.layouts.layouts.is_empty());
+        assert!(!dir_show.layouts.fixtures.is_empty());
+        assert!(!dir_show.layouts.executors.is_empty());
+
+        // Single-store Layouts from either show dir (`config/show`) or layouts dir (`config/show/layouts`)
+        for layouts_src in [Path::new("config/show"), Path::new("config/show/layouts")] {
+            assert!(matches!(
+                LoadedStore::load_store(StoreKind::Layouts, Some(layouts_src), None, &parse_state),
+                Ok(LoadedStore::Layouts(l)) if !l.fixtures.is_empty() && !l.executors.is_empty()
+            ));
+        }
+
+        // Malformed layout entry inside zip -> Err (single-store and full-show)
+        let bad_layout_zip = temp_path("bad_layout.zip");
+        write_zip(&bad_layout_zip, &[("layouts/cues.json", "{ nope")]);
+        assert!(LoadedStore::load_store(StoreKind::Layouts, Some(&bad_layout_zip), None, &parse_state).is_err());
+        assert!(ShowData::load_show(Some(&bad_layout_zip), None, TimeUnit::Seconds).is_err());
+        let _ = fs::remove_file(&bad_layout_zip);
+
+        // Missing layouts inside valid zip -> Err for StoreKind::Layouts
+        let no_layout_zip = temp_path("no_layout.zip");
+        write_zip(&no_layout_zip, &[("groups.json", r#"{"groups":{}}"#)]);
+        assert!(LoadedStore::load_store(StoreKind::Layouts, Some(&no_layout_zip), None, &parse_state).is_err());
+        let _ = fs::remove_file(&no_layout_zip);
+
+        // Root-folder-prefixed layouts entry inside zip succeeds
+        let prefixed_layout_zip = temp_path("prefixed_layout.zip");
+        write_zip(
+            &prefixed_layout_zip,
+            &[(
+                "myshow/layouts/executors.json",
+                r#"{"pages":[{"name":"P1","rows":2,"cols":2,"items":[{"id":"x1","row":1,"col":1}]}]}"#,
+            )],
+        );
+        assert!(matches!(
+            LoadedStore::load_store(StoreKind::Layouts, Some(&prefixed_layout_zip), None, &parse_state),
+            Ok(LoadedStore::Layouts(l)) if l.executors.len() == 1 && l.executors[0].items.len() == 1
+        ));
+        let _ = fs::remove_file(&prefixed_layout_zip);
 
         // Single store via `.json` shorthand
         let cues = LoadedStore::load_store(

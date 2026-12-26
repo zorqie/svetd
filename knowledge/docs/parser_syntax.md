@@ -15,33 +15,54 @@ When a line is parsed, leading verbs (`swap`, `clear`, `save`, `load`, `go`, `ne
 
 ## 1. Targets (`target.rs`)
 
+### Stored Numeric IDs & Sigils
+
+All 7 numeric stores (`fixtures`, `groups`, `cues`, `cuelists`, `executors`, `effects`, `playbacks`) store **purely numeric string IDs** (`"1"`, `"2"`, `"301"`). **Decimal IDs (`"10.1"`) are allowed on cues only**; all other numeric stores are integer-only. `presets.json` remains named.
+
+- CLI commands keep lowercase **type sigils** (`f`, `g`, `q`, `s`, `fx`) for readability.
+- Every sigil resolves **numeric ID first**, then entity **name** (case-insensitive; `_` matches spaces in stored names).
+- **Quoted names:** Single- or double-quoted names right after a sigil allow spaces and delimiter characters (e.g. `f'Par 1'`, `f"Pix Bar".P1..4`, `g'Left-Right'`, `go q'Slow Fade'/2s`, `go q"A/B"/1s`, `go s"Simple red-green"`, `f1@fx'Cycle slow'`). Unquoted names stop at delimiters (`@ , - + / * ? =`).
+- Canonical `format_cli()` / `format_web()` output uses lowercase sigils (`f1`, `f1..4`, `f4.P1..16`, `g1`, `gAll`, `add q1`).
+
 ### Target Types
 
-- **Fixtures (`f` prefix):** Case-insensitive; single IDs, inclusive ranges, and comma-separated lists.
-  - `f1` → Fixture `F1`
-  - `f1..10` → Inclusive range `F1` through `F10`
+- **Fixtures (`f` prefix):** Case-insensitive; single IDs/names, inclusive ranges, stepped ranges (`*N`, optional `+K` offset), and comma-separated lists.
+  - `f1` → Fixture `1`
+  - `f1..10` → Inclusive range `1` through `10`
+  - `f1..16*2` → Every 2nd fixture starting at 1 (`1, 3, 5, ...`)
+  - `f1..16*2+1` → Every 2nd fixture with offset 1 (`2, 4, 6, ...`)
   - `f1..5,f8` → Combined range and list
-- **Matrix Cells, Cell Ranges & Cell Groups (`.` after fixture ID):** Resolved against fixture profile metadata (`FixtureCellMeta`). Spaces in OFL names are normalized to `_` (e.g. `Beam_1`, `Warm_White`).
-  - `f4.p3` → Single cell `F4.P3`
-  - `f4.beam_1` → Single cell `F4.Beam_1`
-  - `f4.p1..16` / `f4.beam_1..12` → Cell range (expanded to individual cell targets)
+  - `fPar_1` / `f'Par 1'` → Resolves by name to numeric ID
+- **Matrix Cells, Cell Ranges & Cell Groups (`.` after fixture ID/name):** Resolved against fixture profile metadata (`FixtureCellMeta`). Spaces in OFL names are normalized to `_` (e.g. `Beam_1`, `Warm_White`).
+  - `f4.p3` → Single cell `4.P3`
+  - `f4.beam_1` → Single cell `4.Beam_1`
+  - `f"Pix Bar".p1..4` → Cell range on fixture matched by quoted name
+  - `f4.p1..16` / `f4.p1..16*2` / `f4.p1..16*2+1` / `f4.beam_1..12` → Cell range (optionally stepped with offset; expanded to individual cell targets)
   - `f4.rgb` / `f4.beams` → Cell group (kept unexpanded so effects can spread sequentially across cells)
   - `f4.p3.red` / `f4.p1..16.red` / `f4.rgb.blue` → Cell(s) filtered to a parameter
-- **Groups (`g` prefix):** Matches by group ID (`g1`) or group name (`gTop`, case-insensitive; spaces match `_`).
-  - **Virtual `gAll`:** Always available and resolves to all patched fixtures (sorted in natural fixture order, e.g. `gAll@red`, `gAll.pan@50`, `sub gAll`). If `groups.json` defines a group named `"All"` (or ID `gAll`/`all`), that stored group takes precedence over virtual `gAll`.
+- **Groups (`g` prefix):** Matches by group ID (`g1`) or group name (`gTop`, `g'Left-Right'`, case-insensitive; `_` matches spaces).
+  - **Virtual `gAll`:** Always available and resolves to all patched fixtures (sorted in numeric ID order via `cmp_numeric_id`, e.g. `gAll@red`, `gAll.pan@50`, `sub gAll`). If `groups.json` defines a group named `"All"` (or ID `gAll`/`all`), that stored group takes precedence over virtual `gAll`.
+  - **Stepping & offset (`*N`, `*N+K`):** Applied dynamically to the group's resolved fixture list (e.g. `g1*2` = `[1, 3, 5, ...]`, `g1*2+1` = `[2, 4, 6, ...]`, `gAll*3`).
+  - **Symbolic exclusions (repeated `-`):** Subtract global fixtures, ranges, cells, or groups dynamically at activation time (**step is applied before exclude**):
+    - `g1-f2-f4` → group 1 excluding fixtures 2 and 4 (`,` stays the top-level union separator, so `g1-f2,f4` means `(g1 minus f2) plus f4`)
+    - `g1-f2..4` / `g1-f2..10*2` → exclude fixture ranges (optionally stepped)
+    - `g1-g2` / `gAll-f13..15-f201` → exclude another group or list of fixtures
+    - `g1*2-f3` → apply `*2` step first, then exclude fixture 3
+    - `g1-f2.red` → dot-parameters must appear at the end and apply to the whole group term
+    - `g'Left-Right'*2-f'Par 1'-g'Sub-Group'.red` → quoted names preserve `-` and `*` inside quotes
 - **Raw DMX Channels (no prefix):** Direct 1-based DMX addresses (`1..=512`).
   - `1` → Channel 1
   - `1..12` → Inclusive range 1..=12
   - `1,3,5,7..12` → Combined list and range
-  - `1..100*3` → Stepped range (1, 4, 7, …)
+  - `1..100*3` / `1..10*2+1` → Stepped range with optional offset
   - Raw channels do **not** support `.param` filters or presets.
 
 ### Mixing Targets & Parameter Filters
 
 - **Mixing fixtures and groups** produces a single `At` command:
-  - `gTop,f2@Blue` → One `At` targeting `F2` + `g1`
+  - `gTop,f2@Blue` → One `At` targeting fixture `2` + group `1`
 - **Mixing raw channels with fixtures/groups** splits into separate `Channel` and `At` commands sharing the same timing:
-  - `1,f2@50/2s` → `Channel([1], 50)/2s` + `At([F2], 50)/2s`
+  - `1,f2@50/2s` → `Channel([1], 50)/2s` + `At([2], 50)/2s`
 - **Parameter filters (`.` notation):** Filter a fixture, cell, or group target to specific logical parameters (capitalized automatically):
   - `f1.red@100`
   - `f1.red.green@100`
@@ -53,16 +74,16 @@ When a line is parsed, leading verbs (`swap`, `clear`, `save`, `load`, `go`, `ne
 Entering a bare target updates `last_target` without emitting a command. Subsequent commands can omit the target or start with `.`:
 
 ```text
-f1              -> selects F1 (no command emitted)
-@50             -> normalizes and stores as F1@50
-.blue@100/2     -> normalizes and stores as F1.blue@100/2s
-1,f2            -> selects channels [1] + F2
-@50             -> emits Channel([1], 50) + At([F2], 50); normalizes as 1,F2@50
+f1              -> selects fixture 1 (no command emitted)
+@50             -> normalizes and stores as f1@50
+.blue@100/2     -> normalizes and stores as f1.blue@100/2s
+1,f2            -> selects channels [1] + fixture 2
+@50             -> emits Channel([1], 50) + At([2], 50); normalizes as 1,f2@50
 ```
 
 ### Strict CLI Validation vs. Lenient Stored Cues (`G30`)
 
-- **CLI input (`parse_command_line`):** Rejects malformed/out-of-range channels (`0`, `513`, `10..2`, `123abc`), unknown groups (`g999`, `grwega89`), unpatched single fixtures (`f999`), empty-match ranges (`f50..60`), invalid cell ranges/typos (`f4.p99`, `f4.p1..99`), unknown dot-parameters (`f1.bogus`, `gTop.bogus`), and `.param` on raw channels (`1.green`). Partial fixture ranges (e.g. `f1..4` when only `F1`, `F2`, `F4` are patched) filter to patched fixtures. Rejected CLI targets do not overwrite `last_target`.
+- **CLI input (`parse_command_line`):** Rejects malformed/out-of-range channels (`0`, `513`, `10..2`, `123abc`), unknown groups (`g999`, `grwega89`), unpatched single fixtures (`f999`), empty-match ranges (`f50..60`), invalid cell ranges/typos (`f4.p99`, `f4.p1..99`), unknown dot-parameters (`f1.bogus`, `gTop.bogus`), and `.param` on raw channels (`1.green`). Partial fixture ranges (e.g. `f1..4` when only `1`, `2`, `4` are patched) filter to patched fixtures. Rejected CLI targets do not overwrite `last_target`.
 - **Right-hand unknown presets:** Remain accepted on valid targets (e.g. `f1@gy897`) and are flagged missing in the web UI.
 - **Stored cue files (`parse_command`):** Loaded leniently so cues created on a different rig still load without rewriting their raw `commands` strings.
 
@@ -82,7 +103,7 @@ Format:
 | Percentage (`%` multiplies by `2.55`) | `f1@50%` | `Level(127.5)` |
 | Full intensity | `f1@full` | `Level(255.0)` |
 | Preset name (case-insensitive on lookup) | `f1@Red`, `f1@Locate`, `f4.beams@Warm_White` | `Preset("Red")` (forbidden on raw channels) |
-| Saved effect ID (`effects.json`) | `f1@fx1` | `Effect(...)` (checked **before** presets) |
+| Saved effect (`effects.json`) | `f1@fx1`, `f1@fxCycle_slow`, `f1@fx'Cycle slow'` | `Effect(...)` (ID first, then name; checked **before** presets; malformed/missing quoted effect errors, unquoted unknown falls through to `Preset`) |
 | Inline effect / live fx control | `f1@fx(sine,100,4b)`, `f1..16@fx(pause)` | `Effect(...)` or `FxControl(...)` |
 
 - Appending `?` routes the command to the **blind** workspace instead of the **programmer** (`f1@50/2s?`).
@@ -216,14 +237,14 @@ f1..16@fx(w=75%, into=2, mirror)      -> live absolute overrides & layout recomp
 
 ```text
 go[/<activation-timing>]               -> activate blind workspace into live
-go q<id|name>[/<activation-timing>]    -> start cue in live (resolves ID or name)
-go <list>[/<activation-timing>]        -> start or advance cue list (or resume paused list)
-next <list>[/<activation-timing>]      -> advance cue list to next step
-prev <list>[/<activation-timing>]      -> step cue list back to previous step
-pause <list>                           -> pause cue list auto-advance (no timing slots accepted)
+go q<id|name>[/<activation-timing>]    -> start cue in live (resolves ID, decimal ID, or name)
+go s<id|name>[/<activation-timing>]    -> start or advance cue list (or resume paused list)
+next s<id|name>[/<activation-timing>]  -> advance cue list to next step
+prev s<id|name>[/<activation-timing>]  -> step cue list back to previous step
+pause s<id|name>                       -> pause cue list auto-advance (no timing slots accepted)
 stop q<id|name>[/<release-timing>]     -> release cue from live
 stop blind[/<release-timing>]          -> release blind output from live
-stop <list>[/<release-timing>]         -> release cue list
+stop s<id|name>[/<release-timing>]     -> release cue list
 ```
 
 ### Programmer & Blind
@@ -231,11 +252,11 @@ stop <list>[/<release-timing>]         -> release cue list
 ```text
 add q<id|name>[/<activation-timing>][?]    -> include cue in pgm (or blind with `?`); also allowed in stored cues
 sub q<id|name>[/<release-timing>][?]       -> remove cue from pgm (or blind with `?`); CLI only (rejected in stored cues)
-sub <target>[/<release-timing>][?]         -> remove matching target from pgm (or blind with `?`), e.g. sub f5, sub f4.p3, sub f1..4/2s, sub g1, sub 1..4
+sub <target>[/<release-timing>][?]         -> remove matching target from pgm (or blind with `?`), e.g. sub f5, sub f4.p3, sub f1..4/2s, sub g1, sub 1..4; against a group, appends symbolic exclusions (e.g. `g1@red` + `sub f3` -> `g1-f3@red`) and releases excluded fixtures in Live
 swap                                       -> swap pgm and blind workspaces
 clear [pgm|live|blind|all][/<release-timing>] -> clear workspace (default: pgm; `clear all` clears pgm, blind, and live)
-save <name>                                -> save programmer as a new cue
-save q<id>=<name>                          -> save programmer overwriting cue ID with <name>
+save <name>                                -> save programmer as a new cue (auto-assigned next numeric ID)
+save q<id>=<name>                          -> save programmer with explicit integer or decimal cue ID (unquoted, e.g. `save q10.5=Halfway`)
 ```
 
 > Note: `clear live` leaves `pgm` output active; use `clear all` to empty Live completely (including Programmer output).
@@ -249,7 +270,7 @@ load <store>                           -> reload one store from its configured `
 load <store> <path>                    -> reload one store from exact file (`.json` or `.zip`), dir, `<path>.json`, or `<path>.zip`
 ```
 
-- **Exact `<store>` names (case-insensitive, no aliases):** `patch`, `effects`, `cues`, `cuelists`, `presets`, `groups`, `layouts`, `playbacks`, `executors`, `bindings`.
+- **Exact `<store>` names (case-insensitive, no aliases):** `patch`, `effects`, `cues`, `cuelists`, `presets`, `groups`, `layouts`, `playbacks`, `executors`, `bindings`. (`layouts` is directory-backed: `config/show/layouts/*.json` on disk and `layouts/*.json` entries inside `.zip` archives.)
 - **Paths:** Single unquoted token or `'single-quoted'` / `"double-quoted"` path (e.g. `load show "my shows/night 1.zip"`). Trailing arguments, empty quotes, and unclosed quotes are rejected.
 - **Read-only `<path>`:** `config/show/*` remains the working folder for auto-`save`.
 - **Safety & reboot:** Every `load` is refused if Live or Programmer output is active (`clear all` first). On success, Programmer and Blind are silently cleared, runtime state is re-hydrated (fixtures, playbacks, `EffectEngine`, `Origin::Default`, `ParserState`, cues, and `MidiManager`'s Tier 2 → Tier 1 active-control mask), and the web server broadcasts a fresh `"init"` payload to connected clients.

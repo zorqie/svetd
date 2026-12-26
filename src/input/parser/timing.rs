@@ -4,13 +4,21 @@ use crate::settings::TimeUnit;
 
 use super::fx::{is_fx_call, normalize_fx_call};
 
-/// Split `s` by `/` only at parenthesis depth 0 (so inline `fx(bell, 100%/2s, ...)` stays intact).
+/// Split `s` by `/` only at parenthesis depth 0 and outside quotes (so inline `fx(...)` and quoted names stay intact).
 pub(super) fn split_top_level_slashes(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
     let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
         match ch {
+            '\'' | '"' => in_quote = Some(ch),
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             '/' if depth == 0 => {

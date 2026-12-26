@@ -1,6 +1,7 @@
 use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
+use log::debug;
 use serde::Deserialize;
 use serde_json::json;
 use socketioxide::{SocketIo, extract::SocketRef};
@@ -40,6 +41,7 @@ fn parse_socket_input(
     sender_sid: Option<String>,
 ) -> Option<crate::input::InputCommand> {
     let target = crate::input::SyncTarget::from_path(path)?;
+    debug!("Path: {path}, value: {value}");
     Some(crate::input::InputCommand::Direct {
         target,
         value,
@@ -440,7 +442,7 @@ mod tests {
                 "/PB/1/Level",
                 0.5,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Level,
                 },
             ),
@@ -448,7 +450,7 @@ mod tests {
                 "/PB/2/Flash",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB2".into(),
+                    id: "2".into(),
                     action: PlaybackSyncAction::Flash,
                 },
             ),
@@ -456,7 +458,7 @@ mod tests {
                 "/PB/1/Next",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Next,
                 },
             ),
@@ -464,7 +466,7 @@ mod tests {
                 "/PB/1/Go",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Go,
                 },
             ),
@@ -472,7 +474,7 @@ mod tests {
                 "/PB/1/Stop",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Stop,
                 },
             ),
@@ -480,7 +482,7 @@ mod tests {
                 "/PB/1/Pause",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Pause,
                 },
             ),
@@ -488,14 +490,14 @@ mod tests {
                 "/PB/1/Prev",
                 1.0,
                 SyncTarget::Playback {
-                    id: "PB1".into(),
+                    id: "1".into(),
                     action: PlaybackSyncAction::Prev,
                 },
             ),
             (
-                "/Exec/x1",
+                "/Exec/1",
                 1.0,
-                SyncTarget::Executor { id: "x1".into() },
+                SyncTarget::Executor { id: "1".into() },
             ),
             (
                 "/Global/tempo",

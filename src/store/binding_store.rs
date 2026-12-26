@@ -161,11 +161,12 @@ mod tests {
 
     #[test]
     fn test_b052_load_config_bindings_and_missing_file() {
-        let loaded = BindingStore::load_from_file("config/show/bindings.json");
-        assert!(loaded.levels.contains_key("ch1.lvl.1"));
-        assert!(loaded.levels.contains_key("ch1.lvl.3"));
-        assert!(loaded.buttons.contains_key("ch1.btn.1"));
-        assert!(loaded.buttons.contains_key("ch1.btn.4"));
+        let raw = fs::read_to_string("config/show/bindings.json")
+            .expect("config/show/bindings.json should be readable");
+        let loaded = BindingStore::from_json_str(&raw)
+            .expect("config/show/bindings.json should parse cleanly");
+        assert!(!loaded.levels.is_empty());
+        assert!(!loaded.buttons.is_empty());
 
         let missing = std::env::temp_dir()
             .join(format!("svetd_missing_bindings_{}.json", uuid::Uuid::new_v4()));

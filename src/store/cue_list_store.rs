@@ -121,6 +121,18 @@ impl CueListStore {
             let _ = fs::write(path, json);
         }
     }
+
+    pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
+        if self.lists.contains_key(query) {
+            return Some(query.to_string());
+        }
+        for (id, list) in &self.lists {
+            if crate::store::id::matches_entity_name(&list.name, query) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -131,12 +143,12 @@ mod tests {
     fn cue_list_override_times_serde_roundtrip() {
         let store = CueListStore::load_from_file("config/show/cuelists.json")
             .expect("config/show/cuelists.json should deserialize");
-        assert!(!store.lists["s1"].override_times);
-        assert!(store.lists["s2"].override_times);
-        assert_eq!(store.lists["s1"].priority, 50);
+        assert!(!store.lists["1"].override_times);
+        assert!(store.lists["2"].override_times);
+        assert_eq!(store.lists["1"].priority, 50);
 
         let with_prio: CueList = serde_json::from_str(
-            r#"{"name":"High","priority":80,"in":"2s","out":"3s","cues":["q1"]}"#,
+            r#"{"name":"High","priority":80,"in":"2s","out":"3s","cues":["1"]}"#,
         )
         .unwrap();
         assert_eq!(with_prio.priority, 80);
@@ -144,15 +156,15 @@ mod tests {
         assert_eq!(with_prio.ease_out, Some(EffectDuration::seconds(3.0)));
 
         // Step inherits CueList.override_times when None, overrides when Some(false)
-        assert!(store.lists["s2"].cues[0].override_times(store.lists["s2"].override_times));
+        assert!(store.lists["2"].cues[0].override_times(store.lists["2"].override_times));
         let explicit_false: CueListStepConfig =
-            serde_json::from_str(r#"{"cue":"q1","override_times":false}"#).unwrap();
+            serde_json::from_str(r#"{"cue":"1","override_times":false}"#).unwrap();
         assert!(!explicit_false.override_times(true));
 
-        let s1_json = serde_json::to_string(&store.lists["s1"]).unwrap();
+        let s1_json = serde_json::to_string(&store.lists["1"]).unwrap();
         assert!(!s1_json.contains("override_times"));
 
-        let s2_json = serde_json::to_string(&store.lists["s2"]).unwrap();
+        let s2_json = serde_json::to_string(&store.lists["2"]).unwrap();
         assert!(s2_json.contains("\"override_times\":true"));
     }
 }

@@ -12,11 +12,12 @@ use crate::engine::fx::{
     SubEffectSpec, WaveDirection, WaveShape,
 };
 use crate::engine::target::Target;
-use crate::param::executor::{Executor, ExecutorPage};
+use crate::param::executor::Executor;
 use crate::store::cue_list_store::{CueList, CueListStepConfig, CueListStore};
 use crate::store::cue_store::{Cue, CueStore};
+use crate::store::effect_store::EffectStore;
 use crate::store::group_store::GroupStore;
-use crate::store::layout_store::LayoutStore;
+use crate::store::layout_store::{LayoutCategory, LayoutPage, LayoutStore};
 use crate::store::playback_store::PlaybackConfig;
 use crate::store::preset_store::{PresetKind, PresetStore};
 use crate::store::show::Show;
@@ -303,7 +304,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
                 Command::IncludeCue { cue } => {
                     row.op = "include";
                     row.target = cue.clone();
-                    row.tgt = cue.clone();
+                    row.tgt = format!("q{}", cue);
                 }
             }
 
@@ -313,12 +314,60 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HeadView {
+pub struct FixtureView {
     pub id: String,
     pub name: String,
     pub address: u16,
     #[serde(rename = "type")]
     pub profile_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EffectView {
+    pub id: String,
+    pub name: String,
+    pub raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<EffectSpecView>,
+}
+
+fn is_one(v: &usize) -> bool {
+    *v == 1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayoutCellView {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "is_one")]
+    pub row_span: usize,
+    #[serde(skip_serializing_if = "is_one")]
+    pub col_span: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LayoutCategory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayoutPageView {
+    pub name: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub grid: Vec<Vec<Option<LayoutCellView>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayoutsView {
+    pub fixtures: Vec<LayoutPageView>,
+    pub groups: Vec<LayoutPageView>,
+    pub cues: Vec<LayoutPageView>,
+    pub cuelists: Vec<LayoutPageView>,
+    pub presets: Vec<LayoutPageView>,
+    pub effects: Vec<LayoutPageView>,
+    pub executors: Vec<LayoutPageView>,
+    pub playbacks: Vec<LayoutPageView>,
 }
 
 fn serialize_ordered_cell_map<S>(
@@ -348,7 +397,7 @@ pub struct ProfileView {
 pub struct GroupView {
     pub id: String,
     pub name: String,
-    pub heads: Vec<String>,
+    pub fixtures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -389,14 +438,21 @@ pub struct CueListView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SetupView {
-    pub heads: Vec<HeadView>,
-    pub groups: Vec<GroupView>,
-    pub cues: Vec<CueView>,
-    pub cuelists: Vec<CueListView>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub fixtures: BTreeMap<String, FixtureView>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub groups: BTreeMap<String, GroupView>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub cues: BTreeMap<String, CueView>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub cuelists: BTreeMap<String, CueListView>,
     pub presets: PresetStore,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub effects: BTreeMap<String, EffectView>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
     pub playbacks: BTreeMap<String, PlaybackConfig>,
-    pub executors: HashMap<String, Executor>,
-    pub executor_pages: Vec<ExecutorPage>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
+    pub executors: BTreeMap<String, Executor>,
     pub universes: Vec<u16>,
 }
 
@@ -404,93 +460,146 @@ pub struct SetupView {
 pub struct InitPayload {
     pub setup: SetupView,
     pub profiles: BTreeMap<String, ProfileView>,
+    pub layouts: LayoutsView,
     pub state: EngineSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Vec<crate::input::midi::MidiDeviceStatus>,
 }
 
-pub fn heads_and_profiles(
+pub fn fixtures_and_profiles(
     fixtures: &HashMap<String, Arc<Fixture>>,
-    layout_store: &LayoutStore,
-) -> (Vec<HeadView>, BTreeMap<String, ProfileView>) {
-    let mut ordered_ids = Vec::new();
-    if let Some(layout) = layout_store.get_default_layout() {
-        for row in &layout.heads {
-            for id in row {
-                if !id.is_empty() && !ordered_ids.contains(id) {
-                    ordered_ids.push(id.clone());
-                }
-            }
-        }
-    }
-
-    let mut unlisted: Vec<String> = fixtures
-        .keys()
-        .filter(|id| !ordered_ids.contains(id))
-        .cloned()
-        .collect();
-    unlisted.sort();
-    ordered_ids.extend(unlisted);
-
-    let mut heads = Vec::new();
+) -> (BTreeMap<String, FixtureView>, BTreeMap<String, ProfileView>) {
+    let mut fixture_views = BTreeMap::new();
     let mut profiles = BTreeMap::new();
-    for id in ordered_ids {
-        if let Some(fix) = fixtures.get(&id) {
-            heads.push(HeadView {
-                id,
+    let mut ids: Vec<&String> = fixtures.keys().collect();
+    ids.sort_by(|a, b| crate::store::id::cmp_numeric_id(a, b));
+    for id in ids {
+        let fix = &fixtures[id];
+        fixture_views.insert(
+            id.clone(),
+            FixtureView {
+                id: id.clone(),
                 name: fix.name.clone(),
                 address: fix.address,
                 profile_type: fix.profile.name.clone(),
-            });
+            },
+        );
 
-            if !profiles.contains_key(&fix.profile.name) {
-                let channels = fix
-                    .mode_channels
-                    .iter()
-                    .map(|c| c.clone().unwrap_or_default())
-                    .collect();
-                let params = fix.param_order.clone();
-                let cells = fix
-                    .cell_channel_order
-                    .iter()
-                    .filter_map(|ck| {
-                        fix.cells
-                            .get(ck)
-                            .map(|cell| (ck.clone(), cell.param_order.clone()))
-                    })
-                    .collect();
-                let groups = fix
-                    .cell_groups
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                profiles.insert(
-                    fix.profile.name.clone(),
-                    ProfileView {
-                        channels,
-                        params,
-                        cells,
-                        groups,
-                    },
-                );
-            }
+        if !profiles.contains_key(&fix.profile.name) {
+            let channels = fix
+                .mode_channels
+                .iter()
+                .map(|c| c.clone().unwrap_or_default())
+                .collect();
+            let params = fix.param_order.clone();
+            let cells = fix
+                .cell_channel_order
+                .iter()
+                .filter_map(|ck| {
+                    fix.cells
+                        .get(ck)
+                        .map(|cell| (ck.clone(), cell.param_order.clone()))
+                })
+                .collect();
+            let groups = fix
+                .cell_groups
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            profiles.insert(
+                fix.profile.name.clone(),
+                ProfileView {
+                    channels,
+                    params,
+                    cells,
+                    groups,
+                },
+            );
         }
     }
 
-    (heads, profiles)
+    (fixture_views, profiles)
 }
 
-pub fn group_views(group_store: &GroupStore) -> Vec<GroupView> {
-    let mut ids: Vec<&String> = group_store.groups.keys().collect();
-    ids.sort();
-    ids.into_iter()
-        .map(|id| {
-            let g = &group_store.groups[id];
-            GroupView {
-                id: id.clone(),
-                name: g.name.clone(),
-                heads: g.heads.clone(),
-            }
+pub fn effect_views(effect_store: &EffectStore) -> BTreeMap<String, EffectView> {
+    effect_store
+        .effects
+        .iter()
+        .map(|(id, fx)| {
+            (
+                id.clone(),
+                EffectView {
+                    id: id.clone(),
+                    name: fx.name.clone(),
+                    raw: fx.raw.clone(),
+                    spec: fx
+                        .spec
+                        .as_ref()
+                        .map(|s| effect_spec_view(s, Some(id.clone()), Some(fx.name.clone()))),
+                },
+            )
+        })
+        .collect()
+}
+
+pub fn hydrate_page(page: &LayoutPage) -> LayoutPageView {
+    let mut grid = vec![vec![None; page.cols]; page.rows];
+    for item in &page.items {
+        if item.row == 0 || item.col == 0 || item.row > page.rows || item.col > page.cols {
+            log::warn!(
+                "Skipping out-of-bounds layout item '{}' at ({}, {}) on page '{}' ({}x{})",
+                item.id,
+                item.row,
+                item.col,
+                page.name,
+                page.rows,
+                page.cols
+            );
+            continue;
+        }
+        grid[item.row - 1][item.col - 1] = Some(LayoutCellView {
+            id: item.id.clone(),
+            color: item.color.clone(),
+            label: item.label.clone(),
+            row_span: item.row_span,
+            col_span: item.col_span,
+            kind: item.kind,
+        });
+    }
+    LayoutPageView {
+        name: page.name.clone(),
+        rows: page.rows,
+        cols: page.cols,
+        grid,
+    }
+}
+
+pub fn layouts_view(store: &LayoutStore) -> LayoutsView {
+    LayoutsView {
+        fixtures: store.fixtures.iter().map(hydrate_page).collect(),
+        groups: store.groups.iter().map(hydrate_page).collect(),
+        cues: store.cues.iter().map(hydrate_page).collect(),
+        cuelists: store.cuelists.iter().map(hydrate_page).collect(),
+        presets: store.presets.iter().map(hydrate_page).collect(),
+        effects: store.effects.iter().map(hydrate_page).collect(),
+        executors: store.executors.iter().map(hydrate_page).collect(),
+        playbacks: store.playbacks.iter().map(hydrate_page).collect(),
+    }
+}
+
+pub fn group_views(group_store: &GroupStore) -> BTreeMap<String, GroupView> {
+    group_store
+        .groups
+        .iter()
+        .map(|(id, g)| {
+            (
+                id.clone(),
+                GroupView {
+                    id: id.clone(),
+                    name: g.name.clone(),
+                    fixtures: g.fixtures.clone(),
+                },
+            )
         })
         .collect()
 }
@@ -513,11 +622,11 @@ pub fn cue_view(id: &str, cue: &Cue, presets: &PresetStore) -> CueView {
     }
 }
 
-pub fn cue_views(cue_store: &CueStore, presets: &PresetStore) -> Vec<CueView> {
-    let mut ids: Vec<&String> = cue_store.cues.keys().collect();
-    ids.sort();
-    ids.into_iter()
-        .map(|id| cue_view(id, &cue_store.cues[id], presets))
+pub fn cue_views(cue_store: &CueStore, presets: &PresetStore) -> BTreeMap<String, CueView> {
+    cue_store
+        .cues
+        .iter()
+        .map(|(id, cue)| (id.clone(), cue_view(id, cue, presets)))
         .collect()
 }
 
@@ -555,11 +664,11 @@ pub fn cue_list_view(id: &str, list: &CueList) -> CueListView {
     }
 }
 
-pub fn cue_list_views(cue_list_store: &CueListStore) -> Vec<CueListView> {
-    let mut ids: Vec<&String> = cue_list_store.lists.keys().collect();
-    ids.sort();
-    ids.into_iter()
-        .map(|id| cue_list_view(id, &cue_list_store.lists[id]))
+pub fn cue_list_views(cue_list_store: &CueListStore) -> BTreeMap<String, CueListView> {
+    cue_list_store
+        .lists
+        .iter()
+        .map(|(id, list)| (id.clone(), cue_list_view(id, list)))
         .collect()
 }
 
@@ -574,27 +683,33 @@ pub fn init_payload(
     let cues = show.cues.read().unwrap();
     let cuelists = show.cuelists.read().unwrap();
     let presets = show.presets.read().unwrap();
+    let effects = show.effects.read().unwrap();
     let playbacks = show.playbacks.read().unwrap();
     let executors = show.executors.read().unwrap();
 
-    let (heads, profiles) = heads_and_profiles(fixtures, &layouts);
+    let (fixture_views, profiles) = fixtures_and_profiles(fixtures);
     InitPayload {
         setup: SetupView {
-            heads,
+            fixtures: fixture_views,
             groups: group_views(&groups),
             cues: cue_views(&cues, &presets),
             cuelists: cue_list_views(&cuelists),
             presets: presets.clone(),
+            effects: effect_views(&effects),
             playbacks: playbacks
                 .playbacks
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            executors: executors.executors.clone(),
-            executor_pages: executors.pages.clone(),
+            executors: executors
+                .executors
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             universes: vec![0],
         },
         profiles,
+        layouts: layouts_view(&layouts),
         state,
         midi,
     }
@@ -609,7 +724,7 @@ mod tests {
 
     fn parse_with(s: &str) -> Vec<TimedCommand> {
         let mut state = ParserState::default();
-        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        let mut resolver = |_p: &str, n: &str| n.to_string();
         parse_command(s, &mut state, &mut resolver).unwrap().unwrap()
     }
 
@@ -630,7 +745,7 @@ mod tests {
         let r1 = command_rows(&parse_with("f1,f2@Red//2s//2s"), &presets);
         assert_eq!(r1.len(), 1);
         let j1 = serde_json::to_value(&r1[0]).unwrap();
-        assert_eq!(j1["target"], "F1,F2");
+        assert_eq!(j1["target"], "f1,f2");
         assert_eq!(j1["kind"], "Color");
         assert_eq!(j1["missing"], false);
         assert_eq!(j1["value"], "Red");
@@ -651,7 +766,7 @@ mod tests {
         // W3: f1.green@100
         let r3 = command_rows(&parse_with("f1.green@100"), &presets);
         let j3 = serde_json::to_value(&r3[0]).unwrap();
-        assert_eq!(j3["target"], "F1.Green");
+        assert_eq!(j3["target"], "f1.Green");
         assert_eq!(j3["kind"], Value::Null);
 
         // W4: f1@Purpel (missing)
@@ -732,9 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn test_heads_and_profiles_layout_order_and_dedup() {
+    fn test_fixtures_and_profiles_map_and_dedup() {
         use crate::engine::profile::{OflChannel, OflMode, OflProfile};
-        use crate::store::layout_store::Layout;
 
         let profile_a = Arc::new(OflProfile {
             name: "RGBW".into(),
@@ -770,25 +884,19 @@ mod tests {
                 ..Default::default()
             }), 0))),
         ]);
-        let mut layout_store = LayoutStore::default();
-        layout_store.layouts.insert(
-            "plan1".into(),
-            Layout {
-                heads: vec![vec!["F3".into(), "".into(), "F1".into(), "F3".into()]],
-            },
-        );
 
-        let (heads, profiles) = heads_and_profiles(&fixtures, &layout_store);
-        let ids: Vec<&str> = heads.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, vec!["F3", "F1", "F2", "F4"]);
+        let (fixture_views, profiles) = fixtures_and_profiles(&fixtures);
+        let ids: Vec<&str> = fixture_views.keys().map(|s| s.as_str()).collect();
+        assert_eq!(ids, vec!["F1", "F2", "F3", "F4"]);
         assert_eq!(profiles.len(), 3);
         assert_eq!(profiles["RGBW"].channels, vec!["Red", "Green"]);
         assert_eq!(profiles["Dimmer"].channels, vec!["Dimmer"]);
         assert!(profiles["Empty"].channels.is_empty());
 
-        let head0 = serde_json::to_value(&heads[0]).unwrap();
-        assert_eq!(head0["type"], "Dimmer");
-        assert_eq!(head0["address"], 20);
+        let f3 = serde_json::to_value(&fixture_views["F3"]).unwrap();
+        assert_eq!(f3["type"], "Dimmer");
+        assert_eq!(f3["id"], "F3");
+        assert_eq!(f3["address"], 20);
     }
 
     #[test]
@@ -801,7 +909,7 @@ mod tests {
             ("W1".into(), Arc::new(Fixture::new("W1", 1, stage, 1))),
             ("B1".into(), Arc::new(Fixture::new("B1", 20, bar, 0))),
         ]);
-        let (_, profiles) = heads_and_profiles(&fixtures, &LayoutStore::default());
+        let (_, profiles) = fixtures_and_profiles(&fixtures);
 
         assert_eq!(profiles["Stage Wash 12W x 7"].channels.len(), 15);
         assert_eq!(profiles["Stage Wash 12W x 7"].channels[1], "Pan fine");
@@ -826,21 +934,24 @@ mod tests {
             "g2".into(),
             Group {
                 name: "Wash".into(),
-                heads: vec!["F2".into()],
+                fixtures: vec!["F2".into()],
             },
         );
         group_store.groups.insert(
             "g1".into(),
             Group {
                 name: "Spot".into(),
-                heads: vec!["F1".into()],
+                fixtures: vec!["F1".into()],
             },
         );
         let groups = group_views(&group_store);
         assert_eq!(
-            groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            groups.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
             vec!["g1", "g2"]
         );
+        let jg1 = serde_json::to_value(&groups["g1"]).unwrap();
+        assert_eq!(jg1["fixtures"], json!(["F1"]));
+        assert!(jg1.get("heads").is_none());
 
         let mut cue_store = CueStore::new();
         let mut q88 = Cue::new("Blinder", parse_with("f1@Red"));
@@ -854,12 +965,12 @@ mod tests {
 
         let views = cue_views(&cue_store, &presets);
         assert_eq!(
-            views.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            views.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
             vec!["q2", "q88"]
         );
-        let j2 = serde_json::to_value(&views[0]).unwrap();
+        let j2 = serde_json::to_value(&views["q2"]).unwrap();
         assert_eq!(j2["hold"], Value::Null);
-        let j88 = serde_json::to_value(&views[1]).unwrap();
+        let j88 = serde_json::to_value(&views["q88"]).unwrap();
         assert_eq!(j88["hold"], "0.1s");
         assert_eq!(j88["out"], Value::Null); // ensure CueView uses ease_out, not out
         assert_eq!(j88["ease_out"], "0.2s");
@@ -906,11 +1017,11 @@ mod tests {
 
         let views = cue_list_views(&store);
         assert_eq!(
-            views.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            views.keys().map(|s| s.as_str()).collect::<Vec<_>>(),
             vec!["s1", "s2"]
         );
 
-        let j1 = serde_json::to_value(&views[0]).unwrap();
+        let j1 = serde_json::to_value(&views["s1"]).unwrap();
         assert_eq!(j1["priority"], 50);
         assert_eq!(j1["loop"], true);
         assert_eq!(j1["ease_in"], Value::Null);
@@ -922,7 +1033,7 @@ mod tests {
         assert_eq!(j1["steps"][0]["ease_out"], Value::Null);
         assert_eq!(j1["steps"][0]["override_times"], true);
 
-        let j2 = serde_json::to_value(&views[1]).unwrap();
+        let j2 = serde_json::to_value(&views["s2"]).unwrap();
         assert_eq!(j2["priority"], 80);
         assert_eq!(j2["loop"], false);
         assert_eq!(j2["ease_in"], "2s");
@@ -1038,11 +1149,11 @@ mod tests {
         let j = serde_json::to_value(&payload).unwrap();
         assert_eq!(j["midi"][0]["id"], "mc707");
         assert_eq!(j["midi"][0]["connected_port"], "MC-707");
-        assert_eq!(j["setup"]["cuelists"][0]["priority"], 75);
-        assert_eq!(j["setup"]["cuelists"][0]["ease_in"], "1.5s");
-        assert_eq!(j["setup"]["cuelists"][0]["ease_out"], "2.5s");
-        assert_eq!(j["setup"]["cuelists"][0]["override_times"], true);
-        assert_eq!(j["setup"]["cuelists"][0]["steps"][0]["override_times"], false);
+        assert_eq!(j["setup"]["cuelists"]["s1"]["priority"], 75);
+        assert_eq!(j["setup"]["cuelists"]["s1"]["ease_in"], "1.5s");
+        assert_eq!(j["setup"]["cuelists"]["s1"]["ease_out"], "2.5s");
+        assert_eq!(j["setup"]["cuelists"]["s1"]["override_times"], true);
+        assert_eq!(j["setup"]["cuelists"]["s1"]["steps"][0]["override_times"], false);
         assert_eq!(j["setup"]["universes"], json!([0]));
         assert_eq!(j["setup"]["presets"]["Red"]["kind"], "Color");
         assert_eq!(j["setup"]["presets"]["Red"]["params"]["Red"], 100.0);
@@ -1066,17 +1177,17 @@ mod tests {
         let mut store = CueStore::new();
         let mut q10 = Cue::new("WithIncludes", vec![]);
         q10.commands = vec!["add q1/1s/2s/3s/4s".into(), "add q2/2b".into()];
-        q10.parse_raw_commands_with_id("q10", &ParserState::default());
-        store.cues.insert("q10".into(), q10);
+        q10.parse_raw_commands_with_id("10", &ParserState::default());
+        store.cues.insert("10".into(), q10);
 
         let views = cue_views(&store, &presets);
         assert_eq!(views.len(), 1);
-        let j = serde_json::to_value(&views[0]).unwrap();
+        let j = serde_json::to_value(&views["10"]).unwrap();
         assert_eq!(j["rows"].as_array().unwrap().len(), 2);
 
         let r0 = &j["rows"][0];
         assert_eq!(r0["op"], "include");
-        assert_eq!(r0["target"], "q1");
+        assert_eq!(r0["target"], "1");
         assert_eq!(r0["tgt"], "q1");
         assert_eq!(r0["delay"], "1s");
         assert_eq!(r0["ease_in"], "2s");
@@ -1088,7 +1199,8 @@ mod tests {
 
         let r1 = &j["rows"][1];
         assert_eq!(r1["op"], "include");
-        assert_eq!(r1["target"], "q2");
+        assert_eq!(r1["target"], "2");
+        assert_eq!(r1["tgt"], "q2");
         assert_eq!(r1["delay"], Value::Null);
         assert_eq!(r1["ease_in"], "2b");
         assert_eq!(r1["hold"], Value::Null);
@@ -1101,13 +1213,13 @@ mod tests {
 
         let r_range = command_rows(&parse_with("f1..5@Red"), &presets);
         let j_range = serde_json::to_value(&r_range[0]).unwrap();
-        assert_eq!(j_range["target"], "F1,F2,F3,F4,F5");
-        assert_eq!(j_range["tgt"], "F1..5");
+        assert_eq!(j_range["target"], "f1,f2,f3,f4,f5");
+        assert_eq!(j_range["tgt"], "f1..5");
 
         let r_dot = command_rows(&parse_with("f1..4.red@100"), &presets);
         let j_dot = serde_json::to_value(&r_dot[0]).unwrap();
-        assert_eq!(j_dot["target"], "F1,F2,F3,F4.Red");
-        assert_eq!(j_dot["tgt"], "F1..4.Red");
+        assert_eq!(j_dot["target"], "f1,f2,f3,f4.Red");
+        assert_eq!(j_dot["tgt"], "f1..4.Red");
     }
 
     #[test]
@@ -1118,8 +1230,8 @@ mod tests {
         let sw = Arc::new(OflProfile::load("config/profiles/stage_wash_7x12w.json").unwrap());
         let bar = Arc::new(OflProfile::load("config/profiles/3in1_pixel_bar.json").unwrap());
         let fixtures = HashMap::from([
-            ("F1".into(), Arc::new(Fixture::new("F1", 1, sw, 1))),
-            ("F2".into(), Arc::new(Fixture::new("F2", 21, bar, 0))),
+            ("1".into(), Arc::new(Fixture::new("Wash 1", 1, sw, 1))),
+            ("2".into(), Arc::new(Fixture::new("Bar 1", 21, bar, 0))),
         ]);
 
         let show = Show::default();
@@ -1127,7 +1239,7 @@ mod tests {
 
         let mut st = ParserState::default();
         st.set_fixture_cells(&fixtures);
-        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        let mut resolver = |_p: &str, n: &str| n.to_string();
         let raw_cmds = [
             "f2.p1..16@red",
             "f2.rgb.red@fx(tri,h=100%,t=1s,op=abs)",
@@ -1139,7 +1251,7 @@ mod tests {
         }
         let mut q1 = Cue::new("BarTest", parsed);
         q1.commands = raw_cmds.iter().map(|s| s.to_string()).collect();
-        show.cues.write().unwrap().cues.insert("q1".into(), q1);
+        show.cues.write().unwrap().cues.insert("1".into(), q1);
 
         let payload = init_payload(&show, &fixtures, EngineSnapshot::default(), Vec::new());
         let j = serde_json::to_value(&payload).unwrap();
@@ -1162,14 +1274,14 @@ mod tests {
         assert_eq!(bar_ch[27], "P1 Red");
         assert_eq!(bar_ch[74], "P16 Blue");
 
-        let rows = j["setup"]["cues"][0]["rows"].as_array().unwrap();
+        let rows = j["setup"]["cues"]["1"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["tgt"], "F2.P1..16");
+        assert_eq!(rows[0]["tgt"], "f2.P1..16");
         assert_eq!(rows[0]["kind"], "Color");
         assert_eq!(rows[0]["value"], "red");
-        assert_eq!(rows[1]["tgt"], "F2.RGB.Red");
+        assert_eq!(rows[1]["tgt"], "f2.RGB.Red");
         assert_eq!(rows[1]["effect_spec"]["kind"], "wave");
-        assert_eq!(rows[2]["tgt"], "F2.P3.Red");
+        assert_eq!(rows[2]["tgt"], "f2.P3.Red");
         assert_eq!(rows[2]["value"], 100);
     }
 
@@ -1187,7 +1299,7 @@ mod tests {
             ("F3".into(), Arc::new(Fixture::new("F3", 100, rgb, 0))),
         ]);
 
-        let (_, profiles) = heads_and_profiles(&fixtures, &LayoutStore::default());
+        let (_, profiles) = fixtures_and_profiles(&fixtures);
         let j = serde_json::to_value(&profiles).unwrap();
 
         // Non-matrix moving head: channel order, fine channels hidden, cells & groups omitted
@@ -1295,29 +1407,274 @@ mod tests {
         let presets = PresetStore::default();
         let cmds = vec![
             TimedCommand::untimed(Command::FxControl {
-                target: Target::Fixtures(vec!["F1".into(), "F2".into()]),
+                target: Target::Fixtures(vec!["1".into(), "2".into()]),
                 control: FxControl::Mutate(vec![
                     FxParamPatch::Time(FxPatchValue::Multiply(2.0)),
                     FxParamPatch::Height(FxPatchValue::Multiply(0.5)),
                 ]),
             }),
             TimedCommand::untimed(Command::FxControl {
-                target: Target::Fixtures(vec!["F1".into()]),
+                target: Target::Fixtures(vec!["1".into()]),
                 control: FxControl::Pause,
             }),
         ];
         let rows = command_rows(&cmds, &presets);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].op, "fx_control");
-        assert_eq!(rows[0].tgt, "F1,F2");
+        assert_eq!(rows[0].tgt, "f1,f2");
         assert_eq!(rows[0].value, Some(json!("fx(t=2x,h=0.5x)")));
         assert_eq!(rows[1].op, "fx_control");
-        assert_eq!(rows[1].tgt, "F1");
+        assert_eq!(rows[1].tgt, "f1");
         assert_eq!(rows[1].value, Some(json!("fx(pause)")));
 
         assert_eq!(serde_json::to_value(MathOp::Add).unwrap(), "Add");
         assert_eq!(serde_json::to_value(MathOp::Subtract).unwrap(), "Sub");
         assert_eq!(serde_json::to_value(MathOp::Multiply).unwrap(), "Mul");
         assert_eq!(serde_json::to_value(MathOp::Replace).unwrap(), "Abs");
+    }
+
+    #[test]
+    fn test_b060_init_layouts_dense_hydration_and_setup_effects() {
+        use crate::settings::TimeUnit;
+        use crate::store::layout_store::LayoutItem;
+
+        let show = Show::default();
+        *show.effects.write().unwrap() = EffectStore::from_json_str(
+            r#"{"effects":{"fx3":{"name":"Wave","raw":"fx(bell,h=80%,t=8b,op=abs)"}}}"#,
+            TimeUnit::Seconds,
+        )
+        .unwrap();
+        show.layouts.write().unwrap().executors.push(LayoutPage {
+            name: "Page 1".into(),
+            rows: 2,
+            cols: 3,
+            items: vec![
+                LayoutItem {
+                    id: "x1".into(),
+                    row: 1,
+                    col: 1,
+                    color: Some("#ff4400".into()),
+                    label: Some("Strobe".into()),
+                    row_span: 1,
+                    col_span: 1,
+                    kind: None,
+                },
+                LayoutItem {
+                    id: "PB1".into(),
+                    row: 1,
+                    col: 3,
+                    color: None,
+                    label: None,
+                    row_span: 2,
+                    col_span: 1,
+                    kind: Some(LayoutCategory::Playbacks),
+                },
+            ],
+        });
+
+        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default(), Vec::new());
+        let j = serde_json::to_value(&payload).unwrap();
+
+        // All 8 setup collections are objects
+        for key in [
+            "fixtures",
+            "groups",
+            "cues",
+            "cuelists",
+            "presets",
+            "effects",
+            "playbacks",
+            "executors",
+        ] {
+            assert!(
+                j["setup"][key].is_object(),
+                "expected setup.{} to be an object",
+                key
+            );
+        }
+        assert!(j["setup"].get("heads").is_none());
+        assert!(j["setup"].get("executor_pages").is_none());
+        assert_eq!(j["setup"]["effects"]["fx3"]["name"], "Wave");
+        assert_eq!(j["setup"]["effects"]["fx3"]["spec"]["kind"], "wave");
+
+        // All 8 layout categories present at top level; empty ones are []
+        for key in [
+            "fixtures",
+            "groups",
+            "cues",
+            "cuelists",
+            "presets",
+            "effects",
+            "playbacks",
+        ] {
+            assert_eq!(j["layouts"][key], json!([]));
+        }
+
+        let exec_page = &j["layouts"]["executors"][0];
+        assert_eq!(exec_page["name"], "Page 1");
+        assert_eq!(exec_page["rows"], 2);
+        assert_eq!(exec_page["cols"], 3);
+
+        let grid = exec_page["grid"].as_array().unwrap();
+        assert_eq!(grid.len(), 2);
+        assert_eq!(grid[0].as_array().unwrap().len(), 3);
+
+        let c00 = &grid[0][0];
+        assert_eq!(c00["id"], "x1");
+        assert_eq!(c00["color"], "#ff4400");
+        assert_eq!(c00["label"], "Strobe");
+        assert!(c00.get("row_span").is_none());
+        assert!(c00.get("col_span").is_none());
+        assert!(c00.get("kind").is_none());
+
+        assert_eq!(grid[0][1], Value::Null);
+
+        let c02 = &grid[0][2];
+        assert_eq!(c02["id"], "PB1");
+        assert_eq!(c02["row_span"], 2);
+        assert!(c02.get("col_span").is_none());
+        assert_eq!(c02["kind"], "playbacks");
+
+        assert_eq!(grid[1][0], Value::Null);
+        assert_eq!(grid[1][1], Value::Null);
+        assert_eq!(grid[1][2], Value::Null);
+    }
+
+    #[test]
+    fn test_b065_init_payload_numeric_key_ordering() {
+        use crate::engine::events::{CueListSnapshot, LifecycleState};
+        use crate::engine::profile::OflProfile;
+        use crate::param::executor::{Executor, ExecutorType};
+        use crate::store::effect_store::SavedEffect;
+        use crate::store::group_store::Group;
+
+        let assert_key_order = |raw_json: &str, section: &str, expected_keys: &[&str]| {
+            let marker = format!("\"{}\":{{", section);
+            let start = raw_json
+                .find(&marker)
+                .unwrap_or_else(|| panic!("section '{}' not found in {}", section, raw_json))
+                + marker.len();
+            let rest = &raw_json[start..];
+            let mut prev_pos: Option<usize> = None;
+            for key in expected_keys {
+                let needle = format!("\"{}\":", key);
+                let pos = rest
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("key '{}' not found in section '{}'", key, section));
+                if let Some(prev) = prev_pos {
+                    assert!(
+                        pos > prev,
+                        "expected key '{}' after previous key in section '{}' ({})",
+                        key,
+                        section,
+                        &rest[..rest.len().min(200)]
+                    );
+                }
+                prev_pos = Some(pos);
+            }
+        };
+
+        let rgb = Arc::new(OflProfile::load("config/profiles/generic_rgb.json").unwrap());
+        let fixtures = HashMap::from([
+            ("10".into(), Arc::new(Fixture::new("Ten", 1, rgb.clone(), 0))),
+            ("2".into(), Arc::new(Fixture::new("Two", 4, rgb.clone(), 0))),
+            ("1".into(), Arc::new(Fixture::new("One", 7, rgb, 0))),
+        ]);
+
+        let show = Show::default();
+        for id in ["10", "2", "1"] {
+            show.groups.write().unwrap().groups.insert(
+                id.into(),
+                Group {
+                    name: format!("G{}", id),
+                    fixtures: vec!["1".into()],
+                },
+            );
+            show.cuelists.write().unwrap().lists.insert(
+                id.into(),
+                CueList {
+                    name: format!("L{}", id),
+                    priority: 50,
+                    release_on_advance: true,
+                    loop_list: true,
+                    ease_in: None,
+                    ease_out: None,
+                    override_times: false,
+                    cues: vec![],
+                },
+            );
+            show.effects.write().unwrap().effects.insert(
+                id.into(),
+                SavedEffect {
+                    name: format!("FX{}", id),
+                    raw: String::new(),
+                    spec: None,
+                },
+            );
+            show.playbacks.write().unwrap().playbacks.insert(
+                id.into(),
+                PlaybackConfig {
+                    name: format!("PB{}", id),
+                    cue_list: None,
+                    priority: 50,
+                    min: 0.0,
+                    max: 255.0,
+                    at_min: None,
+                    above_min: None,
+                    at_max: None,
+                    below_max: None,
+                },
+            );
+            show.executors.write().unwrap().executors.insert(
+                id.into(),
+                Executor {
+                    name: format!("X{}", id),
+                    exec_type: ExecutorType::Button,
+                    on_cmd: None,
+                    off_cmd: None,
+                    ease_in: None,
+                    ease_out: None,
+                    priority: 50,
+                },
+            );
+        }
+        for id in ["10.10", "10.2", "10.1", "10", "2", "1"] {
+            show.cues
+                .write()
+                .unwrap()
+                .cues
+                .insert(id.into(), Cue::new(id, vec![]));
+        }
+
+        let mut state = EngineSnapshot::default();
+        for id in ["10.10", "10.2", "10.1", "10", "2", "1"] {
+            state.cues.insert(id.into(), LifecycleState::Active);
+        }
+        for id in ["10", "2", "1"] {
+            state.cuelists.insert(
+                id.into(),
+                CueListSnapshot {
+                    state: LifecycleState::Active,
+                    step: Some(0),
+                    steps: BTreeMap::new(),
+                },
+            );
+        }
+
+        let payload = init_payload(&show, &fixtures, state, Vec::new());
+        let raw = serde_json::to_string(&payload).unwrap();
+
+        assert_key_order(&raw, "fixtures", &["1", "2", "10"]);
+        assert_key_order(&raw, "groups", &["1", "2", "10"]);
+        assert_key_order(&raw, "cues", &["1", "2", "10", "10.1", "10.2", "10.10"]);
+        assert_key_order(&raw, "cuelists", &["1", "2", "10"]);
+        assert_key_order(&raw, "effects", &["1", "2", "10"]);
+        assert_key_order(&raw, "playbacks", &["1", "2", "10"]);
+        assert_key_order(&raw, "executors", &["1", "2", "10"]);
+
+        let state_start = raw.find("\"state\":{").unwrap();
+        let state_json = &raw[state_start..];
+        assert_key_order(state_json, "cues", &["1", "2", "10", "10.1", "10.2", "10.10"]);
+        assert_key_order(state_json, "cuelists", &["1", "2", "10"]);
     }
 }

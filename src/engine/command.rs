@@ -397,7 +397,7 @@ impl Command {
                     format!("{}@{}", channels.format_cli(), spec.format_cli())
                 }
             },
-            Command::IncludeCue { cue } => format!("add {}", cue),
+            Command::IncludeCue { cue } => format!("add q{}", cue),
             Command::FxControl { target, control } => {
                 format!("{}@{}", target.format_cli(), control.format_cli())
             }
@@ -520,7 +520,7 @@ mod tests {
 
     fn parse_with_identity(input: &str) -> Vec<TimedCommand> {
         let mut state = ParserState::default();
-        let mut resolver = |p: &str, n: &str| format!("{}{}", p, n);
+        let mut resolver = |_p: &str, n: &str| n.to_string();
         parse_command(input, &mut state, &mut resolver)
             .unwrap_or_else(|e| panic!("parse_command failed for `{}`: {}", input, e))
             .unwrap_or_else(|| panic!("parse_command returned None for `{}`", input))
@@ -542,19 +542,19 @@ mod tests {
     #[test]
     fn test_b028_format_cli_round_trip() {
         // Levels
-        assert_round_trip("f1@50", "F1@50");
-        assert_round_trip("f1@full", "F1@255");
-        assert_round_trip("f1@50%", "F1@127.5");
+        assert_round_trip("f1@50", "f1@50");
+        assert_round_trip("f1@full", "f1@255");
+        assert_round_trip("f1@50%", "f1@127.5");
 
         // Compact fixture ranges & splits
-        assert_round_trip("f1..32@red", "F1..32@red");
-        assert_round_trip("f1..13,f15..100@50/3s", "F1..13,F15..100@50/3s");
-        assert_round_trip("f1,f2@Red", "F1,F2@Red");
+        assert_round_trip("f1..32@red", "f1..32@red");
+        assert_round_trip("f1..13,f15..100@50/3s", "f1..13,f15..100@50/3s");
+        assert_round_trip("f1,f2@Red", "f1,f2@Red");
 
         // Dot parameters & mixed targets (parser orders Fixtures before Groups)
-        assert_round_trip("f1..32.red@fx(tri,h=100%,t=1s,op=abs)", "F1..32.Red@fx(triangle,h=100%,t=1s,op=abs)");
-        assert_round_trip("f1.red.green@100", "F1.Red.Green@100");
-        assert_round_trip("g1,f5,f6,f7@Red", "F5..7,g1@Red");
+        assert_round_trip("f1..32.red@fx(tri,h=100%,t=1s,op=abs)", "f1..32.Red@fx(triangle,h=100%,t=1s,op=abs)");
+        assert_round_trip("f1.red.green@100", "f1.Red.Green@100");
+        assert_round_trip("g1,f5,f6,f7@Red", "f5..7,g1@Red");
 
         // Raw channels
         assert_round_trip("1,10,19@255", "1,10,19@255");
@@ -570,34 +570,49 @@ mod tests {
         assert_round_trip("1@100/0", "1@100/0s");
 
         // Effects: wave, rnd, rnd0, sine, step, add, sub, mul, width, ease_param, inline, nested
-        assert_round_trip("f1@fx(tri,h=100%,t=1s,op=abs)", "F1@fx(triangle,h=100%,t=1s,op=abs)");
-        assert_round_trip("f1@fx(rnd,10,200,2b)", "F1@fx(rnd,10,200,2b)");
-        assert_round_trip("f1@fx(rnd0,0,255,0.5b)", "F1@fx(rnd0,0,255,0.5b)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,sine)", "F1@fx(rnd,0,255,1s,sine)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,step)", "F1@fx(rnd,0,255,1s,step)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,add)", "F1@fx(rnd,0,255,1s,add)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,sub)", "F1@fx(rnd,0,255,1s,sub)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,mul)", "F1@fx(rnd,0,255,1s,mul)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,width=50)", "F1@fx(rnd,0,255,1s,width=50)");
-        assert_round_trip("f1@fx(rnd,0,255,1s,ease_param=min)", "F1@fx(rnd,0,255,1s,ease_param=min)");
-        assert_round_trip("f1@fx(rnd, 100/2s, sine, 1:2b)", "F1@fx(rnd,0,100/2s,0.5b,sine)");
-        assert_round_trip("f1@fx(bell, 100%/2s, 1:2b)", "F1@fx(bell,h=100%/2s,t=0.5b)");
+        assert_round_trip("f1@fx(tri,h=100%,t=1s,op=abs)", "f1@fx(triangle,h=100%,t=1s,op=abs)");
+        assert_round_trip("f1@fx(rnd,10,200,2b)", "f1@fx(rnd,10,200,2b)");
+        assert_round_trip("f1@fx(rnd0,0,255,0.5b)", "f1@fx(rnd0,0,255,0.5b)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,sine)", "f1@fx(rnd,0,255,1s,sine)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,step)", "f1@fx(rnd,0,255,1s,step)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,add)", "f1@fx(rnd,0,255,1s,add)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,sub)", "f1@fx(rnd,0,255,1s,sub)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,mul)", "f1@fx(rnd,0,255,1s,mul)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,width=50)", "f1@fx(rnd,0,255,1s,width=50)");
+        assert_round_trip("f1@fx(rnd,0,255,1s,ease_param=min)", "f1@fx(rnd,0,255,1s,ease_param=min)");
+        assert_round_trip("f1@fx(rnd, 100/2s, sine, 1:2b)", "f1@fx(rnd,0,100/2s,0.5b,sine)");
+        assert_round_trip("f1@fx(bell, 100%/2s, 1:2b)", "f1@fx(bell,h=100%/2s,t=0.5b)");
         assert_round_trip(
             "f1@fx(rnd,0,fx(rnd,50,255,4s),2b)",
-            "F1@fx(rnd,0,fx(rnd,50,255,4s),2b)",
+            "f1@fx(rnd,0,fx(rnd,50,255,4s),2b)",
         );
         assert_round_trip(
             "f1@fx(rnd,0,255,duration=fx(rnd,0.5,4,8s))",
-            "F1@fx(rnd,0,255,duration=fx(rnd,0.5,4,8s))",
+            "f1@fx(rnd,0,255,duration=fx(rnd,0.5,4,8s))",
         );
         assert_round_trip(
             "f1@fx(bell,h=100%,t=1s)/1s/2s/3s/4s",
-            "F1@fx(bell,h=100%,t=1s)/1s/2s/3s/4s",
+            "f1@fx(bell,h=100%,t=1s)/1s/2s/3s/4s",
         );
 
         // IncludeCue
         assert_round_trip("add q1", "add q1");
         assert_round_trip("add q1/2s", "add q1/2s");
         assert_round_trip("add q1/1s/2s/3s/4s", "add q1/1s/2s/3s/4s");
+
+        // Stepped ranges & GroupSelector step+offset
+        assert_round_trip("g1*2@red", "g1*2@red");
+        assert_round_trip("g1*2+1@blue", "g1*2+1@blue");
+        assert_round_trip("gAll*3.red@100", "gAll*3.Red@100");
+        assert_round_trip("f1..10*2@50", "f1,f3,f5,f7,f9@50");
+        assert_round_trip("f1..10*2+1@50", "f2,f4,f6,f8,f10@50");
+
+        // Group exclusions
+        assert_round_trip("g1-f2-f4@full", "g1-f2-f4@255");
+        assert_round_trip("g1-f2..4@full", "g1-f2..4@255");
+        assert_round_trip("g1*2-f3@red", "g1*2-f3@red");
+        assert_round_trip("g1*2+1-f2..4-g2@blue", "g1*2+1-f2..4-g2@blue");
+        assert_round_trip("gAll-f13..15-f201@50", "gAll-f13..15-f201@50");
+        assert_round_trip("g1-f2.red@100", "g1-f2.Red@100");
     }
 }

@@ -23,3 +23,10 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors"] }
 uuid = { version = "1.23.1", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3          # Maximum speed optimizations (default for release)
+lto = "fat"            # Whole-program optimization across all crates (use "thin" if compiles take too long)
+codegen-units = 1      # Lets LLVM optimize across the entire crate as a single unit
+panic = "abort"        # Removes stack-unwinding overhead and shrinks code size
+strip = "symbols"      # Strips debug symbols for a cleaner, smaller executable

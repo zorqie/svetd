@@ -93,7 +93,7 @@ impl SyncTarget {
             [head, n, act] if head.eq_ignore_ascii_case("PB") && !n.is_empty() => {
                 let action = PlaybackSyncAction::parse(act)?;
                 Some(SyncTarget::Playback {
-                    id: format!("PB{}", n),
+                    id: n.to_string(),
                     action,
                 })
             }

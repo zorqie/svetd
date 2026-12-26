@@ -1,9 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::engine::fixture::Fixture;
-use crate::engine::target::{ChannelList, Target};
+use crate::engine::target::{ChannelList, GroupExclusion, GroupSelector, Target};
 use crate::store::group_store::GroupStore;
+
+use super::{split_once_top_level, split_top_level_char, unquote_sigil_arg};
+
+fn parse_step_and_offset(s: &str) -> Result<(usize, usize), String> {
+    let (step_str, offset_str) = match s.split_once('+') {
+        Some((st, off)) => (st, Some(off)),
+        None => (s, None),
+    };
+    let step = step_str
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid step value: {}", s))?;
+    if step == 0 {
+        return Err("Step value must be at least 1".to_string());
+    }
+    let offset = match offset_str {
+        Some(off) => off
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid step offset: {}", s))?,
+        None => 0,
+    };
+    Ok((step, offset))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct FixtureCellMeta {
@@ -38,7 +60,16 @@ impl FixtureCellMeta {
             .map(String::as_str)
     }
 
-    pub fn expand_cell_range(&self, start_raw: &str, end_raw: &str) -> Option<Vec<String>> {
+    pub fn expand_cell_range(
+        &self,
+        start_raw: &str,
+        end_raw: &str,
+        step: usize,
+        offset: usize,
+    ) -> Option<Vec<String>> {
+        if step == 0 {
+            return None;
+        }
         let (prefix, start_num) = split_prefix_num(start_raw)?;
         let end_num = if !end_raw.is_empty() && end_raw.bytes().all(|b| b.is_ascii_digit()) {
             end_raw.parse::<u16>().ok()?
@@ -52,11 +83,17 @@ impl FixtureCellMeta {
         if start_num > end_num {
             return None;
         }
-        let mut keys = Vec::with_capacity((end_num - start_num + 1) as usize);
-        for n in start_num..=end_num {
+        // Validate upper endpoint exists even if stepping skips over it.
+        let end_candidate = format!("{}{}", prefix, end_num);
+        self.find_cell(&end_candidate)?;
+        let mut keys = Vec::new();
+        for n in (start_num..=end_num).skip(offset).step_by(step) {
             let candidate = format!("{}{}", prefix, n);
             let canonical = self.find_cell(&candidate)?;
             keys.push(canonical.to_string());
+        }
+        if keys.is_empty() {
+            return None;
         }
         Some(keys)
     }
@@ -130,10 +167,24 @@ pub(super) fn split_target(target: &Target) -> Result<(Option<ChannelList>, Opti
 fn split_single_dots(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut segs = Vec::new();
+    let mut in_quote: Option<u8> = None;
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'.' {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
             let prev_dot = i > 0 && bytes[i - 1] == b'.';
             let next_dot = i + 1 < bytes.len() && bytes[i + 1] == b'.';
             if !prev_dot && !next_dot {
@@ -196,15 +247,7 @@ fn find_fixture_ref<'a>(
     })
 }
 
-fn resolve_strict_group(group_store: &GroupStore, head: &str) -> Option<String> {
-    let id_str = &head[1..];
-    if let Some((id, _)) = group_store
-        .groups
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(head) || id.eq_ignore_ascii_case(id_str))
-    {
-        return Some(id.clone());
-    }
+fn resolve_strict_group(group_store: &GroupStore, id_str: &str) -> Option<String> {
     if let Some(id) = group_store.resolve_id_by_name(id_str) {
         return Some(id);
     }
@@ -263,35 +306,184 @@ fn target_has_param(
         Target::Fixtures(fxs) => fxs
             .iter()
             .any(|tok| fixture_token_has_param(tok, param_name, fixtures)),
-        Target::Groups(gs) => gs.iter().any(|g_name| {
-            if let Some(gs_arc) = groups {
-                if let Ok(store) = gs_arc.read() {
-                    if let Some((_, g)) = store.groups.iter().find(|(id, g)| {
-                        id.eq_ignore_ascii_case(g_name)
-                            || g.name.eq_ignore_ascii_case(g_name)
-                            || (g_name.to_lowercase().starts_with('g')
-                                && (id.eq_ignore_ascii_case(&g_name[1..])
-                                    || g.name.eq_ignore_ascii_case(&g_name[1..])))
-                    }) {
-                        return g
-                            .heads
-                            .iter()
-                            .any(|tok| fixture_token_has_param(tok, param_name, fixtures));
-                    }
-                }
-            }
-            if g_name.eq_ignore_ascii_case("gAll") || g_name.eq_ignore_ascii_case("all") {
-                return fixtures
-                    .keys()
-                    .any(|tok| fixture_token_has_param(tok, param_name, fixtures));
-            }
-            false
-        }),
+        Target::Groups(gs) => {
+            let guard = groups.and_then(|gs_arc| gs_arc.read().ok());
+            gs.iter().any(|sel| {
+                let selected = crate::engine::processor::resolve_group_selector_tokens(
+                    sel,
+                    guard.as_deref(),
+                    fixtures,
+                );
+                selected
+                    .iter()
+                    .any(|tok| fixture_token_has_param(tok, param_name, fixtures))
+            })
+        }
         Target::Mixed(items) => items
             .iter()
             .any(|item| target_has_param(item, param_name, fixtures, groups)),
         Target::WithParameters(inner, _) => target_has_param(inner, param_name, fixtures, groups),
         Target::Channels(_) | Target::Parameters(_) => false,
+    }
+}
+
+fn parse_fixture_segs<'a>(
+    segs: &[&'a str],
+    full_part: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    fixture_cells: &HashMap<String, FixtureCellMeta>,
+    strict_fixtures: Option<&HashMap<String, Arc<Fixture>>>,
+) -> Result<(Vec<String>, Vec<&'a str>), String> {
+    let head = segs[0].trim();
+    let raw_arg = &head[1..];
+    if raw_arg.is_empty() {
+        return Err(format!("Invalid fixture target: {}", head));
+    }
+    let (raw_id, step_opt) = match split_once_top_level(raw_arg, '*') {
+        Some((id_part, step_part)) => (id_part, Some(step_part)),
+        None => (raw_arg, None),
+    };
+    let (f_arg, quoted) = unquote_sigil_arg(raw_id)?;
+    let mut out = Vec::new();
+    let mut param_segs: Vec<&'a str> = segs[1..].to_vec();
+
+    if !quoted && f_arg.contains("..") {
+        let range: Vec<&str> = f_arg.split("..").collect();
+        if range.len() != 2 {
+            return Err(format!("Invalid fixture range: {}", head));
+        }
+        let start = range[0]
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid fixture range: {}", head))?;
+        let end = range[1]
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid fixture range: {}", head))?;
+        if start > end {
+            return Err(format!("Invalid fixture range: {}", head));
+        }
+        let (step, offset) = match step_opt {
+            Some(step_expr) => parse_step_and_offset(step_expr)?,
+            None => (1, 0),
+        };
+        let selected: Vec<u16> = (start..=end).skip(offset).step_by(step).collect();
+        if selected.is_empty() {
+            return Err(format!("Empty fixture range: {}", head));
+        }
+        if let Some(fxs) = strict_fixtures {
+            let mut matched = 0usize;
+            for i in selected {
+                let candidate = i.to_string();
+                if let Some(canonical) = find_fixture_key(fxs, &candidate) {
+                    out.push(canonical.to_string());
+                    matched += 1;
+                }
+            }
+            if matched == 0 {
+                return Err(format!("No patched fixtures in range: {}", head));
+            }
+        } else {
+            for i in selected {
+                out.push(i.to_string());
+            }
+        }
+    } else {
+        if step_opt.is_some() {
+            return Err(format!("Step '*' requires a fixture range: {}", head));
+        }
+        let candidate_id = if !quoted && f_arg.bytes().all(|b| b.is_ascii_digit()) {
+            f_arg
+                .parse::<u16>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| f_arg.to_string())
+        } else {
+            resolver("f", f_arg)
+        };
+
+        let fix_id = if let Some(fxs) = strict_fixtures {
+            find_fixture_key(fxs, &candidate_id)
+                .or_else(|| find_fixture_key(fxs, f_arg))
+                .or_else(|| {
+                    fxs.iter()
+                        .find(|(_, fix)| crate::store::id::matches_entity_name(&fix.name, f_arg))
+                        .map(|(k, _)| k.as_str())
+                })
+                .map(str::to_string)
+                .ok_or_else(|| format!("Unknown fixture: {}", head))?
+        } else {
+            candidate_id
+        };
+
+        if segs.len() >= 2 {
+            let meta_from_strict = strict_fixtures
+                .and_then(|fxs| find_fixture_ref(fxs, &fix_id))
+                .filter(|fix| !fix.cell_order.is_empty() || !fix.cell_groups.is_empty())
+                .map(|fix| FixtureCellMeta {
+                    cell_keys: fix.cell_order.clone(),
+                    cell_groups: fix.cell_groups.keys().cloned().collect(),
+                });
+            let meta_ref = find_fixture_cells(fixture_cells, &fix_id).or(meta_from_strict.as_ref());
+
+            if let Some(meta) = meta_ref {
+                let second = segs[1].trim();
+                if second.contains("..") {
+                    let (range_part, step_opt) = match second.split_once('*') {
+                        Some((r, s)) => (r, Some(s)),
+                        None => (second, None),
+                    };
+                    let parts: Vec<&str> = range_part.split("..").collect();
+                    if parts.len() != 2 {
+                        return Err(format!("Invalid cell range: {}", full_part));
+                    }
+                    let (step, offset) = match step_opt {
+                        Some(step_expr) => parse_step_and_offset(step_expr)?,
+                        None => (1, 0),
+                    };
+                    let keys = meta
+                        .expand_cell_range(parts[0], parts[1], step, offset)
+                        .ok_or_else(|| format!("Invalid cell range: {}", full_part))?;
+                    for ck in keys {
+                        out.push(format!("{}.{}", fix_id, ck));
+                    }
+                    param_segs = segs[2..].to_vec();
+                } else if let Some(ck) = meta.find_cell(second) {
+                    out.push(format!("{}.{}", fix_id, ck));
+                    param_segs = segs[2..].to_vec();
+                } else if let Some(cg) = meta.find_group(second) {
+                    out.push(format!("{}.{}", fix_id, cg));
+                    param_segs = segs[2..].to_vec();
+                } else {
+                    out.push(fix_id);
+                }
+            } else {
+                out.push(fix_id);
+            }
+        } else {
+            out.push(fix_id);
+        }
+    }
+
+    Ok((out, param_segs))
+}
+
+fn resolve_group_id_arg(
+    raw_g: &str,
+    head: &str,
+    resolver: &mut dyn FnMut(&str, &str) -> String,
+    strict_groups: Option<&Arc<RwLock<GroupStore>>>,
+) -> Result<String, String> {
+    let (id_str, _quoted) = unquote_sigil_arg(raw_g)?;
+    if let Some(gs_arc) = strict_groups {
+        let store = gs_arc
+            .read()
+            .map_err(|_| "Group store lock poisoned".to_string())?;
+        resolve_strict_group(&store, id_str).ok_or_else(|| format!("Unknown group: {}", head))
+    } else {
+        let res = resolver("g", id_str);
+        if res.eq_ignore_ascii_case("gall") || res.eq_ignore_ascii_case("all") {
+            Ok("gAll".to_string())
+        } else {
+            Ok(res)
+        }
     }
 }
 
@@ -315,187 +507,169 @@ pub(super) fn parse_target(
             }
         }
     } else if !target_str.is_empty() {
-        for part in target_str.split(',') {
+        for part in split_top_level_char(target_str, ',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
 
-            let segs = split_single_dots(part);
-            let head = segs[0].trim();
-            let lower = head.to_lowercase();
-            let mut param_segs: &[&str] = &segs[1..];
+            let part_first_lower = part.chars().next().map(|c| c.to_ascii_lowercase());
+            let mut param_segs: Vec<&str> = Vec::new();
 
-            if lower.starts_with('g') {
-                let id_str = &head[1..];
-                if id_str.is_empty() {
-                    return Err(format!("Invalid group target: {}", head));
+            if part_first_lower == Some('g') {
+                // Split on top-level '-' before '.' so quoted names and cell exclusions keep intact
+                let terms = split_top_level_char(part, '-');
+                let base_segs = split_single_dots(terms[0].trim());
+                if terms.len() > 1 && base_segs.len() > 1 {
+                    return Err(format!(
+                        "Parameters must appear at the end of a group expression: {}",
+                        part
+                    ));
                 }
-                let resolved = if let Some(gs_arc) = strict_groups {
-                    let store = gs_arc
-                        .read()
-                        .map_err(|_| "Group store lock poisoned".to_string())?;
-                    resolve_strict_group(&store, head)
-                        .ok_or_else(|| format!("Unknown group: {}", head))?
-                } else if id_str
-                    .chars()
-                    .next()
-                    .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
-                {
-                    let res = resolver("g", id_str);
-                    if res.eq_ignore_ascii_case("gall") {
-                        "gAll".to_string()
-                    } else {
-                        res
-                    }
-                } else {
-                    format!("g{}", id_str)
+                let base_head = base_segs[0].trim();
+                let raw_arg = &base_head[1..];
+                if raw_arg.is_empty() {
+                    return Err(format!("Invalid group target: {}", base_head));
+                }
+                let (raw_id, step_opt) = match split_once_top_level(raw_arg, '*') {
+                    Some((id_part, step_part)) => (id_part, Some(step_part)),
+                    None => (raw_arg, None),
                 };
-                groups.push(resolved);
-            } else if lower.starts_with('f') {
-                let f_part = &lower[1..];
-                if f_part.is_empty() {
-                    return Err(format!("Invalid fixture target: {}", head));
-                }
-                if f_part.contains("..") {
-                    let range: Vec<&str> = f_part.split("..").collect();
-                    if range.len() != 2 {
-                        return Err(format!("Invalid fixture range: {}", head));
-                    }
-                    let start = range[0]
-                        .parse::<u16>()
-                        .map_err(|_| format!("Invalid fixture range: {}", head))?;
-                    let end = range[1]
-                        .parse::<u16>()
-                        .map_err(|_| format!("Invalid fixture range: {}", head))?;
-                    if start > end {
-                        return Err(format!("Invalid fixture range: {}", head));
-                    }
-                    if let Some(fxs) = strict_fixtures {
-                        let mut matched = 0usize;
-                        for i in start..=end {
-                            let candidate = format!("F{}", i);
-                            if let Some(canonical) = find_fixture_key(fxs, &candidate) {
-                                fixtures.push(canonical.to_string());
-                                matched += 1;
-                            }
-                        }
-                        if matched == 0 {
-                            return Err(format!("No patched fixtures in range: {}", head));
-                        }
-                    } else {
-                        for i in start..=end {
-                            fixtures.push(format!("F{}", i));
-                        }
-                    }
+                let resolved = resolve_group_id_arg(raw_id, base_head, resolver, strict_groups)?;
+                let mut selector = if let Some(step_expr) = step_opt {
+                    let (step, offset) = parse_step_and_offset(step_expr)?;
+                    GroupSelector::with_step(resolved, step, offset)
                 } else {
-                    let candidate_id = if let Ok(num) = f_part.parse::<u16>() {
-                        format!("F{}", num)
-                    } else if f_part
-                        .chars()
-                        .next()
-                        .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
-                    {
-                        resolver("f", f_part)
-                    } else {
-                        format!("F{}", f_part)
-                    };
+                    GroupSelector::simple(resolved)
+                };
 
-                    let fix_id = if let Some(fxs) = strict_fixtures {
-                        find_fixture_key(fxs, &candidate_id)
-                            .or_else(|| find_fixture_key(fxs, head))
-                            .or_else(|| find_fixture_key(fxs, f_part))
-                            .map(str::to_string)
-                            .ok_or_else(|| format!("Unknown fixture: {}", head))?
-                    } else {
-                        candidate_id
-                    };
-
-                    if segs.len() >= 2 {
-                        let meta_from_strict = strict_fixtures
-                            .and_then(|fxs| find_fixture_ref(fxs, &fix_id))
-                            .filter(|fix| !fix.cell_order.is_empty() || !fix.cell_groups.is_empty())
-                            .map(|fix| FixtureCellMeta {
-                                cell_keys: fix.cell_order.clone(),
-                                cell_groups: fix.cell_groups.keys().cloned().collect(),
-                            });
-                        let meta_ref = find_fixture_cells(fixture_cells, &fix_id)
-                            .or(meta_from_strict.as_ref());
-
-                        if let Some(meta) = meta_ref {
-                            let second = segs[1].trim();
-                            if second.contains("..") {
-                                let parts: Vec<&str> = second.split("..").collect();
-                                if parts.len() != 2 {
-                                    return Err(format!("Invalid cell range: {}", part));
-                                }
-                                let keys = meta
-                                    .expand_cell_range(parts[0], parts[1])
-                                    .ok_or_else(|| format!("Invalid cell range: {}", part))?;
-                                for ck in keys {
-                                    fixtures.push(format!("{}.{}", fix_id, ck));
-                                }
-                                param_segs = &segs[2..];
-                            } else if let Some(ck) = meta.find_cell(second) {
-                                fixtures.push(format!("{}.{}", fix_id, ck));
-                                param_segs = &segs[2..];
-                            } else if let Some(cg) = meta.find_group(second) {
-                                fixtures.push(format!("{}.{}", fix_id, cg));
-                                param_segs = &segs[2..];
-                            } else {
-                                fixtures.push(fix_id);
-                            }
-                        } else {
-                            fixtures.push(fix_id);
+                if terms.len() == 1 {
+                    param_segs.extend_from_slice(&base_segs[1..]);
+                } else {
+                    let mut seen_ex: HashSet<GroupExclusion> = HashSet::new();
+                    for (idx, ex_raw) in terms[1..].iter().enumerate() {
+                        let is_last = idx + 1 == terms.len() - 1;
+                        let ex_raw = ex_raw.trim();
+                        if ex_raw.is_empty() {
+                            return Err(format!("Empty group exclusion in: {}", part));
                         }
-                    } else {
-                        fixtures.push(fix_id);
+                        let ex_segs = split_single_dots(ex_raw);
+                        let ex_head = ex_segs[0].trim();
+                        let ex_first = ex_head.chars().next().map(|c| c.to_ascii_lowercase());
+                        match ex_first {
+                            Some('f') => {
+                                let (ex_fixtures, leftover) = parse_fixture_segs(
+                                    &ex_segs,
+                                    ex_raw,
+                                    resolver,
+                                    fixture_cells,
+                                    strict_fixtures,
+                                )?;
+                                if !is_last && !leftover.is_empty() {
+                                    return Err(format!(
+                                        "Parameters must appear at the end of a group expression: {}",
+                                        part
+                                    ));
+                                }
+                                if is_last {
+                                    param_segs.extend(leftover);
+                                }
+                                for fx in ex_fixtures {
+                                    let norm = GroupExclusion::Fixture(fx.to_lowercase());
+                                    if seen_ex.insert(norm) {
+                                        selector.exclude.push(GroupExclusion::Fixture(fx));
+                                    }
+                                }
+                            }
+                            Some('g') => {
+                                if !is_last && ex_segs.len() > 1 {
+                                    return Err(format!(
+                                        "Parameters must appear at the end of a group expression: {}",
+                                        part
+                                    ));
+                                }
+                                if is_last {
+                                    param_segs.extend_from_slice(&ex_segs[1..]);
+                                }
+                                let raw_g = &ex_head[1..];
+                                if raw_g.is_empty() {
+                                    return Err(format!("Invalid group exclusion: {}", ex_head));
+                                }
+                                if split_once_top_level(raw_g, '*').is_some() {
+                                    return Err(format!(
+                                        "Step '*' is not supported on group exclusions: {}",
+                                        ex_head
+                                    ));
+                                }
+                                let resolved_g =
+                                    resolve_group_id_arg(raw_g, ex_head, resolver, strict_groups)?;
+                                let norm = GroupExclusion::Group(resolved_g.to_lowercase());
+                                if seen_ex.insert(norm) {
+                                    selector.exclude.push(GroupExclusion::Group(resolved_g));
+                                }
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "Invalid group exclusion (expected f<...> or g<...>): {}",
+                                    ex_raw
+                                ));
+                            }
+                        }
                     }
                 }
-            } else if lower.chars().next().map_or(false, |c| c.is_ascii_digit()) {
-                if lower.contains("..") {
-                    let range_and_step: Vec<&str> = lower.split('*').collect();
-                    if range_and_step.len() > 2 {
-                        return Err(format!("Invalid channel range: {}", head));
-                    }
-                    let range: Vec<&str> = range_and_step[0].split("..").collect();
-                    if range.len() != 2 {
-                        return Err(format!("Invalid channel range: {}", head));
-                    }
-                    let step = if range_and_step.len() == 2 {
-                        let s = range_and_step[1]
-                            .parse::<usize>()
-                            .map_err(|_| format!("Invalid channel range: {}", head))?;
-                        if s == 0 {
+                groups.push(selector);
+            } else {
+                let segs = split_single_dots(part);
+                let head = segs[0].trim();
+                let first_lower = head.chars().next().map(|c| c.to_ascii_lowercase());
+
+                if first_lower == Some('f') {
+                    let (parsed_fxs, leftover) =
+                        parse_fixture_segs(&segs, part, resolver, fixture_cells, strict_fixtures)?;
+                    fixtures.extend(parsed_fxs);
+                    param_segs.extend(leftover);
+                } else if first_lower.is_some_and(|c| c.is_ascii_digit()) {
+                    param_segs.extend_from_slice(&segs[1..]);
+                    let lower = head.to_ascii_lowercase();
+                    if lower.contains("..") {
+                        let (range_part, step_opt) = match lower.split_once('*') {
+                            Some((r, s)) => (r, Some(s)),
+                            None => (lower.as_str(), None),
+                        };
+                        let range: Vec<&str> = range_part.split("..").collect();
+                        if range.len() != 2 {
                             return Err(format!("Invalid channel range: {}", head));
                         }
-                        s
+                        let (step, offset) = match step_opt {
+                            Some(step_expr) => parse_step_and_offset(step_expr)?,
+                            None => (1, 0),
+                        };
+                        let start = range[0]
+                            .parse::<u16>()
+                            .map_err(|_| format!("Invalid channel range: {}", head))?;
+                        let end = range[1]
+                            .parse::<u16>()
+                            .map_err(|_| format!("Invalid channel range: {}", head))?;
+                        if start == 0 || end > 512 || start > end {
+                            return Err(format!("Invalid channel range: {}", head));
+                        }
+                        let selected: Vec<u16> = (start..=end).skip(offset).step_by(step).collect();
+                        if selected.is_empty() {
+                            return Err(format!("Empty channel range: {}", head));
+                        }
+                        channels.extend(selected);
                     } else {
-                        1
-                    };
-                    let start = range[0]
-                        .parse::<u16>()
-                        .map_err(|_| format!("Invalid channel range: {}", head))?;
-                    let end = range[1]
-                        .parse::<u16>()
-                        .map_err(|_| format!("Invalid channel range: {}", head))?;
-                    if start == 0 || end > 512 || start > end {
-                        return Err(format!("Invalid channel range: {}", head));
-                    }
-                    for ch in (start..=end).step_by(step) {
+                        let ch = lower
+                            .parse::<u16>()
+                            .map_err(|_| format!("Invalid channel: {}", head))?;
+                        if ch == 0 || ch > 512 {
+                            return Err(format!("Invalid channel: {}", head));
+                        }
                         channels.push(ch);
                     }
                 } else {
-                    let ch = lower
-                        .parse::<u16>()
-                        .map_err(|_| format!("Invalid channel: {}", head))?;
-                    if ch == 0 || ch > 512 {
-                        return Err(format!("Invalid channel: {}", head));
-                    }
-                    channels.push(ch);
+                    return Err(format!("Invalid target: {}", part));
                 }
-            } else {
-                return Err(format!("Invalid target: {}", part));
             }
 
             for seg in param_segs {

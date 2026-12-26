@@ -29,16 +29,3 @@ pub struct Executor {
 fn default_priority() -> u8 {
     50
 }
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExecutorPage {
-    pub grid: Vec<Vec<Executor>>,
-    pub grid_cols: usize,
-    pub grid_rows: usize,  
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExecutorPages {
-    pub pages: Vec<ExecutorPage>,
-    pub active_page: usize,
-}

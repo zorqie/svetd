@@ -1,54 +1,58 @@
 {
   "playbacks": {
-    "PB1": {
+    "1": {
       "name": "PB1",
-      "cue_list": "s1",
+      "cue_list": "1",
       "priority": 50,
       "min": 0.0,
       "max": 255.0,
       "above_min": "Go",
       "at_min": "Stop"
     },
-    "PB2": {
+    "2": {
       "name": "PB2",
-      "cue_list": "s2",
+      "cue_list": "2",
       "priority": 50,
       "min": 0.0,
       "max": 255.0,
       "above_min": "Go",
       "at_min": "Stop"
     },
-    "PB3": {
+    "3": {
       "name": "PB3",
       "priority": 50,
       "min": 60.0,
       "max": 180.0
     },
-    "PB4": {
+    "4": {
       "name": "PB4",
-      "priority": 50,
+      "cue_list": "4",
+      "priority": 60,
       "min": 0.0,
       "max": 255.0
     },
-    "PB5": {
+    "5": {
       "name": "PB5",
-      "priority": 50,
+      "cue_list": "5",
+      "priority": 55,
+      "above_min": "Go",
+      "at_min": "Stop",
       "min": 0.0,
       "max": 255.0
     },
-    "PB6": {
+    "6": {
       "name": "PB6",
       "priority": 50,
       "min": 0.0,
       "max": 255.0
     },
-    "PB7": {
+    "7": {
       "name": "PB7",
       "priority": 50,
       "min": 0.0,
       "max": 255.0
     },
-    "PB8": {
+    "8": {
       "name": "PB8",
       "priority": 50,
       "min": 0.0,

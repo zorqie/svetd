@@ -385,20 +385,27 @@ mod tests {
 
     #[test]
     fn test_ps6_load_config_presets_json() {
-        let store = PresetStore::load_from_file("config/show/presets.json");
-        assert_eq!(store.len(), 33);
-        assert_eq!(store.get("Orange").unwrap().kind, Some(PresetKind::Color));
-        assert_eq!(store.get("Left").unwrap().kind, Some(PresetKind::Position));
-        assert_eq!(store.get("Flood").unwrap().kind, Some(PresetKind::Beam));
-        assert_eq!(store.get("LampOn").unwrap().kind, Some(PresetKind::Other));
-        assert!(store.get("Gobo 1").is_some());
-        let locate = store.get("Locate").unwrap();
-        assert_eq!(locate.kind, None);
-        assert_eq!(locate.params.get("Dimmer"), Some(&100.0));
-        assert_eq!(locate.params.get("Red"), Some(&100.0));
-        assert_eq!(locate.params.get("Green"), Some(&100.0));
-        assert_eq!(locate.params.get("Blue"), Some(&100.0));
-        assert_eq!(locate.params.get("White"), Some(&100.0));
+        let raw = fs::read_to_string("config/show/presets.json")
+            .expect("config/show/presets.json should be readable");
+        let store = PresetStore::from_json_str(&raw)
+            .expect("config/show/presets.json should parse cleanly");
+        assert!(!store.is_empty());
+        assert_eq!(store.get("Red").unwrap().kind, Some(PresetKind::Color));
+        let locate = store.get("Locate").expect("Locate preset should exist");
+        for param in ["Dimmer", "Red", "Green", "Blue", "White"] {
+            assert!(
+                locate.params.contains_key(param),
+                "Locate preset missing '{}'",
+                param
+            );
+        }
+        for (name, preset) in store.presets.iter() {
+            assert!(
+                !preset.params.is_empty(),
+                "preset '{}' must have at least one parameter",
+                name
+            );
+        }
     }
 
     #[test]

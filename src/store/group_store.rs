@@ -5,7 +5,7 @@ use std::fs;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Group {
     pub name: String,
-    pub heads: Vec<String>,
+    pub fixtures: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -34,9 +34,12 @@ impl GroupStore {
         }
     }
 
-    pub fn resolve_id_by_name(&self, name: &str) -> Option<String> {
+    pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
+        if self.groups.contains_key(query) {
+            return Some(query.to_string());
+        }
         for (id, g) in &self.groups {
-            if g.name.eq_ignore_ascii_case(name) || g.name.replace(" ", "_").eq_ignore_ascii_case(name) {
+            if crate::store::id::matches_entity_name(&g.name, query) {
                 return Some(id.clone());
             }
         }

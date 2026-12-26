@@ -1,19 +1,19 @@
 {
   "levels": {
-    "ch1.lvl.1": { "kind": "playback", "id": "PB1" },
-    "ch2.lvl.1": { "kind": "playback", "id": "PB2" },
-    "ch3.lvl.1": { "kind": "playback", "id": "PB3" },
-    "ch4.lvl.1": { "kind": "playback", "id": "PB4" },
-    "ch5.lvl.1": { "kind": "playback", "id": "PB5" },
-    "ch6.lvl.1": { "kind": "playback", "id": "PB6" },
-    "ch7.lvl.1": { "kind": "playback", "id": "PB7" },
-    "ch8.lvl.1": { "kind": "playback", "id": "PB8" },
+    "ch1.lvl.1": { "kind": "playback", "id": "1" },
+    "ch2.lvl.1": { "kind": "playback", "id": "2" },
+    "ch3.lvl.1": { "kind": "playback", "id": "3" },
+    "ch4.lvl.1": { "kind": "playback", "id": "4" },
+    "ch5.lvl.1": { "kind": "playback", "id": "5" },
+    "ch6.lvl.1": { "kind": "playback", "id": "6" },
+    "ch7.lvl.1": { "kind": "playback", "id": "7" },
+    "ch8.lvl.1": { "kind": "playback", "id": "8" },
     "ch1.lvl.3": { "kind": "param", "target": "global.tempo", "min": 70.0, "max": 180.0 }
   },
   "buttons": {
-    "ch3.btn.1": { "kind": "executor", "id": "x1" },
-    "ch3.btn.2": { "kind": "executor", "id": "x2" },
-    "ch3.btn.3": { "kind": "playback", "id": "PB1", "action": "flash" },
-    "ch3.btn.4": { "kind": "playback", "id": "PB1", "action": "next" }
+    "ch3.btn.1": { "kind": "executor", "id": "1" },
+    "ch3.btn.2": { "kind": "executor", "id": "2" },
+    "ch3.btn.3": { "kind": "playback", "id": "1", "action": "flash" },
+    "ch3.btn.4": { "kind": "playback", "id": "1", "action": "next" }
   }
 }

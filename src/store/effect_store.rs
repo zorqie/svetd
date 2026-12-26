@@ -80,4 +80,16 @@ impl EffectStore {
         }
         specs
     }
+
+    pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
+        if self.effects.contains_key(query) {
+            return Some(query.to_string());
+        }
+        for (id, fx) in &self.effects {
+            if crate::store::id::matches_entity_name(&fx.name, query) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
 }

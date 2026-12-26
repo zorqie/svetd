@@ -1,10 +1,10 @@
 {
   "effects": {
-    "fx3": {
+    "3": {
       "name": "Cycle slow",
       "raw": "fx(bell,h=80%,t=8b,op=abs)"
     },
-    "fx1": {
+    "1": {
       "name": "Random",
       "raw": "fx(rnd,0,250,1:2b,sine,absolute)",
       "params": {
@@ -19,7 +19,7 @@
         }
       }
     },
-    "fx2": {
+    "2": {
       "name": "Random Down",
       "raw": "fx(rnd0,0,100,4b,linear,add)",
       "params": {

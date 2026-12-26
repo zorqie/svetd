@@ -82,7 +82,9 @@ pub struct CueListSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct EngineSnapshot {
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
     pub cues: BTreeMap<String, LifecycleState>,
+    #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
     pub cuelists: BTreeMap<String, CueListSnapshot>,
     pub pgm: ProgrammerSnapshot,
 }

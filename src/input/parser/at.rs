@@ -6,10 +6,10 @@ use crate::engine::target::Target;
 use crate::settings::TimeUnit;
 use crate::store::cue_store::Cue;
 
-use super::ParserState;
 use super::fx::{is_fx_call, normalize_fx_call, parse_fx_expr, ParsedFx};
 use super::target::{parse_target, split_target};
 use super::timing::{parse_activation_timing_slots_with_unit, split_top_level_slashes};
+use super::{ParserState, split_once_top_level, unquote_sigil_arg};
 
 pub(super) fn parse_cli_at_or_select(
     line: &str,
@@ -56,7 +56,7 @@ fn normalize_raw_command_line(
     last_target: Option<&Target>,
 ) -> String {
     let trimmed = line_to_parse.trim();
-    let Some((target_part, action_part)) = trimmed.split_once('@') else {
+    let Some((target_part, action_part)) = split_once_top_level(trimmed, '@') else {
         return trimmed.to_string();
     };
     let tp = target_part.trim();
@@ -113,7 +113,8 @@ fn parse_command_inner(
         let rest = line[4..].trim_end_matches('?').trim();
         let slash_parts = split_top_level_slashes(rest);
         let cue_arg = slash_parts[0].trim();
-        let cue_id = resolver("q", &cue_arg[1..]);
+        let (q_arg, _) = unquote_sigil_arg(&cue_arg[1..])?;
+        let cue_id = resolver("q", q_arg);
         let timing = parse_activation_timing_slots_with_unit(&slash_parts[1..], default_unit)?;
         return Ok(Some(vec![TimedCommand::new(
             Command::IncludeCue { cue: cue_id },
@@ -121,8 +122,10 @@ fn parse_command_inner(
         )]));
     }
 
-    let parts: Vec<&str> = line.splitn(2, '@').collect();
-    let target_str = parts[0].trim();
+    let (target_str, action_opt) = match split_once_top_level(line, '@') {
+        Some((t, a)) => (t.trim(), Some(a.trim())),
+        None => (line.trim(), None),
+    };
 
     let target = if target_str.is_empty() {
         state
@@ -159,11 +162,9 @@ fn parse_command_inner(
         t
     };
 
-    if parts.len() < 2 {
+    let Some(action_str) = action_opt else {
         return Ok(Some(vec![]));
-    }
-
-    let action_str = parts[1].trim();
+    };
     if action_str.is_empty() {
         return Ok(Some(vec![]));
     }
@@ -179,40 +180,66 @@ fn parse_command_inner(
         FxControl(FxControl),
     }
 
-    let (parsed_val, timing) = if is_fx_call(val_raw) {
-        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
+    let parse_level = |raw: &str| -> Option<f32> {
+        let mut val_str = raw.strip_suffix('!').unwrap_or(raw);
+        let mut multiplier = 1.0;
+        if let Some(stripped) = val_str.strip_suffix('%') {
+            val_str = stripped;
+            multiplier = 2.55;
+        }
+        if val_str.eq_ignore_ascii_case("full") {
+            Some(255.0)
+        } else {
+            val_str.parse::<f32>().ok().map(|num| num * multiplier)
+        }
+    };
+
+    let parse_preset = |raw: &str| -> ParsedVal {
+        let val_str = raw.strip_suffix('!').unwrap_or(raw);
+        ParsedVal::Preset(val_str.to_string())
+    };
+
+    let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
+    let parsed_val = if is_fx_call(val_raw) {
         match parse_fx_expr(val_raw, default_unit)
             .ok_or_else(|| "Invalid fx() specification".to_string())?
         {
-            ParsedFx::Spec(spec) => (ParsedVal::Effect(spec), timing),
-            ParsedFx::Control(ctrl) => (ParsedVal::FxControl(ctrl), timing),
+            ParsedFx::Spec(spec) => ParsedVal::Effect(spec),
+            ParsedFx::Control(ctrl) => ParsedVal::FxControl(ctrl),
+        }
+    } else if let Some(level) = parse_level(val_raw) {
+        ParsedVal::Level(level)
+    } else if val_raw.len() > 2
+        && val_raw.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("fx"))
+    {
+        let raw_arg = &val_raw[2..];
+        let is_quoted_attempt = raw_arg.starts_with('\'') || raw_arg.starts_with('"');
+        match unquote_sigil_arg(raw_arg) {
+            Ok((fx_query, quoted)) => {
+                let resolved_id = resolver("fx", fx_query);
+                if let Some(saved_spec) = state.saved_effects.get(&resolved_id) {
+                    ParsedVal::Effect(saved_spec.clone())
+                } else if quoted {
+                    return Err(format!("Unknown saved effect: {}", fx_query));
+                } else if let Some(saved_spec) = state.saved_effects.get(val_raw) {
+                    ParsedVal::Effect(saved_spec.clone())
+                } else {
+                    parse_preset(val_raw)
+                }
+            }
+            Err(e) if is_quoted_attempt => return Err(e),
+            Err(_) => {
+                if let Some(saved_spec) = state.saved_effects.get(val_raw) {
+                    ParsedVal::Effect(saved_spec.clone())
+                } else {
+                    parse_preset(val_raw)
+                }
+            }
         }
     } else if let Some(saved_spec) = state.saved_effects.get(val_raw) {
-        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
-        (ParsedVal::Effect(saved_spec.clone()), timing)
+        ParsedVal::Effect(saved_spec.clone())
     } else {
-        let timing = parse_activation_timing_slots_with_unit(timing_slots, default_unit)?;
-
-        let mut val_str = if val_raw.ends_with('!') {
-            &val_raw[..val_raw.len() - 1]
-        } else {
-            val_raw
-        };
-
-        let mut multiplier = 1.0;
-        if val_str.ends_with('%') {
-            val_str = &val_str[..val_str.len() - 1];
-            multiplier = 2.55;
-        }
-
-        let pv = if val_str.eq_ignore_ascii_case("full") {
-            ParsedVal::Level(255.0)
-        } else if let Ok(num) = val_str.parse::<f32>() {
-            ParsedVal::Level(num * multiplier)
-        } else {
-            ParsedVal::Preset(val_str.to_string())
-        };
-        (pv, timing)
+        parse_preset(val_raw)
     };
 
     if let ParsedVal::FxControl(control) = parsed_val {

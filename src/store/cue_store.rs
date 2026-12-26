@@ -93,10 +93,17 @@ impl Cue {
             self.parsed_commands.clear();
             let mut state = ParserState::default();
             state.saved_effects = context.saved_effects.clone();
+            state.effect_store = context.effect_store.clone();
             state.default_time_unit = context.default_time_unit;
             state.fixture_cells = context.fixture_cells.clone();
             for raw in &self.commands {
-                let mut dummy_resolver = |p: &str, n: &str| format!("{}{}", p, n);
+                let mut dummy_resolver = |p: &str, n: &str| {
+                    if p == "g" && n.eq_ignore_ascii_case("all") {
+                        "gAll".to_string()
+                    } else {
+                        n.to_string()
+                    }
+                };
                 match parse_command(raw, &mut state, &mut dummy_resolver) {
                     Ok(Some(cmds)) => self.parsed_commands.extend(cmds),
                     Ok(None) => {}
@@ -163,21 +170,72 @@ impl CueStore {
         }
     }
 
-    pub fn resolve_id_by_name(&self, name: &str) -> Option<String> {
-        if self.cues.contains_key(name) {
-            return Some(name.to_string());
+    pub fn next_id(&self) -> String {
+        crate::store::id::next_numeric_id(self.cues.keys().map(String::as_str))
+    }
+
+    pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
+        if self.cues.contains_key(query) {
+            return Some(query.to_string());
         }
-        let lower = name.to_lowercase();
+        let lower = query.to_lowercase();
         if self.cues.contains_key(&lower) {
             return Some(lower);
         }
         for (id, q) in &self.cues {
-            if q.name.eq_ignore_ascii_case(name)
-                || q.name.replace(' ', "_").eq_ignore_ascii_case(name)
-            {
+            if crate::store::id::matches_entity_name(&q.name, query) {
                 return Some(id.clone());
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_b063_store_resolve_id_by_name_and_next_id() {
+        use crate::engine::patch::PatchStore;
+        use crate::settings::TimeUnit;
+        use crate::store::cue_list_store::CueListStore;
+        use crate::store::effect_store::EffectStore;
+        use crate::store::executor_store::ExecutorStore;
+        use crate::store::group_store::GroupStore;
+
+        let patch = PatchStore::load_from_file("config/show/patch.json").unwrap();
+        assert_eq!(patch.resolve_id_by_name("1"), Some("1".into()));
+        assert_eq!(patch.resolve_id_by_name("Par_1"), Some("1".into()));
+        assert_eq!(patch.resolve_id_by_name("Pix Bar"), Some("301".into()));
+        assert_eq!(patch.resolve_id_by_name("missing"), None);
+
+        let groups = GroupStore::load_from_file("config/show/groups.json").unwrap();
+        assert_eq!(groups.resolve_id_by_name("1"), Some("1".into()));
+        assert_eq!(groups.resolve_id_by_name("top"), Some("1".into()));
+        assert_eq!(groups.resolve_id_by_name("Movers"), Some("5".into()));
+
+        let effects = EffectStore::load_from_file("config/show/effects.json", TimeUnit::Seconds);
+        assert_eq!(effects.resolve_id_by_name("3"), Some("3".into()));
+        assert_eq!(effects.resolve_id_by_name("Cycle_slow"), Some("3".into()));
+
+        let cuelists = CueListStore::load_from_file("config/show/cuelists.json").unwrap();
+        assert_eq!(cuelists.resolve_id_by_name("2"), Some("2".into()));
+        assert_eq!(
+            cuelists.resolve_id_by_name("Simple red-green"),
+            Some("2".into())
+        );
+
+        let execs = ExecutorStore::load_from_file("config/show/executors.json");
+        assert_eq!(execs.resolve_id_by_name("1"), Some("1".into()));
+        assert_eq!(execs.resolve_id_by_name("Exec_TEST"), Some("1".into()));
+
+        let mut cues = CueStore::new();
+        assert_eq!(cues.next_id(), "1");
+        cues.cues.insert("1".into(), Cue::new("Intro", vec![]));
+        cues.cues.insert("10.5".into(), Cue::new("Halfway Look", vec![]));
+        assert_eq!(cues.next_id(), "11");
+        assert_eq!(cues.resolve_id_by_name("10.5"), Some("10.5".into()));
+        assert_eq!(cues.resolve_id_by_name("Halfway_Look"), Some("10.5".into()));
     }
 }

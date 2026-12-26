@@ -40,6 +40,7 @@ fn handle_packet(packet: OscPacket, input_tx: &tokio::sync::mpsc::UnboundedSende
     match packet {
         OscPacket::Message(msg) => {
             let addr: Vec<&str> = msg.addr.split("/").collect();
+            debug!("Got OSC: {:?}", msg);
             if addr.len() > 1 && addr[1] == "LS" {
                 match (addr.len(), addr[2]) {
                     (3, "DBO") => {
@@ -57,7 +58,7 @@ fn handle_packet(packet: OscPacket, input_tx: &tokio::sync::mpsc::UnboundedSende
                         };
                         let _ = input_tx.send(InputCommand::SetLevel {
                             target: addr[3].to_string(),
-                            value: level,
+                            value: level / 255.0,
                             source: InputTriggerSource::Osc,
                         });
                     }
@@ -65,12 +66,13 @@ fn handle_packet(packet: OscPacket, input_tx: &tokio::sync::mpsc::UnboundedSende
                         let OscType::Float(level) = msg.args[0] else { return; };
                         let _ = input_tx.send(InputCommand::SetLevel {
                             target: format!("{}{}", addr[3], addr[4]),
-                            value: level,
+                            value: level / 255.0, // LS sends 0..255.0 but we use 0..1.0 internallly
                             source: InputTriggerSource::Osc,
                         });
                     }
-                    (5, "Flash") => {
+                    (5, button) => {
                         let OscType::Float(on) = msg.args[0] else { return; };
+                        debug!("{}--flash-----{}{}", button, addr[3], addr[4]);
                         let _ = input_tx.send(InputCommand::SetButton {
                             target: format!("{}{}", addr[3], addr[4]),
                             pressed: on == 1.0,

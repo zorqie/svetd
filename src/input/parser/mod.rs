@@ -13,7 +13,9 @@ use crate::engine::command::SystemCommand;
 use crate::engine::fixture::Fixture;
 use crate::engine::fx::EffectSpec;
 use crate::engine::target::Target;
+use crate::store::cue_list_store::CueListStore;
 use crate::store::cue_store::CueStore;
+use crate::store::effect_store::EffectStore;
 use crate::store::group_store::GroupStore;
 
 pub use at::parse_command;
@@ -25,6 +27,8 @@ pub struct ParserState {
     pub saved_effects: HashMap<String, EffectSpec>,
     pub cue_store: Option<Arc<RwLock<CueStore>>>,
     pub group_store: Option<Arc<RwLock<GroupStore>>>,
+    pub cuelist_store: Option<Arc<RwLock<CueListStore>>>,
+    pub effect_store: Option<Arc<RwLock<EffectStore>>>,
     pub default_time_unit: crate::settings::TimeUnit,
     pub fixture_cells: HashMap<String, FixtureCellMeta>,
     pub fixtures: Option<Arc<HashMap<String, Arc<Fixture>>>>,
@@ -49,6 +53,84 @@ impl ParserState {
 
 pub type SharedParserState = Arc<Mutex<ParserState>>;
 
+pub(super) fn split_top_level_char(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            c if c == sep => {
+                parts.push(&s[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+pub(super) fn split_once_top_level(s: &str, sep: char) -> Option<(&str, &str)> {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            c if c == sep => return Some((&s[..idx], &s[idx + c.len_utf8()..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip matching surrounding quotes (`'...'` or `"..."`) from the argument right after a sigil,
+/// or validate an unquoted sigil argument (no whitespace, stray quotes, or CLI delimiters).
+/// Returns `(arg, was_quoted)`.
+pub(super) fn unquote_sigil_arg(raw: &str) -> Result<(&str, bool), String> {
+    if raw.is_empty() {
+        return Err("Missing identifier after sigil".to_string());
+    }
+    if let Some(q) = raw.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        let rest = &raw[q.len_utf8()..];
+        let Some(end_idx) = rest.find(q) else {
+            return Err("Unclosed quote in identifier".to_string());
+        };
+        if end_idx + q.len_utf8() != rest.len() {
+            return Err(format!("Unexpected trailing characters after quote: {}", raw));
+        }
+        let inner = &rest[..end_idx];
+        if inner.is_empty() {
+            return Err("Quoted identifier cannot be empty".to_string());
+        }
+        return Ok((inner, true));
+    }
+    if raw.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '@' | ',' | '-' | '+' | '/' | '*' | '?' | '='
+            )
+    }) {
+        return Err(format!(
+            "Invalid unquoted identifier '{}' (use quotes for spaces or special characters)",
+            raw
+        ));
+    }
+    Ok((raw, false))
+}
+
 pub fn parse_command_line(
     line: &str,
     state: &SharedParserState,
@@ -69,22 +151,52 @@ pub(crate) fn parse_command_line_with_state(
     line: &str,
     state: &mut ParserState,
 ) -> Result<Option<Vec<SystemCommand>>, String> {
+    let fixtures = state.fixtures.clone();
     let cue_store = state.cue_store.clone();
     let group_store = state.group_store.clone();
+    let cuelist_store = state.cuelist_store.clone();
+    let effect_store = state.effect_store.clone();
     let default_unit = state.default_time_unit;
     let mut resolver = move |prefix: &str, name: &str| -> String {
         match prefix {
+            "f" => fixtures
+                .as_ref()
+                .and_then(|fxs| {
+                    if fxs.contains_key(name) {
+                        return Some(name.to_string());
+                    }
+                    fxs.iter()
+                        .find(|(_, fix)| crate::store::id::matches_entity_name(&fix.name, name))
+                        .map(|(id, _)| id.clone())
+                })
+                .unwrap_or_else(|| name.to_string()),
             "g" => group_store
                 .as_ref()
                 .and_then(|store_arc| store_arc.read().ok())
                 .and_then(|store| store.resolve_id_by_name(name))
-                .unwrap_or_else(|| format!("{}{}", prefix, name)),
+                .unwrap_or_else(|| {
+                    if name.eq_ignore_ascii_case("all") {
+                        "gAll".to_string()
+                    } else {
+                        name.to_string()
+                    }
+                }),
             "q" => cue_store
                 .as_ref()
                 .and_then(|store_arc| store_arc.read().ok())
                 .and_then(|store| store.resolve_id_by_name(name))
-                .unwrap_or_else(|| format!("{}{}", prefix, name)),
-            _ => format!("{}{}", prefix, name),
+                .unwrap_or_else(|| name.to_string()),
+            "s" => cuelist_store
+                .as_ref()
+                .and_then(|store_arc| store_arc.read().ok())
+                .and_then(|store| store.resolve_id_by_name(name))
+                .unwrap_or_else(|| name.to_string()),
+            "fx" => effect_store
+                .as_ref()
+                .and_then(|store_arc| store_arc.read().ok())
+                .and_then(|store| store.resolve_id_by_name(name))
+                .unwrap_or_else(|| name.to_string()),
+            _ => name.to_string(),
         }
     };
 
@@ -101,7 +213,7 @@ pub(crate) fn parse_command_line_with_state(
         "clear" if rest.is_empty() || rest.starts_with([' ', '/']) => {
             Ok(Some(vec![commands::parse_clear(rest, default_unit)?]))
         }
-        "save" if rest.starts_with(' ') => Ok(Some(vec![commands::parse_save(rest)])),
+        "save" if rest.starts_with(' ') => Ok(Some(vec![commands::parse_save(rest)?])),
         "load" if rest.is_empty() || rest.starts_with(' ') => {
             Ok(Some(vec![commands::parse_load(rest)?]))
         }
@@ -112,12 +224,14 @@ pub(crate) fn parse_command_line_with_state(
             Ok(Some(vec![commands::parse_go(rest, &mut resolver, default_unit)?]))
         }
         "next" if rest.starts_with(' ') => {
-            Ok(Some(vec![commands::parse_next(rest, default_unit)?]))
+            Ok(Some(vec![commands::parse_next(rest, &mut resolver, default_unit)?]))
         }
         "prev" if rest.starts_with(' ') => {
-            Ok(Some(vec![commands::parse_prev(rest, default_unit)?]))
+            Ok(Some(vec![commands::parse_prev(rest, &mut resolver, default_unit)?]))
         }
-        "pause" if rest.starts_with(' ') => Ok(Some(vec![commands::parse_pause(rest)?])),
+        "pause" if rest.starts_with(' ') => {
+            Ok(Some(vec![commands::parse_pause(rest, &mut resolver)?]))
+        }
         "stop" if rest.starts_with(' ') => {
             Ok(Some(vec![commands::parse_stop(rest, &mut resolver, default_unit)?]))
         }

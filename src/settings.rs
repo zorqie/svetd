@@ -99,7 +99,7 @@ impl Settings {
             // Eg.. `SVETD_WEB__BIND_ADDRESS=0.0.0.0:80` would set the `web.bind_address` key
             .add_source(Environment::with_prefix("SVETD").separator("__"))
             // Programmatically fallback to default settings if neither files nor env are present
-            .set_default("web.bind_address", "0.0.0.0:8080")?
+            .set_default("web.bind_address", "0.0.0.0:7838")?
             .set_default("osc.bind_address", "127.0.0.1")?
             .set_default("osc.port", 8001)?
             .set_default("store.patch", "config/show/patch.json")?
@@ -107,7 +107,7 @@ impl Settings {
             .set_default("store.cues", "config/show/cues.json")?
             .set_default("store.presets", "config/show/presets.json")?
             .set_default("store.groups", "config/show/groups.json")?
-            .set_default("store.layouts", "config/show/layouts.json")?
+            .set_default("store.layouts", "config/show/layouts")?
             .set_default("store.effects", "config/show/effects.json")?
             .set_default("store.cuelists", "config/show/cuelists.json")?
             .set_default("store.playbacks", "config/show/playbacks.json")?
@@ -136,7 +136,7 @@ mod tests {
         let settings = Settings::new().expect("default settings should deserialize");
         assert_eq!(settings.store.patch, "config/show/patch.json");
         assert_eq!(settings.store.profiles_dir, "config/profiles");
-        assert_eq!(settings.store.layouts, "config/show/layouts.json");
+        assert_eq!(settings.store.layouts, "config/show/layouts");
         assert_eq!(settings.store.cuelists, "config/show/cuelists.json");
         assert_eq!(settings.store.bindings, "config/show/bindings.json");
         assert_eq!(settings.default.easing, Easing::Linear);
@@ -168,7 +168,7 @@ mod tests {
             .unwrap()
             .set_default("store.groups", "config/show/groups.json")
             .unwrap()
-            .set_default("store.layouts", "config/show/layouts.json")
+            .set_default("store.layouts", "config/show/layouts")
             .unwrap()
             .set_default("store.effects", "config/show/effects.json")
             .unwrap()
@@ -218,7 +218,7 @@ mod tests {
                 .set_default("store.cues", "config/show/cues.json")?
                 .set_default("store.presets", "config/show/presets.json")?
                 .set_default("store.groups", "config/show/groups.json")?
-                .set_default("store.layouts", "config/show/layouts.json")?
+                .set_default("store.layouts", "config/show/layouts")?
                 .set_default("store.effects", "config/show/effects.json")?
                 .set_default("store.cuelists", "config/show/cuelists.json")?
                 .set_default("store.playbacks", "config/show/playbacks.json")?

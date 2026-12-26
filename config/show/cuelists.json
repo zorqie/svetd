@@ -1,6 +1,6 @@
 {
   "lists": {
-    "s1": {
+    "1": {
       "name": "Test 1",
       "release_on_advance": true,
       "loop": true,
@@ -9,17 +9,17 @@
           "in": "1s",
           "length": "4b",
           "out": "1s",
-          "cue": "q3"
+          "cue": "3"
         },
         {
           "in": "1s",
           "length": "4b",
           "out": "1s",
-          "cue": "q4"
+          "cue": "4"
         }
       ]
     },
-    "s2": {
+    "2": {
       "name": "Simple red-green",
       "release_on_advance": true,
       "override_times": true,
@@ -27,16 +27,16 @@
       "cues": [
         {
           "length": "1b",
-          "cue": "q3"
+          "cue": "3"
         },
         {
           "in":"1b",
           "length": "1b",
-          "cue": "q4"
+          "cue": "4"
         }
       ]
     },
-    "s3": {
+    "3": {
       "name": "Step test",
       "release_on_advance": true,
       "loop": true,
@@ -44,17 +44,17 @@
         {
           "in": "1b",
           "length": "4b",
-          "cue": "q301"
+          "cue": "301"
         },
         {
           "in": "1b", 
           "out": "1b",
           "length": "4b",
-          "cue": "q302"
+          "cue": "302"
         }
       ]
     },
-    "s4": {
+    "4": {
       "name": "Test pause",
       "release_on_advance": true,
       "override_times": true,
@@ -62,21 +62,21 @@
       "cues": [
         {
           "in": "1b",
-          "cue": "q301"
+          "cue": "301"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q302"
+          "cue": "302"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q303"
+          "cue": "303"
         }
       ]
     },
-    "s5": {
+    "5": {
       "name": "Test colors",
       "release_on_advance": true,
       "override_times": true,
@@ -84,37 +84,37 @@
       "cues": [
         {
           "in": "1b",
-          "cue": "q21"
+          "cue": "21"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q22"
+          "cue": "22"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q23"
+          "cue": "23"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q24"
+          "cue": "24"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q25"
+          "cue": "25"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q26"
+          "cue": "26"
         },
         {
           "in": "1b", 
           "out": "1b",
-          "cue": "q27"
+          "cue": "27"
         }
       ]
     }

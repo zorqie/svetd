@@ -114,18 +114,103 @@ pub fn is_fixture_param_easeable(fix: &Fixture, param_name: &str) -> bool {
 }
 
 fn sorted_fixture_ids(fixtures: &HashMap<String, Arc<Fixture>>) -> Vec<String> {
-    let parse_fnum = |s: &str| -> Option<u32> {
-        let rest = s.strip_prefix('F').or_else(|| s.strip_prefix('f'))?;
-        rest.parse::<u32>().ok()
-    };
     let mut ids: Vec<String> = fixtures.keys().cloned().collect();
-    ids.sort_by(|a, b| match (parse_fnum(a), parse_fnum(b)) {
-        (Some(na), Some(nb)) => na.cmp(&nb).then_with(|| a.cmp(b)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
-    });
+    ids.sort_by(|a, b| crate::store::id::cmp_numeric_id(a, b));
     ids
+}
+
+fn resolve_group_base(
+    g_name: &str,
+    group_store: Option<&crate::store::group_store::GroupStore>,
+    fixtures: &HashMap<String, Arc<Fixture>>,
+) -> Vec<String> {
+    if let Some(store) = group_store {
+        for (id, group) in &store.groups {
+            let is_match = id.eq_ignore_ascii_case(g_name)
+                || crate::store::id::matches_entity_name(&group.name, g_name)
+                || (g_name.get(..1).is_some_and(|p| p.eq_ignore_ascii_case("g"))
+                    && (id.eq_ignore_ascii_case(&g_name[1..])
+                        || crate::store::id::matches_entity_name(&group.name, &g_name[1..])));
+            if is_match {
+                return group.fixtures.clone();
+            }
+        }
+    }
+    if g_name.eq_ignore_ascii_case("gAll") || g_name.eq_ignore_ascii_case("all") {
+        sorted_fixture_ids(fixtures)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Dynamically resolve a `GroupSelector` to fixture/cell tokens: base group -> step/offset -> exclusions.
+pub(crate) fn resolve_group_selector_tokens(
+    sel: &crate::engine::target::GroupSelector,
+    group_store: Option<&crate::store::group_store::GroupStore>,
+    fixtures: &HashMap<String, Arc<Fixture>>,
+) -> Vec<String> {
+    use crate::engine::target::GroupExclusion;
+
+    let mut selected = resolve_group_base(&sel.id, group_store, fixtures);
+    if let Some(step) = sel.step {
+        selected = selected
+            .into_iter()
+            .skip(sel.offset)
+            .step_by(step.max(1))
+            .collect();
+    }
+    if sel.exclude.is_empty() {
+        return selected;
+    }
+
+    let mut excluded: HashSet<String> = HashSet::new();
+    for ex in &sel.exclude {
+        match ex {
+            GroupExclusion::Fixture(tok) => {
+                excluded.insert(tok.to_lowercase());
+                if let Some((fix_id, sub)) = tok.split_once('.') {
+                    if let Some(fix) = fixtures
+                        .get(fix_id)
+                        .or_else(|| {
+                            fixtures
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(fix_id))
+                                .map(|(_, v)| v)
+                        })
+                    {
+                        if let Some((_, group_cells)) = fix
+                            .cell_groups
+                            .iter()
+                            .find(|(g, _)| g.eq_ignore_ascii_case(sub))
+                        {
+                            for ck in group_cells {
+                                excluded.insert(format!("{}.{}", fix_id, ck).to_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+            GroupExclusion::Group(g_id) => {
+                for tok in resolve_group_base(g_id, group_store, fixtures) {
+                    excluded.insert(tok.to_lowercase());
+                }
+            }
+        }
+    }
+
+    selected.retain(|tok| {
+        let lower = tok.to_lowercase();
+        if excluded.contains(&lower) {
+            return false;
+        }
+        if let Some((parent, _)) = lower.split_once('.') {
+            if excluded.contains(parent) {
+                return false;
+            }
+        }
+        true
+    });
+    selected
 }
 
 struct ResolvedFixtureTarget {
@@ -393,6 +478,8 @@ impl CommandProcessor {
             st.saved_effects = saved_effects;
             st.cue_store = Some(self.show.cues.clone());
             st.group_store = Some(self.show.groups.clone());
+            st.cuelist_store = Some(self.show.cuelists.clone());
+            st.effect_store = Some(self.show.effects.clone());
             st.set_fixture_cells(&self.fixtures);
             st.fixtures = Some(self.fixtures.clone());
             self.show.cues.write().unwrap().reparse_all(&st);
@@ -793,17 +880,7 @@ impl CommandProcessor {
                         }
                         i
                     } else {
-                        let mut max = 0;
-                        for key in store.cues.keys() {
-                            if let Some(rest) = key.strip_prefix('q') {
-                                if let Ok(num) = rest.parse::<u32>() {
-                                    if num > max {
-                                        max = num;
-                                    }
-                                }
-                            }
-                        }
-                        format!("q{}", max + 1)
+                        store.next_id()
                     };
 
                     let mut new_cue = Cue::new(&name, self.programmer.commands.clone());
@@ -943,7 +1020,9 @@ impl CommandProcessor {
 
                         let changed = {
                             let presets = self.show.presets.read().unwrap();
-                            self.programmer.remove_target(&target, &presets)
+                            let groups = self.show.groups.read().unwrap();
+                            self.programmer
+                                .remove_target(&target, &presets, &groups, &self.fixtures)
                         };
 
                         if changed && !before_pids.is_empty() {
@@ -1022,7 +1101,9 @@ impl CommandProcessor {
                         }
                     } else if workspace == "blind" {
                         let presets = self.show.presets.read().unwrap();
-                        self.blind.remove_target(&target, &presets);
+                        let groups = self.show.groups.read().unwrap();
+                        self.blind
+                            .remove_target(&target, &presets, &groups, &self.fixtures);
                     }
                 }
                 SystemCommand::AddCue {
@@ -1663,6 +1744,8 @@ impl CommandProcessor {
         let mut local_state = crate::input::parser::ParserState {
             cue_store: Some(self.show.cues.clone()),
             group_store: Some(self.show.groups.clone()),
+            cuelist_store: Some(self.show.cuelists.clone()),
+            effect_store: Some(self.show.effects.clone()),
             saved_effects,
             default_time_unit,
             ..Default::default()
@@ -1749,7 +1832,9 @@ impl CommandProcessor {
 
                         let changed = {
                             let presets = self.show.presets.read().unwrap();
-                            self.programmer.remove_target(&target, &presets)
+                            let groups = self.show.groups.read().unwrap();
+                            self.programmer
+                                .remove_target(&target, &presets, &groups, &self.fixtures)
                         };
 
                         if changed && !before_pids.is_empty() {
@@ -1828,7 +1913,9 @@ impl CommandProcessor {
                         }
                     } else if workspace == "blind" {
                         let presets = self.show.presets.read().unwrap();
-                        self.blind.remove_target(&target, &presets);
+                        let groups = self.show.groups.read().unwrap();
+                        self.blind
+                            .remove_target(&target, &presets, &groups, &self.fixtures);
                     }
                 }
                 SystemCommand::AddCue {
@@ -2464,28 +2551,8 @@ impl CommandProcessor {
             }
             Target::Groups(groups) => {
                 let store = self.show.groups.read().unwrap();
-                for g_name in groups {
-                    let mut found_heads = Vec::new();
-                    let mut matched_stored = false;
-                    for (id, group) in &store.groups {
-                        let is_match = id.eq_ignore_ascii_case(g_name)
-                            || group.name.eq_ignore_ascii_case(g_name)
-                            || (g_name.to_lowercase().starts_with('g')
-                                && (id.eq_ignore_ascii_case(&g_name[1..])
-                                    || group.name.eq_ignore_ascii_case(&g_name[1..])));
-                        if is_match {
-                            found_heads.extend(group.heads.clone());
-                            matched_stored = true;
-                            break;
-                        }
-                    }
-                    if !matched_stored
-                        && (g_name.eq_ignore_ascii_case("gAll")
-                            || g_name.eq_ignore_ascii_case("all"))
-                    {
-                        found_heads.extend(sorted_fixture_ids(&self.fixtures));
-                    }
-                    for fx_name in found_heads {
+                for sel in groups {
+                    for fx_name in resolve_group_selector_tokens(sel, Some(&store), &self.fixtures) {
                         push_fixture_token(&fx_name);
                     }
                 }
@@ -3618,7 +3685,8 @@ impl CommandProcessor {
 
         if let Origin::Playback(pb_name) = root {
             if is_dimmer {
-                if let Some(pb_pid) = ee.registry.lookup(pb_name) {
+                let pb_key = format!("pb.{}", pb_name);
+                if let Some(pb_pid) = ee.registry.lookup(&pb_key) {
                     if !ee.has_origin_master(pid, root, pb_pid) {
                         ee.add_effect_at(
                             pid,
@@ -3874,27 +3942,27 @@ mod tests {
                 ..Default::default()
             });
 
-            let f1 = Arc::new(Fixture::new("F1", 1, profile.clone(), 0));
+            let f1 = Arc::new(Fixture::new("1", 1, profile.clone(), 0));
             for (p_name, param) in &f1.parameters {
                 let pid = ee.registry.register(
-                    format!("F1.{}", p_name),
+                    format!("1.{}", p_name),
                     param.clone(),
                     ParamCategory::Fixture,
                 );
                 ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
             }
-            fixtures.insert("F1".to_string(), f1);
+            fixtures.insert("1".to_string(), f1);
 
-            let f2 = Arc::new(Fixture::new("F2", 4, profile, 0));
+            let f2 = Arc::new(Fixture::new("2", 4, profile, 0));
             for (p_name, param) in &f2.parameters {
                 let pid = ee.registry.register(
-                    format!("F2.{}", p_name),
+                    format!("2.{}", p_name),
                     param.clone(),
                     ParamCategory::Fixture,
                 );
                 ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
             }
-            fixtures.insert("F2".to_string(), f2);
+            fixtures.insert("2".to_string(), f2);
 
             // Physical-dimmer RGB+Gobo fixture F3 at address 104..=108
             let mut avail3 = avail;
@@ -3921,16 +3989,16 @@ mod tests {
                 )],
                 ..Default::default()
             });
-            let f3 = Arc::new(Fixture::new("F3", 104, profile3, 0));
+            let f3 = Arc::new(Fixture::new("3", 104, profile3, 0));
             for (p_name, param) in &f3.parameters {
                 let pid = ee.registry.register(
-                    format!("F3.{}", p_name),
+                    format!("3.{}", p_name),
                     param.clone(),
                     ParamCategory::Fixture,
                 );
                 ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
             }
-            fixtures.insert("F3".to_string(), f3);
+            fixtures.insert("3".to_string(), f3);
 
             let mut raw_channels = Vec::with_capacity(512);
             for i in 0..512 {
@@ -3948,7 +4016,7 @@ mod tests {
             let pb1_param = Arc::new(FloatParam::new(255.0));
             let pb1_pid = ee
                 .registry
-                .register("PB1".to_string(), pb1_param.clone(), ParamCategory::Input);
+                .register("pb.1".to_string(), pb1_param.clone(), ParamCategory::Input);
             ptr_to_param_id.insert(Arc::as_ptr(&pb1_param) as usize, pb1_pid);
 
             let fixtures = Arc::new(fixtures);
@@ -4022,6 +4090,8 @@ mod tests {
             let parser_state = Arc::new(Mutex::new(ParserState {
                 cue_store: Some(show.cues.clone()),
                 group_store: Some(show.groups.clone()),
+                cuelist_store: Some(show.cuelists.clone()),
+                effect_store: Some(show.effects.clone()),
                 ..Default::default()
             }));
             let proc = CommandProcessor::new(
@@ -4108,15 +4178,15 @@ mod tests {
         }
 
         fn f1_param(&self, name: &str) -> f32 {
-            self.proc.fixtures["F1"].parameters[name].load()
+            self.proc.fixtures["1"].parameters[name].load()
         }
 
         fn f2_param(&self, name: &str) -> f32 {
-            self.proc.fixtures["F2"].parameters[name].load()
+            self.proc.fixtures["2"].parameters[name].load()
         }
 
         fn f3_param(&self, name: &str) -> f32 {
-            self.proc.fixtures["F3"].parameters[name].load()
+            self.proc.fixtures["3"].parameters[name].load()
         }
 
         fn dmx(&self, addr_1_based: usize) -> u8 {
@@ -4191,20 +4261,20 @@ mod tests {
         let mut q_low = Cue::new("low", vec![]);
         q_low.priority = 40;
         q_low.commands = vec!["1@50".into()];
-        rig.add_cue("qlow", q_low);
+        rig.add_cue("248", q_low);
 
         let mut q_high = Cue::new("high", vec![]);
         q_high.priority = 60;
         q_high.commands = vec!["1@100//2s//2s".into()];
-        rig.add_cue("qhigh", q_high);
+        rig.add_cue("245", q_high);
 
-        rig.exec("go qlow");
+        rig.exec("go q248");
         assert!((rig.ch(1) - 50.0).abs() < 1e-2);
-        rig.exec("go qhigh");
+        rig.exec("go q245");
         rig.step_to(2.0);
         assert!((rig.ch(1) - 100.0).abs() < 1e-2);
         rig.step_to(3.0);
-        rig.exec("stop qhigh");
+        rig.exec("stop q245");
         rig.step_to(4.0);
         assert!((rig.ch(1) - 75.0).abs() < 1.0, "L5 t=4 got {}", rig.ch(1));
         rig.step_to(5.0);
@@ -4212,12 +4282,12 @@ mod tests {
 
         // L6: q1 1@100//0//4s; q2 same prio 1@20/2s at t=1; release q1 at t=2 -> silent release
         let mut rig = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100//0//4s".into()];
-        rig.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["1@20/2s".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
 
         rig.exec("go q1");
         rig.step_to(1.0);
@@ -4231,12 +4301,12 @@ mod tests {
 
         // L7: q1 1@100; q2 same prio 1@20 at t=1; stop q2 at t=2 -> snaps back to q1 (100)
         let mut rig = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100".into()];
-        rig.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["1@20".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
         rig.exec("go q1");
         rig.step_to(1.0);
         rig.exec("go q2");
@@ -4250,17 +4320,17 @@ mod tests {
         let mut q_high = Cue::new("high", vec![]);
         q_high.priority = 60;
         q_high.commands = vec!["1@100".into()];
-        rig.add_cue("qhigh", q_high);
+        rig.add_cue("245", q_high);
         let mut q_low = Cue::new("low", vec![]);
         q_low.priority = 40;
         q_low.commands = vec!["1@50///2s/0".into()];
-        rig.add_cue("qlow", q_low);
+        rig.add_cue("248", q_low);
 
-        rig.exec("go qhigh");
-        rig.exec("go qlow");
+        rig.exec("go q245");
+        rig.exec("go q248");
         rig.step_to(3.0);
         assert!((rig.ch(1) - 100.0).abs() < 1e-2);
-        rig.exec("stop qhigh");
+        rig.exec("stop q245");
         assert!((rig.ch(1) - 0.0).abs() < 1e-2, "qlow should have expired at t=2s");
 
         // L9: Early release mid-ease-in: 1@100//4s//2s, clear at t=2 (output=50) -> 50 to 0 over 2s
@@ -4329,46 +4399,46 @@ mod tests {
     fn test_c1_to_c5_cue_timing_precedence_and_d2() {
         let mut rig = TestRig::new();
         // qA {in: 3s, override_times: false} with `1@100`, `2@100/1s`, `3@100/0`
-        let mut qa = Cue::new("qA", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.ease_in = Some(EffectDuration::seconds(3.0));
         qa.override_times = false;
         qa.commands = vec!["1@100".into(), "2@100/1s".into(), "3@100/0".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
-        // C1: go qa -> ch1 eases over 3s, ch2 over 1s, ch3 snaps (0s)
-        rig.exec("go qa");
+        // C1: go q234 -> ch1 eases over 3s, ch2 over 1s, ch3 snaps (0s)
+        rig.exec("go q234");
         assert!((rig.ch(3) - 100.0).abs() < 1e-2, "ch3 has explicit /0 so it snaps");
         rig.step_to(0.5);
         assert!((rig.ch(2) - 50.0).abs() < 1.5, "ch2 eases over 1s");
         rig.step_to(1.5);
         assert!((rig.ch(1) - 50.0).abs() < 1.5, "ch1 eases over 3s");
 
-        // C3a & C3c (D2): go qa/5s with override_times=false ->
+        // C3a & C3c (D2): go q234/5s with override_times=false ->
         // CLI `/5s` overrides qa's persisted 3s for this execution, respecting `override_times=false`:
         // ch1 (unspecified) eases over 5s; ch2 (1s) eases over 1s; ch3 (/0) snaps!
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qA", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.ease_in = Some(EffectDuration::seconds(3.0));
         qa.override_times = false;
         qa.commands = vec!["1@100".into(), "2@100/1s".into(), "3@100/0".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
-        rig.exec("go qa/5s");
+        rig.exec("go q234/5s");
         assert!((rig.ch(3) - 100.0).abs() < 1e-2, "1@100/0 is not overridden when override_times=false");
         rig.step_to(0.5);
         assert!((rig.ch(2) - 50.0).abs() < 1.5, "2@100/1s keeps 1s when override_times=false");
         rig.step_to(2.5);
-        assert!((rig.ch(1) - 50.0).abs() < 1.5, "1@100 uses 5s from go qa/5s");
+        assert!((rig.ch(1) - 50.0).abs() < 1.5, "1@100 uses 5s from go q234/5s");
 
-        // C2 & C3b: when override_times=true, go qa/5s overrides ALL commands to 5s
+        // C2 & C3b: when override_times=true, go q234/5s overrides ALL commands to 5s
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qA", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.ease_in = Some(EffectDuration::seconds(3.0));
         qa.override_times = true;
         qa.commands = vec!["1@100".into(), "2@100/1s".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
-        rig.exec("go qa/5s");
+        rig.exec("go q234/5s");
         rig.step_to(2.5);
         assert!((rig.ch(1) - 50.0).abs() < 1.5);
         assert!((rig.ch(2) - 50.0).abs() < 1.5);
@@ -4379,15 +4449,15 @@ mod tests {
         let mut rig = TestRig::new();
         let mut qx = Cue::new("qX", vec![]);
         qx.commands = vec!["1@100".into(), "2@100".into()];
-        rig.add_cue("qx", qx);
+        rig.add_cue("255", qx);
 
         let mut qy = Cue::new("qY", vec![]);
         qy.commands = vec!["1@50".into()];
-        rig.add_cue("qy", qy);
+        rig.add_cue("256", qy);
 
         // S1: release_on_advance = true, step 1 out=2s, step 2 in=1s
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s1".to_string(),
+            "1".to_string(),
             CueList {
                 name: "S1".to_string(),
                 priority: 50,
@@ -4402,14 +4472,14 @@ mod tests {
                         length: None,
                         ease_out: Some(EffectDuration::seconds(2.0)),
                         override_times: Some(false),
-                        cue: "qx".to_string(),
+                        cue: "255".to_string(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: Some(EffectDuration::seconds(1.0)),
                         length: None,
                         ease_out: Some(EffectDuration::seconds(2.0)),
                         override_times: Some(false),
-                        cue: "qy".to_string(),
+                        cue: "256".to_string(),
                     }),
                 ],
             },
@@ -4446,7 +4516,7 @@ mod tests {
             .write()
             .unwrap()
             .lists
-            .get_mut("s1")
+            .get_mut("1")
             .unwrap()
             .release_on_advance = false;
         rig.exec("go s1");
@@ -4463,7 +4533,7 @@ mod tests {
             .write()
             .unwrap()
             .lists
-            .get_mut("s1")
+            .get_mut("1")
             .unwrap()
             .release_on_advance = true;
         rig.exec("go s1");
@@ -4481,17 +4551,17 @@ mod tests {
     fn test_s4_s6_s9_beat_hold_loop_and_playback_fader_master() {
         let mut rig = TestRig::new();
         rig.exec("f1@white");
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["f1@200/2s".into()];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
 
-        let mut q2 = Cue::new("q2", vec![]);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["f1@100".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
 
         // S4 & S6: step 1 has hold: 4b (at 120 BPM = 2s), loop_list: false
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_auto".to_string(),
+            "101".to_string(),
             CueList {
                 name: "Auto".to_string(),
                 priority: 50,
@@ -4506,21 +4576,21 @@ mod tests {
                         length: Some(EffectDuration::beats(4.0)),
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "q1".to_string(),
+                        cue: "1".to_string(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
                         length: None,
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "q2".to_string(),
+                        cue: "2".to_string(),
                     }),
                 ],
             },
         );
 
-        // S9: Set PB1 fader to 50% (127.5) and start `s_auto` under Origin::Playback("PB1")
-        let pb1_pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+        // S9: Set PB1 fader to 50% (127.5) and start `s_auto` under Origin::Playback("1")
+        let pb1_pid = rig.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
         rig.proc
             .effect_engine
             .read()
@@ -4532,8 +4602,8 @@ mod tests {
 
         rig.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_auto".to_string(),
-                playback: Some("PB1".to_string()),
+                list: "101".to_string(),
+                playback: Some("1".to_string()),
                 timing: TimingSpec::default(),
             }],
             rig.now,
@@ -4551,12 +4621,12 @@ mod tests {
 
         // At t=2.0s (4 beats at 120 BPM), step 1 hold expires and auto-advances to step 2 (f1@100 * 0.5 = 50)
         rig.step_to(2.05);
-        assert_eq!(rig.proc.playback_manager.active_lists["s_auto"].step_index, 1);
+        assert_eq!(rig.proc.playback_manager.active_lists["101"].step_index, 1);
         assert!((rig.f1_param("Dimmer") - 50.0).abs() < 1.0);
 
         // S6 / Level E: `next s_auto` on the last step when `loop_list == false` releases current step and stops list
-        rig.exec("next s_auto");
-        assert!(!rig.proc.playback_manager.active_lists.contains_key("s_auto"));
+        rig.exec("next s101");
+        assert!(!rig.proc.playback_manager.active_lists.contains_key("101"));
         assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
     }
 
@@ -4564,20 +4634,20 @@ mod tests {
     fn test_c4_to_c6_nested_cue_precedence_and_legacy_json() {
         let mut rig = TestRig::new();
         // qA {in: 3s, override_times: false} has `1@100` and `2@100/1s`
-        let mut qa = Cue::new("qA", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.ease_in = Some(EffectDuration::seconds(3.0));
         qa.override_times = false;
         qa.commands = vec!["1@100".into(), "2@100/1s".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
         // C4: qOuter {in: 2s, override_times: false} contains `add qa` and `3@100`
-        let mut qouter = Cue::new("qOuter", vec![]);
+        let mut qouter = Cue::new("250", vec![]);
         qouter.ease_in = Some(EffectDuration::seconds(2.0));
         qouter.override_times = false;
-        qouter.commands = vec!["add qa".into(), "3@100".into()];
-        rig.add_cue("qouter", qouter);
+        qouter.commands = vec!["add q234".into(), "3@100".into()];
+        rig.add_cue("250", qouter);
 
-        rig.exec("go qouter");
+        rig.exec("go q250");
         rig.step_to(0.5);
         // ch 2 has 1s (at t=0.5 -> 50)
         assert!((rig.ch(2) - 50.0).abs() < 1.5);
@@ -4646,10 +4716,10 @@ mod tests {
         // (e) f1@fx(tri,h=100%,t=1s,op=abs) in cue, then `2@100` in pgm -> ch 2 outputs 100 steady (NOT clamped cycle),
         // ch 1 and 3 keep cycling; after `clear`, ch 2 resumes cycling!
         let mut rig5 = TestRig::new();
-        let mut qfx = Cue::new("qfx", vec![]);
+        let mut qfx = Cue::new("244", vec![]);
         qfx.commands = vec!["f1@white".into(), "f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig5.add_cue("qfx", qfx);
-        rig5.exec("go qfx");
+        rig5.add_cue("244", qfx);
+        rig5.exec("go q244");
         rig5.step_to(0.1);
         rig5.exec("2@100");
         let mut min_1 = u8::MAX;
@@ -4693,10 +4763,10 @@ mod tests {
         // Exact config/cues.json q1 repro: `1..5,10,12..14@80/3` followed by `gtop@fx(tri,h=100%,t=4b,op=abs)`
         let mut rig = TestRig::new();
         rig.proc.show.groups.write().unwrap().groups.insert(
-            "g1".to_string(),
+            "1".to_string(),
             Group {
                 name: "Top".to_string(),
-                heads: vec!["F1".to_string(), "F2".to_string()],
+                fixtures: vec!["1".to_string(), "2".to_string()],
             },
         );
         let mut q1 = Cue::new("Initial Test Cue", vec![]);
@@ -4705,7 +4775,7 @@ mod tests {
             "gtop@white".into(),
             "gtop@fx(tri,h=100%,t=4b,op=abs)".into(),
         ];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
 
         rig.exec("go q1");
         let mut min_v = u8::MAX;
@@ -4750,7 +4820,7 @@ mod tests {
     #[test]
     fn test_a3_playback_stop_and_clear_live_keep_fader_master_during_release() {
         let set_pb1 = |rig: &TestRig, val: f32| {
-            let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+            let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
             rig.proc
                 .effect_engine
                 .read()
@@ -4762,11 +4832,11 @@ mod tests {
         };
 
         let setup_list = |rig: &mut TestRig| {
-            let mut q = Cue::new("qa3", vec![]);
+            let mut q = Cue::new("233", vec![]);
             q.commands = vec!["f1@200//0//2s".into()];
-            rig.add_cue("qa3", q);
+            rig.add_cue("233", q);
             rig.proc.show.cuelists.write().unwrap().lists.insert(
-                "s_a3".to_string(),
+                "104".to_string(),
                 CueList {
                     name: "S_A3".to_string(),
                     priority: 50,
@@ -4775,7 +4845,7 @@ mod tests {
                     ease_in: None,
                     ease_out: None,
                     override_times: false,
-                    cues: vec![CueListStepConfig::Simple("qa3".to_string())],
+                    cues: vec![CueListStepConfig::Simple("233".to_string())],
                 },
             );
         };
@@ -4787,8 +4857,8 @@ mod tests {
         rig.exec("f1@white");
         rig.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_a3".into(),
-                playback: Some("PB1".into()),
+                list: "104".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig.now,
@@ -4800,8 +4870,8 @@ mod tests {
 
         rig.proc.handle(
             vec![SystemCommand::StopCueList {
-                list: "s_a3".into(),
-                playback: Some("PB1".into()),
+                list: "104".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec {
                     ease_out: Some(EffectDuration::seconds(2.0)),
                     ..Default::default()
@@ -4836,8 +4906,8 @@ mod tests {
         rig_zero.exec("f1@white");
         rig_zero.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_a3".into(),
-                playback: Some("PB1".into()),
+                list: "104".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig_zero.now,
@@ -4847,8 +4917,8 @@ mod tests {
         assert_eq!(rig_zero.dmx(1), 0);
         rig_zero.proc.handle(
             vec![SystemCommand::StopCueList {
-                list: "s_a3".into(),
-                playback: Some("PB1".into()),
+                list: "104".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec {
                     ease_out: Some(EffectDuration::seconds(2.0)),
                     ..Default::default()
@@ -4870,8 +4940,8 @@ mod tests {
         rig_cl.exec("f1@white");
         rig_cl.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_a3".into(),
-                playback: Some("PB1".into()),
+                list: "104".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig_cl.now,
@@ -4897,14 +4967,14 @@ mod tests {
     fn test_a4_cue_list_step_effects_released_or_tracked() {
         let setup = |release_on_advance: bool| {
             let mut rig = TestRig::new();
-            let mut q1 = Cue::new("q1", vec![]);
+            let mut q1 = Cue::new("1", vec![]);
             q1.commands = vec!["f1@white".into(), "f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-            rig.add_cue("q1", q1);
-            let mut q2 = Cue::new("q2", vec![]);
+            rig.add_cue("1", q1);
+            let mut q2 = Cue::new("2", vec![]);
             q2.commands = vec!["f2@red".into(), "f2@full".into()];
-            rig.add_cue("q2", q2);
+            rig.add_cue("2", q2);
             rig.proc.show.cuelists.write().unwrap().lists.insert(
-                "s4".to_string(),
+                "4".to_string(),
                 CueList {
                     name: "S4".to_string(),
                     priority: 50,
@@ -4914,13 +4984,13 @@ mod tests {
                     ease_out: None,
                     override_times: false,
                     cues: vec![
-                        CueListStepConfig::Simple("q1".into()),
+                        CueListStepConfig::Simple("1".into()),
                         CueListStepConfig::Detailed(CueListStep {
                             ease_in: Some(EffectDuration::beats(1.0)),
                             length: Some(EffectDuration::beats(4.0)),
                             ease_out: Some(EffectDuration::beats(1.0)),
                             override_times: Some(false),
-                            cue: "q2".into(),
+                            cue: "2".into(),
                         }),
                     ],
                 },
@@ -4978,15 +5048,15 @@ mod tests {
     fn test_a6_step_vs_cue_r2_layering() {
         // Case 1: cue {in:3s, false}, step {in:5s, false}, cmds `1@100`, `2@100/1s` -> ch1=3s, ch2=1s
         let mut rig1 = TestRig::new();
-        let mut qc = Cue::new("qc", vec![]);
+        let mut qc = Cue::new("242", vec![]);
         qc.ease_in = Some(EffectDuration::seconds(3.0));
         qc.override_times = false;
         qc.commands = vec!["1@100".into(), "2@100/1s".into()];
-        rig1.add_cue("qc", qc);
+        rig1.add_cue("242", qc);
         rig1.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_a6".into(),
+            "105".into(),
             CueList {
-                name: "s_a6".into(),
+                name: "105".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: false,
@@ -4998,45 +5068,45 @@ mod tests {
                     length: None,
                     ease_out: None,
                     override_times: Some(false),
-                    cue: "qc".into(),
+                    cue: "242".into(),
                 })],
             },
         );
-        rig1.exec("go s_a6");
+        rig1.exec("go s105");
         rig1.step_to(0.5);
         assert!((rig1.ch(2) - 50.0).abs() < 2.0);
         rig1.step_to(1.5);
         assert!((rig1.ch(1) - 50.0).abs() < 2.0);
 
         // Case 2: same with step override_times=true -> both 5s
-        rig1.exec("stop s_a6");
+        rig1.exec("stop s105");
         rig1.step_to(2.0);
-        rig1.proc.show.cuelists.write().unwrap().lists.get_mut("s_a6").unwrap().cues = vec![
+        rig1.proc.show.cuelists.write().unwrap().lists.get_mut("105").unwrap().cues = vec![
             CueListStepConfig::Detailed(CueListStep {
                 ease_in: Some(EffectDuration::seconds(5.0)),
                 length: None,
                 ease_out: None,
                 override_times: Some(true),
-                cue: "qc".into(),
+                cue: "242".into(),
             }),
         ];
-        rig1.exec("go s_a6");
+        rig1.exec("go s105");
         rig1.step_to(4.5); // +2.5s
         assert!((rig1.ch(1) - 50.0).abs() < 2.0);
         assert!((rig1.ch(2) - 50.0).abs() < 2.0);
 
         // Case 3: step {in:None, out:2s, true} over cue {in:3s, out:1s, false} with `1@100` -> in 3s, out 2s
         let mut rig3 = TestRig::new();
-        let mut qc3 = Cue::new("qc3", vec![]);
+        let mut qc3 = Cue::new("239", vec![]);
         qc3.ease_in = Some(EffectDuration::seconds(3.0));
         qc3.ease_out = Some(EffectDuration::seconds(1.0));
         qc3.override_times = false;
         qc3.commands = vec!["1@100".into()];
-        rig3.add_cue("qc3", qc3);
+        rig3.add_cue("239", qc3);
         rig3.proc.show.cuelists.write().unwrap().lists.insert(
-            "s3".into(),
+            "3".into(),
             CueList {
-                name: "s3".into(),
+                name: "3".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: false,
@@ -5048,7 +5118,7 @@ mod tests {
                     length: None,
                     ease_out: Some(EffectDuration::seconds(2.0)),
                     override_times: Some(true),
-                    cue: "qc3".into(),
+                    cue: "239".into(),
                 })],
             },
         );
@@ -5065,15 +5135,15 @@ mod tests {
 
         // Case 4: cue {in:3s, false}, step {None,None,None, true}, `1@100/1s` -> keeps 1s
         let mut rig4 = TestRig::new();
-        let mut qc4 = Cue::new("qc4", vec![]);
+        let mut qc4 = Cue::new("240", vec![]);
         qc4.ease_in = Some(EffectDuration::seconds(3.0));
         qc4.override_times = false;
         qc4.commands = vec!["1@100/1s".into()];
-        rig4.add_cue("qc4", qc4);
+        rig4.add_cue("240", qc4);
         rig4.proc.show.cuelists.write().unwrap().lists.insert(
-            "s4".into(),
+            "4".into(),
             CueList {
-                name: "s4".into(),
+                name: "4".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: false,
@@ -5085,7 +5155,7 @@ mod tests {
                     length: None,
                     ease_out: None,
                     override_times: Some(true),
-                    cue: "qc4".into(),
+                    cue: "240".into(),
                 })],
             },
         );
@@ -5098,15 +5168,15 @@ mod tests {
         let mut rig5 = TestRig::new();
         rig5.exec("1@0");
         rig5.exec("clear");
-        let mut qc5 = Cue::new("qc5", vec![]);
+        let mut qc5 = Cue::new("241", vec![]);
         qc5.ease_in = Some(EffectDuration::seconds(3.0));
         qc5.override_times = false;
         qc5.commands = vec!["1@100".into()];
-        rig5.add_cue("qc5", qc5);
+        rig5.add_cue("241", qc5);
         rig5.proc.show.cuelists.write().unwrap().lists.insert(
-            "s5".into(),
+            "5".into(),
             CueList {
-                name: "s5".into(),
+                name: "5".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: false,
@@ -5118,14 +5188,14 @@ mod tests {
                     length: None,
                     ease_out: None,
                     override_times: Some(true),
-                    cue: "qc5".into(),
+                    cue: "241".into(),
                 })],
             },
         );
         rig5.exec("go s5/5s");
         rig5.step_to(2.5);
         assert!((rig5.ch(1) - 50.0).abs() < 2.0);
-        let stored_step = &rig5.proc.show.cuelists.read().unwrap().lists["s5"].cues[0];
+        let stored_step = &rig5.proc.show.cuelists.read().unwrap().lists["5"].cues[0];
         assert_eq!(stored_step.timing_spec().ease_in, Some(EffectDuration::seconds(1.0)));
     }
 
@@ -5133,7 +5203,7 @@ mod tests {
     fn test_a7_ease_start_value_respects_modulators() {
         let mut rig = TestRig::new();
         rig.exec("f1@white");
-        let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+        let pid = rig.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
         rig.proc
             .effect_engine
             .read()
@@ -5143,15 +5213,15 @@ mod tests {
             .unwrap()
             .store(127.5);
 
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["f1@200".into()];
-        rig.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["f1@100".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
 
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_a7".into(),
+            "106".into(),
             CueList {
                 name: "S_A7".into(),
                 priority: 50,
@@ -5161,13 +5231,13 @@ mod tests {
                 ease_out: None,
                 override_times: false,
                 cues: vec![
-                    CueListStepConfig::Simple("q1".into()),
+                    CueListStepConfig::Simple("1".into()),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: Some(EffectDuration::seconds(2.0)),
                         length: None,
                         ease_out: None,
                         override_times: Some(true),
-                        cue: "q2".into(),
+                        cue: "2".into(),
                     }),
                 ],
             },
@@ -5175,8 +5245,8 @@ mod tests {
 
         rig.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_a7".into(),
-                playback: Some("PB1".into()),
+                list: "106".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig.now,
@@ -5186,7 +5256,7 @@ mod tests {
         rig.step_to(0.1);
         assert_eq!(rig.dmx(1), 100);
 
-        rig.exec("next s_a7");
+        rig.exec("next s106");
         // Immediately after next (before any tick): must still render 100, NOT 200 or 50!
         assert_eq!(rig.dmx(1), 100);
 
@@ -5208,11 +5278,11 @@ mod tests {
     fn test_a8_batch_release_order_independent() {
         for _ in 0..20 {
             let mut rig = TestRig::new();
-            let mut qlive = Cue::new("qlive", vec![]);
+            let mut qlive = Cue::new("247", vec![]);
             qlive.commands = vec!["1@50//0//0".into()];
-            rig.add_cue("qlive", qlive);
+            rig.add_cue("247", qlive);
 
-            rig.exec("go qlive");
+            rig.exec("go q247");
             assert_eq!(rig.dmx(1), 50);
             rig.exec("1@100//0//2s");
             assert_eq!(rig.dmx(1), 100);
@@ -5238,36 +5308,36 @@ mod tests {
     #[test]
     fn test_a10_sub_cue_in_pgm_and_blind() {
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.commands = vec!["1@100".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
         // Programmer
         rig.exec("1@50");
-        rig.exec("add qa");
+        rig.exec("add q234");
         assert_eq!(rig.dmx(1), 100);
-        rig.exec("sub qa");
+        rig.exec("sub q234");
         assert!((rig.ch(1) - 50.0).abs() < 1e-2);
         assert_eq!(rig.dmx(1), 50);
 
         rig.proc.handle(
             vec![SystemCommand::SaveProgrammer {
                 name: "A10".into(),
-                id: Some("q_a10".into()),
+                id: Some("201".into()),
             }],
             rig.now,
             rig.beat,
             rig.bpm,
         );
-        let saved = rig.proc.show.cues.read().unwrap().cues["q_a10"].clone();
+        let saved = rig.proc.show.cues.read().unwrap().cues["201"].clone();
         assert!(saved.commands.iter().any(|c| c == "1@50"));
-        assert!(!saved.commands.iter().any(|c| c.contains("qa")));
+        assert!(!saved.commands.iter().any(|c| c.contains("234")));
 
         // Blind
         rig.exec("1@50?");
-        rig.exec("add qa/2s?");
-        assert!(rig.proc.blind.raw_commands.iter().any(|c| c.contains("qa")));
-        rig.exec("sub qa?");
+        rig.exec("add q234/2s?");
+        assert!(rig.proc.blind.raw_commands.iter().any(|c| c.contains("234")));
+        rig.exec("sub q234?");
         assert!(
             !rig.proc
                 .blind
@@ -5275,15 +5345,15 @@ mod tests {
                 .iter()
                 .any(|tc| matches!(&tc.cmd, Command::IncludeCue { .. }))
         );
-        assert!(!rig.proc.blind.raw_commands.iter().any(|c| c.contains("qa")));
+        assert!(!rig.proc.blind.raw_commands.iter().any(|c| c.contains("234")));
     }
 
     #[test]
     fn test_a11_stop_delayed_source_cancels_silently() {
         let mut rig = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100/5s/1s".into()];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
 
         rig.exec("go q1");
         rig.step_to(1.0);
@@ -5302,14 +5372,14 @@ mod tests {
         let mut rig_seq = TestRig::new();
         let mut rig_one = TestRig::new();
         for rig in [&mut rig_seq, &mut rig_one] {
-            let mut qa = Cue::new("qa", vec![]);
+            let mut qa = Cue::new("234", vec![]);
             qa.commands = vec!["1@100/0.01s/0".into()];
-            rig.add_cue("qa", qa);
-            let mut qb = Cue::new("qb", vec![]);
+            rig.add_cue("234", qa);
+            let mut qb = Cue::new("235", vec![]);
             qb.commands = vec!["1@50/0.02s/0".into()];
-            rig.add_cue("qb", qb);
-            rig.exec("go qa");
-            rig.exec("go qb");
+            rig.add_cue("235", qb);
+            rig.exec("go q234");
+            rig.exec("go q235");
         }
 
         rig_seq.jump_to(0.015);
@@ -5322,16 +5392,16 @@ mod tests {
 
         // Delayed activation drops superseded Releasing source in one jump_to
         let mut rig_rel = TestRig::new();
-        let mut qrel = Cue::new("qrel", vec![]);
+        let mut qrel = Cue::new("253", vec![]);
         qrel.commands = vec!["1@100//0//2s".into()];
-        rig_rel.add_cue("qrel", qrel);
-        let mut qdel = Cue::new("qdel", vec![]);
+        rig_rel.add_cue("253", qrel);
+        let mut qdel = Cue::new("243", vec![]);
         qdel.commands = vec!["1@80/0.5s/0".into()];
-        rig_rel.add_cue("qdel", qdel);
+        rig_rel.add_cue("243", qdel);
 
-        rig_rel.exec("go qrel");
-        rig_rel.exec("stop qrel");
-        rig_rel.exec("go qdel");
+        rig_rel.exec("go q253");
+        rig_rel.exec("stop q253");
+        rig_rel.exec("go q243");
         rig_rel.jump_to(0.6);
         assert_eq!(rig_rel.dmx(1), 80);
     }
@@ -5340,17 +5410,17 @@ mod tests {
     fn test_a13_step_timers_no_drift_and_beat_only() {
         // 1. 10 auto steps of length 1s with 30ms late wake-ups stay anchored at t0 + N*1s
         let mut rig = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100".into()];
-        rig.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["2@100".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
 
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_sec".into(),
+            "103".into(),
             CueList {
-                name: "s_sec".into(),
+                name: "103".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: true,
@@ -5363,23 +5433,23 @@ mod tests {
                         length: Some(EffectDuration::seconds(1.0)),
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "q1".into(),
+                        cue: "1".into(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
                         length: Some(EffectDuration::seconds(1.0)),
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "q2".into(),
+                        cue: "2".into(),
                     }),
                 ],
             },
         );
 
-        rig.exec("go s_sec");
+        rig.exec("go s103");
         for step in 1..=10 {
             rig.jump_to(step as f32 + 0.03);
-            assert_eq!(rig.proc.playback_manager.active_lists["s_sec"].step_index, step % 2);
+            assert_eq!(rig.proc.playback_manager.active_lists["103"].step_index, step % 2);
             let (dl, _) = rig.proc.next_deadline(rig.now, rig.beat, rig.bpm);
             let expected_dl = rig.t0 + Duration::from_secs(step as u64 + 1);
             let diff = dl.unwrap().duration_since(expected_dl);
@@ -5388,16 +5458,16 @@ mod tests {
 
         // 2. 8 auto steps of length 1b with tempo change halfway advance on whole beats only
         let mut rig_b = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.commands = vec!["1@100".into()];
-        rig_b.add_cue("qa", qa);
-        let mut qb = Cue::new("qb", vec![]);
+        rig_b.add_cue("234", qa);
+        let mut qb = Cue::new("235", vec![]);
         qb.commands = vec!["2@100".into()];
-        rig_b.add_cue("qb", qb);
+        rig_b.add_cue("235", qb);
         rig_b.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_beat".into(),
+            "102".into(),
             CueList {
-                name: "s_beat".into(),
+                name: "102".into(),
                 priority: 50,
                 release_on_advance: true,
                 loop_list: true,
@@ -5410,35 +5480,35 @@ mod tests {
                         length: Some(EffectDuration::beats(1.0)),
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "qa".into(),
+                        cue: "234".into(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
                         length: Some(EffectDuration::beats(1.0)),
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "qb".into(),
+                        cue: "235".into(),
                     }),
                 ],
             },
         );
 
-        rig_b.exec("go s_beat"); // beat 0 -> step 0
+        rig_b.exec("go s102"); // beat 0 -> step 0
         for (i, t) in [0.5f32, 1.0, 1.5, 2.0].iter().enumerate() {
             rig_b.jump_to(*t); // beats 1, 2, 3, 4
-            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, (i + 1) % 2);
+            assert_eq!(rig_b.proc.playback_manager.active_lists["102"].step_index, (i + 1) % 2);
         }
 
         // Switch tempo from 120 BPM (0.5s/beat) to 60 BPM (1.0s/beat) at t=2.0 (beat 4)
         rig_b.set_bpm(60.0);
         rig_b.jump_to(2.5); // beat 4.5 -> must NOT advance on seconds fallback!
-        assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, 0);
+        assert_eq!(rig_b.proc.playback_manager.active_lists["102"].step_index, 0);
 
         for (beat_idx, t) in [(5usize, 3.0f32), (6, 4.0), (7, 5.0), (8, 6.0)] {
             rig_b.jump_to(t - 0.1);
-            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, (beat_idx - 1) % 2);
+            assert_eq!(rig_b.proc.playback_manager.active_lists["102"].step_index, (beat_idx - 1) % 2);
             rig_b.jump_to(t);
-            assert_eq!(rig_b.proc.playback_manager.active_lists["s_beat"].step_index, beat_idx % 2);
+            assert_eq!(rig_b.proc.playback_manager.active_lists["102"].step_index, beat_idx % 2);
         }
     }
 
@@ -5464,7 +5534,7 @@ mod tests {
 
     #[test]
     fn test_n3_cue_list_step_length_serde_and_alias() {
-        let legacy_json = r#"{"cue":"q1","hold":"4b"}"#;
+        let legacy_json = r#"{"cue":"1","hold":"4b"}"#;
         let step_cfg: CueListStepConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(step_cfg.length(), Some(EffectDuration::beats(4.0)));
 
@@ -5473,7 +5543,7 @@ mod tests {
             length: Some(EffectDuration::beats(4.0)),
             ease_out: None,
             override_times: None,
-            cue: "q1".into(),
+            cue: "1".into(),
         };
         let encoded = serde_json::to_string(&step).unwrap();
         assert!(encoded.contains("\"length\""));
@@ -5486,16 +5556,16 @@ mod tests {
     #[test]
     fn test_n4_delayed_ltp_seq_assigned_at_fire_time() {
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.commands = vec!["1@100/2s/0".into()];
-        rig.add_cue("qa", qa);
-        let mut qb = Cue::new("qb", vec![]);
+        rig.add_cue("234", qa);
+        let mut qb = Cue::new("235", vec![]);
         qb.commands = vec!["1@50".into()];
-        rig.add_cue("qb", qb);
+        rig.add_cue("235", qb);
 
-        rig.exec("go qa");
+        rig.exec("go q234");
         rig.step_to(1.0);
-        rig.exec("go qb");
+        rig.exec("go q235");
         assert_eq!(rig.dmx(1), 50);
 
         rig.step_to(2.05);
@@ -5506,12 +5576,12 @@ mod tests {
     fn test_n5_multiple_scheduled_and_cancel_rules() {
         // Case 1: multiple scheduled activations for same cue coexist and do not overwrite
         let mut rig1 = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100".into()];
-        rig1.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig1.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["1@20".into()];
-        rig1.add_cue("q2", q2);
+        rig1.add_cue("2", q2);
 
         rig1.exec("go q1/10s///");
         rig1.step_to(2.0);
@@ -5527,9 +5597,9 @@ mod tests {
 
         // Case 2: stop q1 cancels q1's scheduled entries
         let mut rig2 = TestRig::new();
-        let mut q1b = Cue::new("q1", vec![]);
+        let mut q1b = Cue::new("1", vec![]);
         q1b.commands = vec!["1@100".into()];
-        rig2.add_cue("q1", q1b);
+        rig2.add_cue("1", q1b);
         rig2.exec("go q1/10s///");
         rig2.step_to(2.0);
         rig2.exec("stop q1");
@@ -5538,9 +5608,9 @@ mod tests {
 
         // Case 3: clear live cancels scheduled entries
         let mut rig3 = TestRig::new();
-        let mut q1c = Cue::new("q1", vec![]);
+        let mut q1c = Cue::new("1", vec![]);
         q1c.commands = vec!["1@100".into()];
-        rig3.add_cue("q1", q1c);
+        rig3.add_cue("1", q1c);
         rig3.exec("go q1/10s///");
         rig3.step_to(2.0);
         rig3.exec("clear live");
@@ -5557,9 +5627,9 @@ mod tests {
             s2c.commands = vec!["2@50".into()];
             r.add_cue("s2c", s2c);
             r.proc.show.cuelists.write().unwrap().lists.insert(
-                "sn5".into(),
+                "117".into(),
                 CueList {
-                    name: "sn5".into(),
+                    name: "117".into(),
                     priority: 50,
                     release_on_advance,
                     loop_list: false,
@@ -5581,13 +5651,13 @@ mod tests {
             r
         };
         let mut r_rel = setup_n5_list(true);
-        r_rel.exec("go sn5");
+        r_rel.exec("go s117");
         r_rel.step_to(6.0);
         assert_eq!(r_rel.dmx(2), 50);
         assert_eq!(r_rel.dmx(1), 0);
 
         let mut r_trk = setup_n5_list(false);
-        r_trk.exec("go sn5");
+        r_trk.exec("go s117");
         r_trk.step_to(5.1);
         assert_eq!(r_trk.dmx(2), 50);
         assert_eq!(r_trk.dmx(1), 100);
@@ -5610,29 +5680,29 @@ mod tests {
     #[test]
     fn test_a14_swap_workspaces_swaps_cue_params() {
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.commands = vec!["1@100".into(), "2@100".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
-        rig.exec("add qa?");
+        rig.exec("add q234?");
         rig.exec("swap");
         assert_eq!(rig.dmx(1), 100);
         assert_eq!(rig.dmx(2), 100);
 
-        rig.exec("sub qa");
+        rig.exec("sub q234");
         assert_eq!(rig.dmx(1), 0);
         assert_eq!(rig.dmx(2), 0);
     }
 
     #[test]
     fn test_a15_invalid_cue_command_keeps_valid_ones() {
-        let mut cue = Cue::new("qa15", vec![]);
+        let mut cue = Cue::new("232", vec![]);
         cue.commands = vec![
             "1@100".into(),
             "not_a_valid_command_$$$".into(),
             "2@50".into(),
         ];
-        cue.parse_raw_commands_with_id("qa15", &ParserState::default());
+        cue.parse_raw_commands_with_id("232", &ParserState::default());
         assert_eq!(cue.parsed_commands.len(), 2);
     }
 
@@ -5665,49 +5735,49 @@ mod tests {
     #[test]
     fn test_b5_add_cue_timing_in_file_and_cli_persistence() {
         let mut rig = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.override_times = false;
         qa.commands = vec!["1@100".into(), "2@100/1s".into()];
-        rig.add_cue("qa", qa);
+        rig.add_cue("234", qa);
 
-        let mut qouter = Cue::new("qouter", vec![]);
-        qouter.commands = vec!["add qa/5s".into()];
-        rig.add_cue("qouter", qouter);
+        let mut qouter = Cue::new("250", vec![]);
+        qouter.commands = vec!["add q234/5s".into()];
+        rig.add_cue("250", qouter);
 
-        rig.exec("go qouter");
+        rig.exec("go q250");
         rig.step_to(0.5);
         assert!((rig.ch(2) - 50.0).abs() < 2.0);
         assert!((rig.ch(1) - 10.0).abs() < 2.0);
         rig.step_to(2.5);
         assert!((rig.ch(1) - 50.0).abs() < 2.0);
 
-        // CLI add qA/2s/5s//2s + save preserves timing, and resolves qa dynamically
+        // CLI add q234/2s/5s//2s + save preserves timing, and resolves qa dynamically
         let mut rig2 = TestRig::new();
-        let mut qa2 = Cue::new("qa", vec![]);
+        let mut qa2 = Cue::new("234", vec![]);
         qa2.override_times = false;
         qa2.commands = vec!["1@100".into()];
-        rig2.add_cue("qa", qa2);
+        rig2.add_cue("234", qa2);
 
-        rig2.exec("add qa/2s/5s//2s");
+        rig2.exec("add q234/2s/5s//2s");
         rig2.proc.handle(
             vec![SystemCommand::SaveProgrammer {
                 name: "B5".into(),
-                id: Some("q_b5".into()),
+                id: Some("205".into()),
             }],
             rig2.now,
             rig2.beat,
             rig2.bpm,
         );
-        let saved_b5 = rig2.proc.show.cues.read().unwrap().cues["q_b5"].clone();
-        assert!(saved_b5.commands.contains(&"add qa/2s/5s//2s".to_string()));
+        let saved_b5 = rig2.proc.show.cues.read().unwrap().cues["205"].clone();
+        assert!(saved_b5.commands.contains(&"add q234/2s/5s//2s".to_string()));
 
         // Edit qa after saving q_b5; activating q_b5 uses qa's new contents
-        let mut qa_edited = Cue::new("qa", vec![]);
+        let mut qa_edited = Cue::new("234", vec![]);
         qa_edited.override_times = false;
         qa_edited.commands = vec!["1@50".into()];
-        rig2.add_cue("qa", qa_edited);
+        rig2.add_cue("234", qa_edited);
         rig2.exec("clear");
-        rig2.exec("go q_b5");
+        rig2.exec("go q205");
         rig2.step_to(7.5);
         assert_eq!(rig2.dmx(1), 50);
     }
@@ -5736,9 +5806,9 @@ mod tests {
         let fx_name = "_test_fx_l1";
         let mut st = ParserState::default();
         st.saved_effects.insert(fx_name.to_string(), spec);
-        let mut cue = Cue::new("ql1", vec![]);
+        let mut cue = Cue::new("246", vec![]);
         cue.commands = vec![format!("f1@{}", fx_name)];
-        cue.parse_raw_commands_with_id("ql1", &st);
+        cue.parse_raw_commands_with_id("246", &st);
         assert_eq!(cue.parsed_commands.len(), 1);
         assert!(matches!(
             cue.parsed_commands[0].cmd,
@@ -5763,12 +5833,12 @@ mod tests {
 
         // K2: Release snaps immediately while same-or-higher-priority source is Active
         let mut rig2 = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@100".into()];
-        rig2.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig2.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["1@20//0//2s".into()];
-        rig2.add_cue("q2", q2);
+        rig2.add_cue("2", q2);
         rig2.exec("go q1");
         rig2.exec("go q2");
         assert_eq!(rig2.dmx(1), 20);
@@ -5804,9 +5874,9 @@ mod tests {
             b.commands = vec!["2@50".into()];
             r.add_cue("kb", b);
             r.proc.show.cuelists.write().unwrap().lists.insert(
-                "sk4".into(),
+                "116".into(),
                 CueList {
-                    name: "sk4".into(),
+                    name: "116".into(),
                     priority: 50,
                     release_on_advance,
                     loop_list: false,
@@ -5828,7 +5898,7 @@ mod tests {
             r
         };
         let mut r_rel = setup_k4(true);
-        r_rel.exec("go sk4");
+        r_rel.exec("go s116");
         r_rel.step_to(1.5);
         assert_eq!(r_rel.dmx(1), 100);
         r_rel.step_to(2.05);
@@ -5836,7 +5906,7 @@ mod tests {
         assert_eq!(r_rel.dmx(2), 50);
 
         let mut r_trk = setup_k4(false);
-        r_trk.exec("go sk4");
+        r_trk.exec("go s116");
         r_trk.step_to(2.05);
         assert_eq!(r_trk.dmx(1), 100);
         assert_eq!(r_trk.dmx(2), 50);
@@ -5847,13 +5917,13 @@ mod tests {
 
         // K5: Re-firing an active cue takes over by LTP with no dip
         let mut rig5 = TestRig::new();
-        let mut qa5 = Cue::new("qa", vec![]);
+        let mut qa5 = Cue::new("234", vec![]);
         qa5.commands = vec!["1@100///5s/0".into()];
-        rig5.add_cue("qa", qa5);
-        rig5.exec("go qa");
+        rig5.add_cue("234", qa5);
+        rig5.exec("go q234");
         rig5.step_to(3.0);
         assert_eq!(rig5.dmx(1), 100);
-        rig5.exec("go qa");
+        rig5.exec("go q234");
         for s in 61..=158 {
             rig5.step_to(s as f32 * 0.05);
             assert_eq!(rig5.dmx(1), 100, "K5 must stay 100 without dip until t=8");
@@ -5869,7 +5939,7 @@ mod tests {
         rig.exec("f1@white");
         let mut q301 = Cue::new("List test step 1", vec![]);
         q301.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig.add_cue("q301", q301);
+        rig.add_cue("301", q301);
 
         rig.exec("go q301/10s/2s/3s/4s");
         for s in 1..=198 {
@@ -5892,9 +5962,9 @@ mod tests {
 
         // 2. stop q301 while delayed cancels the scheduled effect
         let mut rig2 = TestRig::new();
-        let mut q301b = Cue::new("q301", vec![]);
+        let mut q301b = Cue::new("301", vec![]);
         q301b.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig2.add_cue("q301", q301b);
+        rig2.add_cue("301", q301b);
         rig2.exec("go q301/10s/2s/3s/4s");
         rig2.step_to(5.0);
         rig2.exec("stop q301");
@@ -5906,9 +5976,9 @@ mod tests {
         // 3. overlapping scheduled go q301/10s/// + go q301/1s/0/1s/0 at t=2s
         let mut rig3 = TestRig::new();
         rig3.exec("f1@white");
-        let mut q301c = Cue::new("q301", vec![]);
+        let mut q301c = Cue::new("301", vec![]);
         q301c.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig3.add_cue("q301", q301c);
+        rig3.add_cue("301", q301c);
         rig3.exec("go q301/10s///");
         rig3.step_to(2.0);
         rig3.exec("go q301/1s/0/1s/0");
@@ -5939,9 +6009,9 @@ mod tests {
         // Runs at beat 4 (t=3s) .. beat 6 (t=5s)
         let mut rig4 = TestRig::new();
         rig4.exec("f1@white");
-        let mut q301d = Cue::new("q301", vec![]);
+        let mut q301d = Cue::new("301", vec![]);
         q301d.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig4.add_cue("q301", q301d);
+        rig4.add_cue("301", q301d);
         rig4.exec("go q301/4b/0/2b/0");
         rig4.step_to(1.0); // beat 2
         assert_eq!(rig4.dmx(1), 0);
@@ -5967,12 +6037,12 @@ mod tests {
             rig.exec("f1@white");
             let mut q301 = Cue::new("List test step 1", vec![]);
             q301.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-            rig.add_cue("q301", q301);
+            rig.add_cue("301", q301);
             let mut q302 = Cue::new("List test step 2", vec![]);
             q302.commands = vec!["f2@red".into(), "f2@full".into()];
-            rig.add_cue("q302", q302);
+            rig.add_cue("302", q302);
             rig.proc.show.cuelists.write().unwrap().lists.insert(
-                "s3".into(),
+                "3".into(),
                 CueList {
                     name: "Step test".into(),
                     priority: 50,
@@ -5987,14 +6057,14 @@ mod tests {
                             length: Some(EffectDuration::beats(4.0)),
                             ease_out: None,
                             override_times: Some(false),
-                            cue: "q301".into(),
+                            cue: "301".into(),
                         }),
                         CueListStepConfig::Detailed(CueListStep {
                             ease_in: Some(EffectDuration::beats(1.0)),
                             length: Some(EffectDuration::beats(step1_len_beats)),
                             ease_out: Some(EffectDuration::beats(1.0)),
                             override_times: Some(false),
-                            cue: "q302".into(),
+                            cue: "302".into(),
                         }),
                     ],
                 },
@@ -6038,7 +6108,7 @@ mod tests {
         );
         rig.step_to(14.05);
         assert_eq!([rig.dmx(1), rig.dmx(4)], [0, 0]);
-        assert!(!rig.proc.playback_manager.is_running("s3"));
+        assert!(!rig.proc.playback_manager.is_running("3"));
 
         // 2. Step 1 longer (`length: 6b` = 3s) still obeys its own length independent of sequence envelope
         let mut rig_out = make_s3(6.0);
@@ -6122,10 +6192,10 @@ mod tests {
 
         // CX4: Missing preset in cue skipped; remaining commands still run
         let mut rig4 = TestRig::new();
-        let mut q4 = Cue::new("q_cx4", vec![]);
+        let mut q4 = Cue::new("208", vec![]);
         q4.commands = vec!["f1@Missing".into(), "f2@white".into(), "f2@50".into()];
-        rig4.add_cue("q_cx4", q4);
-        rig4.exec("go q_cx4");
+        rig4.add_cue("208", q4);
+        rig4.exec("go q208");
         rig4.step_to(0.05);
         assert_eq!([rig4.dmx(1), rig4.dmx(2), rig4.dmx(3)], [0, 0, 0]);
         assert_eq!([rig4.dmx(4), rig4.dmx(5), rig4.dmx(6)], [50, 50, 50]);
@@ -6150,10 +6220,10 @@ mod tests {
 
         // CX7: Editing preset does not live-refresh active cue; next activation picks it up (Q3)
         let mut rig7 = TestRig::new();
-        let mut q7 = Cue::new("q_cx7", vec![]);
+        let mut q7 = Cue::new("209", vec![]);
         q7.commands = vec!["f1@255".into(), "f1@Red".into()];
-        rig7.add_cue("q_cx7", q7);
-        rig7.exec("go q_cx7");
+        rig7.add_cue("209", q7);
+        rig7.exec("go q209");
         rig7.step_to(0.05);
         assert_eq!([rig7.dmx(1), rig7.dmx(2), rig7.dmx(3)], [255, 0, 0]);
         rig7.proc.show.presets.write().unwrap().insert(
@@ -6165,23 +6235,23 @@ mod tests {
         );
         rig7.step_to(0.10);
         assert_eq!([rig7.dmx(1), rig7.dmx(2), rig7.dmx(3)], [255, 0, 0]);
-        rig7.exec("stop q_cx7");
-        rig7.exec("go q_cx7");
+        rig7.exec("stop q209");
+        rig7.exec("go q209");
         rig7.step_to(0.15);
         assert_eq!([rig7.dmx(1), rig7.dmx(2), rig7.dmx(3)], [0, 0, 255]);
 
         // CX8: Removing preset skips activation without panic while cue preserves Preset("Red")
         let mut rig8 = TestRig::new();
-        let mut q8 = Cue::new("q_cx8", vec![]);
+        let mut q8 = Cue::new("210", vec![]);
         q8.commands = vec!["f1@Red".into()];
-        rig8.add_cue("q_cx8", q8);
+        rig8.add_cue("210", q8);
         rig8.proc.show.presets.write().unwrap().remove("Red");
-        rig8.exec("go q_cx8");
+        rig8.exec("go q210");
         rig8.step_to(0.05);
         assert!((rig8.f1_param("Red") - 0.0).abs() < 1e-3);
         let stored_q8 = rig8.proc.show.cues.read().unwrap();
         assert!(matches!(
-            &stored_q8.cues["q_cx8"].parsed_commands[0].cmd,
+            &stored_q8.cues["210"].parsed_commands[0].cmd,
             Command::At {
                 value: AtValue::Preset(name),
                 ..
@@ -6219,7 +6289,7 @@ mod tests {
             "gTop".into(),
             crate::store::group_store::Group {
                 name: "Top".into(),
-                heads: vec!["F1".into()],
+                fixtures: vec!["1".into()],
             },
         );
         rig11.exec("gTop,f2@fx(tri,h=100%,t=1s,op=abs)");
@@ -6253,14 +6323,14 @@ mod tests {
             "@green".into(),
             "f1.red@fx(tri,h=100%,t=1s,op=abs)".into(),
         ];
-        rig1.add_cue("q303", q303);
+        rig1.add_cue("303", q303);
 
         let mut q88 = Cue::new("Blinder", vec![]);
         q88.priority = 80;
         q88.hold = Some(Hold::For(EffectDuration::seconds(0.1)));
         q88.ease_out = Some(EffectDuration::seconds(0.2));
         q88.commands = vec!["f1@white".into(), "@full".into()];
-        rig1.add_cue("q88", q88);
+        rig1.add_cue("88", q88);
 
         rig1.exec("go q303");
         let (min_g, max_g) = cycle_range(&mut rig1, 0.05, 11, 2); // ends at t=0.55s
@@ -6300,24 +6370,24 @@ mod tests {
         let make_phase_rig = || {
             let mut r = TestRig::new();
             r.exec("f1@white");
-            let mut q_fx = Cue::new("q_fx", vec![]);
+            let mut q_fx = Cue::new("214", vec![]);
             q_fx.priority = 50;
             q_fx.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-            r.add_cue("q_fx", q_fx);
-            let mut q_hi = Cue::new("q_hi", vec![]);
+            r.add_cue("214", q_fx);
+            let mut q_hi = Cue::new("215", vec![]);
             q_hi.priority = 80;
             q_hi.hold = Some(Hold::For(EffectDuration::seconds(0.1)));
             q_hi.ease_out = Some(EffectDuration::seconds(0.2));
             q_hi.commands = vec!["f1@255".into()];
-            r.add_cue("q_hi", q_hi);
-            r.exec("go q_fx");
+            r.add_cue("215", q_hi);
+            r.exec("go q214");
             r
         };
         let mut rig_ref = make_phase_rig();
         let mut rig_int = make_phase_rig();
         rig_ref.step_to(0.20);
         rig_int.step_to(0.20);
-        rig_int.exec("go q_hi");
+        rig_int.exec("go q215");
         rig_ref.step_to(0.55);
         rig_int.step_to(0.55);
         for s in 1..=20 {
@@ -6335,10 +6405,10 @@ mod tests {
         // 3. M4: Programmer override + clear resumes underlying cue's gTop chase
         let mut rig3 = TestRig::new();
         rig3.proc.show.groups.write().unwrap().groups.insert(
-            "g1".into(),
+            "1".into(),
             Group {
                 name: "Top".into(),
-                heads: vec!["F1".into(), "F2".into()],
+                fixtures: vec!["1".into(), "2".into()],
             },
         );
         let mut q1 = Cue::new("Q1", vec![]);
@@ -6347,7 +6417,7 @@ mod tests {
             "gtop@white".into(),
             "gtop@fx(tri,h=100%,t=4b,op=abs)".into(),
         ];
-        rig3.add_cue("q1", q1);
+        rig3.add_cue("1", q1);
         rig3.exec("go q1");
         rig3.step_to(3.05);
         assert_eq!(rig3.dmx(13), 80);
@@ -6361,46 +6431,46 @@ mod tests {
         // 4. Lower-priority static (prio 30) does NOT suppress higher-priority effect (prio 50)
         let mut rig4 = TestRig::new();
         rig4.exec("f1@white");
-        let mut q_fx4 = Cue::new("q_fx4", vec![]);
+        let mut q_fx4 = Cue::new("212", vec![]);
         q_fx4.priority = 50;
         q_fx4.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig4.add_cue("q_fx4", q_fx4);
-        let mut q_low4 = Cue::new("q_low4", vec![]);
+        rig4.add_cue("212", q_fx4);
+        let mut q_low4 = Cue::new("218", vec![]);
         q_low4.priority = 30;
         q_low4.commands = vec!["f1@120".into()];
-        rig4.add_cue("q_low4", q_low4);
-        rig4.exec("go q_fx4");
+        rig4.add_cue("218", q_low4);
+        rig4.exec("go q212");
         rig4.step_to(0.10);
-        rig4.exec("go q_low4");
+        rig4.exec("go q218");
         let (min4, max4) = cycle_range(&mut rig4, 0.15, 21, 1);
         assert!(min4 < 50 && max4 > 200, "Lower-prio static must NOT suppress prio-50 fx ({}..={})", min4, max4);
-        rig4.exec("stop q_fx4");
+        rig4.exec("stop q212");
         assert_eq!(rig4.dmx(1), 120);
 
         // 5. Same-priority LTP: static beats earlier fx & stop reveals it; fx beats earlier static
         let mut rig5 = TestRig::new();
         rig5.exec("f1@white");
-        let mut q_fx5 = Cue::new("q_fx5", vec![]);
+        let mut q_fx5 = Cue::new("213", vec![]);
         q_fx5.priority = 50;
         q_fx5.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig5.add_cue("q_fx5", q_fx5);
-        let mut q_stat5 = Cue::new("q_stat5", vec![]);
+        rig5.add_cue("213", q_fx5);
+        let mut q_stat5 = Cue::new("229", vec![]);
         q_stat5.priority = 50;
         q_stat5.commands = vec!["f1@120".into()];
-        rig5.add_cue("q_stat5", q_stat5);
+        rig5.add_cue("229", q_stat5);
 
-        rig5.exec("go q_fx5");
+        rig5.exec("go q213");
         rig5.step_to(0.10);
-        rig5.exec("go q_stat5");
+        rig5.exec("go q229");
         assert_eq!(rig5.dmx(1), 120);
-        rig5.exec("stop q_stat5");
+        rig5.exec("stop q229");
         let (min5a, max5a) = cycle_range(&mut rig5, 0.15, 21, 1);
         assert!(min5a < 50 && max5a > 200, "Stopping LTP static resumes earlier fx ({}..={})", min5a, max5a);
 
-        rig5.exec("stop q_fx5");
-        rig5.exec("go q_stat5");
+        rig5.exec("stop q213");
+        rig5.exec("go q229");
         assert_eq!(rig5.dmx(1), 120);
-        rig5.exec("go q_fx5");
+        rig5.exec("go q213");
         let (min5b, max5b) = cycle_range(&mut rig5, 1.25, 21, 1);
         assert!(min5b < 50 && max5b > 200, "LTP fx after same-prio static must run ({}..={})", min5b, max5b);
 
@@ -6419,7 +6489,7 @@ mod tests {
 
         // 7. PB1 Follow suppressed under pgm override, resumes on clear
         let mut rig7 = TestRig::new();
-        let pid_pb1 = rig7.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+        let pid_pb1 = rig7.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
         rig7.proc
             .effect_engine
             .read()
@@ -6428,11 +6498,11 @@ mod tests {
             .get_param(pid_pb1)
             .unwrap()
             .store(127.5);
-        let mut q_pb = Cue::new("q_pb", vec![]);
+        let mut q_pb = Cue::new("224", vec![]);
         q_pb.commands = vec!["f1@white".into(), "f1@200".into()];
-        rig7.add_cue("q_pb", q_pb);
+        rig7.add_cue("224", q_pb);
         rig7.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_b025".into(),
+            "107".into(),
             CueList {
                 name: "S_B025".into(),
                 priority: 50,
@@ -6441,13 +6511,13 @@ mod tests {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
-                cues: vec![CueListStepConfig::Simple("q_pb".into())],
+                cues: vec![CueListStepConfig::Simple("224".into())],
             },
         );
         rig7.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_b025".into(),
-                playback: Some("PB1".into()),
+                list: "107".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig7.now,
@@ -6470,14 +6540,14 @@ mod tests {
         let mut q4 = Cue::new("simple green", vec![]);
         q4.priority = 50;
         q4.commands = vec!["2..6*3@255".into(), "1..6*3@0/1s".into()];
-        rig1.add_cue("q4", q4);
+        rig1.add_cue("4", q4);
 
         let mut q88 = Cue::new("Blinder", vec![]);
         q88.priority = 80;
         q88.hold = Some(Hold::For(EffectDuration::seconds(0.1)));
         q88.ease_out = Some(EffectDuration::seconds(0.2));
         q88.commands = vec!["f1..2@white".into(), "@full".into()];
-        rig1.add_cue("q88", q88);
+        rig1.add_cue("88", q88);
 
         rig1.exec("go q4");
         rig1.step_to(1.05);
@@ -6500,63 +6570,63 @@ mod tests {
 
         // 2. Priority across raw vs fixture: raw prio 50 beats later fixture prio 30; stopping raw reveals fixture
         let mut rig2 = TestRig::new();
-        let mut q_raw = Cue::new("q_raw", vec![]);
+        let mut q_raw = Cue::new("226", vec![]);
         q_raw.priority = 50;
         q_raw.commands = vec!["2@255".into()];
-        rig2.add_cue("q_raw", q_raw);
+        rig2.add_cue("226", q_raw);
 
-        let mut q_low = Cue::new("q_low", vec![]);
+        let mut q_low = Cue::new("219", vec![]);
         q_low.priority = 30;
         q_low.commands = vec!["f1@red".into(), "f1@full".into()];
-        rig2.add_cue("q_low", q_low);
+        rig2.add_cue("219", q_low);
 
-        rig2.exec("go q_raw");
+        rig2.exec("go q226");
         rig2.step_to(0.05);
-        rig2.exec("go q_low");
+        rig2.exec("go q219");
         rig2.step_to(0.10);
         assert_eq!([rig2.dmx(1), rig2.dmx(2), rig2.dmx(3)], [255, 255, 0]);
-        rig2.exec("stop q_raw");
+        rig2.exec("stop q226");
         rig2.step_to(0.15);
         assert_eq!([rig2.dmx(1), rig2.dmx(2), rig2.dmx(3)], [255, 0, 0]);
 
         // 3. Multi-cue LTP: older prio-50 fixture cue + newer prio-50 raw cue + temporary prio-80 fixture cue
         let mut rig3 = TestRig::new();
-        let mut q_fix = Cue::new("q_fix", vec![]);
+        let mut q_fix = Cue::new("211", vec![]);
         q_fix.priority = 50;
         q_fix.commands = vec!["f1@red".into(), "f1@full".into()];
-        rig3.add_cue("q_fix", q_fix);
+        rig3.add_cue("211", q_fix);
 
-        let mut q_raw3 = Cue::new("q_raw3", vec![]);
+        let mut q_raw3 = Cue::new("225", vec![]);
         q_raw3.priority = 50;
         q_raw3.commands = vec!["2@255".into()];
-        rig3.add_cue("q_raw3", q_raw3);
+        rig3.add_cue("225", q_raw3);
 
         let mut q88_3 = Cue::new("Blinder", vec![]);
         q88_3.priority = 80;
         q88_3.hold = Some(Hold::For(EffectDuration::seconds(0.1)));
         q88_3.ease_out = Some(EffectDuration::seconds(0.1));
         q88_3.commands = vec!["f1@blue".into(), "@full".into()];
-        rig3.add_cue("q88_3", q88_3);
+        rig3.add_cue("883", q88_3);
 
-        rig3.exec("go q_fix");
-        rig3.exec("go q_raw3");
+        rig3.exec("go q211");
+        rig3.exec("go q225");
         rig3.step_to(0.05);
         assert_eq!([rig3.dmx(1), rig3.dmx(2), rig3.dmx(3)], [255, 255, 0]);
 
-        rig3.exec("go q88_3");
+        rig3.exec("go q883");
         rig3.step_to(0.10);
         assert_eq!([rig3.dmx(1), rig3.dmx(2), rig3.dmx(3)], [0, 0, 255]);
 
         rig3.step_to(0.30); // q88_3 released: q_raw3 still beats q_fix on ch 2
         assert_eq!([rig3.dmx(1), rig3.dmx(2), rig3.dmx(3)], [255, 255, 0]);
 
-        rig3.exec("stop q_raw3");
+        rig3.exec("stop q225");
         rig3.step_to(0.35);
         assert_eq!([rig3.dmx(1), rig3.dmx(2), rig3.dmx(3)], [255, 0, 0]);
 
         // 4. Cached Fixture.has_physical_dimmer
-        assert!(!rig1.proc.fixtures["F1"].has_physical_dimmer);
-        assert!(rig1.proc.fixtures["F3"].has_physical_dimmer);
+        assert!(!rig1.proc.fixtures["1"].has_physical_dimmer);
+        assert!(rig1.proc.fixtures["3"].has_physical_dimmer);
     }
 
     fn attach_events(
@@ -6591,18 +6661,18 @@ mod tests {
         q1.hold = Some(Hold::For(EffectDuration::seconds(0.2)));
         q1.ease_out = Some(EffectDuration::seconds(0.2));
         q1.commands = vec!["1@100".into()];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
 
         rig.exec("go q1");
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q1".into(),
+                id: "1".into(),
                 state: LifecycleState::Activating
             }]
         );
         assert_eq!(
-            rig.proc.state_snapshot().read().unwrap().cues.get("q1").copied(),
+            rig.proc.state_snapshot().read().unwrap().cues.get("1").copied(),
             Some(LifecycleState::Activating)
         );
 
@@ -6610,7 +6680,7 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q1".into(),
+                id: "1".into(),
                 state: LifecycleState::Active
             }]
         );
@@ -6619,7 +6689,7 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q1".into(),
+                id: "1".into(),
                 state: LifecycleState::Releasing
             }]
         );
@@ -6628,30 +6698,30 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q1".into(),
+                id: "1".into(),
                 state: LifecycleState::Inactive
             }]
         );
-        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("q1"));
+        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("1"));
 
         // 2. Instant cue: Inactive -> Active -> Inactive
         let mut q_inst = Cue::new("Instant", vec![]);
         q_inst.commands = vec!["2@200".into()];
-        rig.add_cue("q_inst", q_inst);
+        rig.add_cue("216", q_inst);
 
-        rig.exec("go q_inst");
+        rig.exec("go q216");
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_inst".into(),
+                id: "216".into(),
                 state: LifecycleState::Active
             }]
         );
-        rig.exec("stop q_inst");
+        rig.exec("stop q216");
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_inst".into(),
+                id: "216".into(),
                 state: LifecycleState::Inactive
             }]
         );
@@ -6659,13 +6729,13 @@ mod tests {
         // 3. Staggered multi-command cue aggregates (Activating while any activating, Releasing while any releasing)
         let mut q_stag = Cue::new("Staggered", vec![]);
         q_stag.commands = vec!["1@255//0.1s/0.2s/0.1s".into(), "2@255//0.3s/0.2s/0.3s".into()];
-        rig.add_cue("q_stag", q_stag);
+        rig.add_cue("228", q_stag);
 
-        rig.exec("go q_stag");
+        rig.exec("go q228");
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_stag".into(),
+                id: "228".into(),
                 state: LifecycleState::Activating
             }]
         );
@@ -6676,7 +6746,7 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_stag".into(),
+                id: "228".into(),
                 state: LifecycleState::Active
             }]
         );
@@ -6685,7 +6755,7 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_stag".into(),
+                id: "228".into(),
                 state: LifecycleState::Releasing
             }]
         );
@@ -6694,7 +6764,7 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::CueState {
-                id: "q_stag".into(),
+                id: "228".into(),
                 state: LifecycleState::Inactive
             }]
         );
@@ -6708,15 +6778,15 @@ mod tests {
         let mut rig = TestRig::new();
         let mut rx = attach_events(&mut rig.proc);
 
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@255".into()];
-        rig.add_cue("q1", q1);
-        let mut q2 = Cue::new("q2", vec![]);
+        rig.add_cue("1", q1);
+        let mut q2 = Cue::new("2", vec![]);
         q2.commands = vec!["2@255".into()];
-        rig.add_cue("q2", q2);
+        rig.add_cue("2", q2);
 
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_rel".into(),
+            "114".into(),
             CueList {
                 name: "Release".into(),
                 priority: 50,
@@ -6731,32 +6801,32 @@ mod tests {
                         length: None,
                         ease_out: Some(EffectDuration::seconds(0.4)),
                         override_times: Some(false),
-                        cue: "q1".into(),
+                        cue: "1".into(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: Some(EffectDuration::seconds(0.2)),
                         length: None,
                         ease_out: Some(EffectDuration::seconds(0.2)),
                         override_times: Some(false),
-                        cue: "q2".into(),
+                        cue: "2".into(),
                     }),
                 ],
             },
         );
 
-        rig.exec("go s_rel");
+        rig.exec("go s114");
         assert_eq!(
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_rel".into(),
+                    id: "114".into(),
                     state: LifecycleState::Activating,
                     step: Some(0),
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Activating,
                 },
             ]
@@ -6767,39 +6837,39 @@ mod tests {
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_rel".into(),
+                    id: "114".into(),
                     state: LifecycleState::Active,
                     step: Some(0),
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Active,
                 },
             ]
         );
 
         // Advance: list stays Active (with step = Some(1)), step 0 is Releasing while step 1 is Activating
-        rig.exec("next s_rel");
+        rig.exec("next s114");
         assert_eq!(
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_rel".into(),
+                    id: "114".into(),
                     state: LifecycleState::Active,
                     step: Some(1),
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Releasing,
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 1,
-                    cue: "q2".into(),
+                    cue: "2".into(),
                     state: LifecycleState::Activating,
                 },
             ]
@@ -6809,9 +6879,9 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::StepState {
-                list: "s_rel".into(),
+                list: "114".into(),
                 index: 1,
-                cue: "q2".into(),
+                cue: "2".into(),
                 state: LifecycleState::Active,
             }]
         );
@@ -6820,26 +6890,26 @@ mod tests {
         assert_eq!(
             drain_events(&mut rx),
             vec![EngineEvent::StepState {
-                list: "s_rel".into(),
+                list: "114".into(),
                 index: 0,
-                cue: "q1".into(),
+                cue: "1".into(),
                 state: LifecycleState::Inactive,
             }]
         );
 
-        rig.exec("stop s_rel");
+        rig.exec("stop s114");
         assert_eq!(
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_rel".into(),
+                    id: "114".into(),
                     state: LifecycleState::Releasing,
                     step: None,
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 1,
-                    cue: "q2".into(),
+                    cue: "2".into(),
                     state: LifecycleState::Releasing,
                 },
             ]
@@ -6850,14 +6920,14 @@ mod tests {
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_rel".into(),
+                    id: "114".into(),
                     state: LifecycleState::Inactive,
                     step: None,
                 },
                 EngineEvent::StepState {
-                    list: "s_rel".into(),
+                    list: "114".into(),
                     index: 1,
-                    cue: "q2".into(),
+                    cue: "2".into(),
                     state: LifecycleState::Inactive,
                 },
             ]
@@ -6868,15 +6938,15 @@ mod tests {
         let mut rig_tr = TestRig::new();
         let mut rx_tr = attach_events(&mut rig_tr.proc);
 
-        let mut q_a = Cue::new("q_a", vec![]);
+        let mut q_a = Cue::new("202", vec![]);
         q_a.commands = vec!["1@255".into()];
-        rig_tr.add_cue("q_a", q_a);
-        let mut q_b = Cue::new("q_b", vec![]);
+        rig_tr.add_cue("202", q_a);
+        let mut q_b = Cue::new("206", vec![]);
         q_b.commands = vec!["2@255".into()];
-        rig_tr.add_cue("q_b", q_b);
+        rig_tr.add_cue("206", q_b);
 
         rig_tr.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_tr".into(),
+            "115".into(),
             CueList {
                 name: "Track".into(),
                 priority: 50,
@@ -6886,52 +6956,52 @@ mod tests {
                 ease_out: None,
                 override_times: false,
                 cues: vec![
-                    CueListStepConfig::Simple("q_a".into()),
-                    CueListStepConfig::Simple("q_b".into()),
+                    CueListStepConfig::Simple("202".into()),
+                    CueListStepConfig::Simple("206".into()),
                 ],
             },
         );
 
-        rig_tr.exec("go s_tr");
+        rig_tr.exec("go s115");
         let _ = drain_events(&mut rx_tr);
-        rig_tr.exec("next s_tr");
+        rig_tr.exec("next s115");
         assert_eq!(
             drain_events(&mut rx_tr),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_tr".into(),
+                    id: "115".into(),
                     state: LifecycleState::Active,
                     step: Some(1),
                 },
                 EngineEvent::StepState {
-                    list: "s_tr".into(),
+                    list: "115".into(),
                     index: 1,
-                    cue: "q_b".into(),
+                    cue: "206".into(),
                     state: LifecycleState::Active,
                 },
             ]
         );
 
         // Stop releases both still-active tracked steps
-        rig_tr.exec("stop s_tr");
+        rig_tr.exec("stop s115");
         assert_eq!(
             drain_events(&mut rx_tr),
             vec![
                 EngineEvent::CueListState {
-                    id: "s_tr".into(),
+                    id: "115".into(),
                     state: LifecycleState::Inactive,
                     step: None,
                 },
                 EngineEvent::StepState {
-                    list: "s_tr".into(),
+                    list: "115".into(),
                     index: 0,
-                    cue: "q_a".into(),
+                    cue: "202".into(),
                     state: LifecycleState::Inactive,
                 },
                 EngineEvent::StepState {
-                    list: "s_tr".into(),
+                    list: "115".into(),
                     index: 1,
-                    cue: "q_b".into(),
+                    cue: "206".into(),
                     state: LifecycleState::Inactive,
                 },
             ]
@@ -6945,11 +7015,11 @@ mod tests {
         let mut rig = TestRig::new();
         let mut rx = attach_events(&mut rig.proc);
 
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.commands = vec!["1@255".into()];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s1".into(),
+            "1".into(),
             CueList {
                 name: "S1".into(),
                 priority: 50,
@@ -6963,15 +7033,15 @@ mod tests {
                     length: None,
                     ease_out: Some(EffectDuration::seconds(0.2)),
                     override_times: Some(false),
-                    cue: "q1".into(),
+                    cue: "1".into(),
                 })],
             },
         );
 
         rig.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s1".into(),
-                playback: Some("PB1".into()),
+                list: "1".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig.now,
@@ -6982,14 +7052,14 @@ mod tests {
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s1".into(),
+                    id: "1".into(),
                     state: LifecycleState::Active,
                     step: Some(0),
                 },
                 EngineEvent::StepState {
-                    list: "s1".into(),
+                    list: "1".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Active,
                 },
             ]
@@ -6997,8 +7067,8 @@ mod tests {
 
         rig.proc.handle(
             vec![SystemCommand::StopCueList {
-                list: "s1".into(),
-                playback: Some("PB1".into()),
+                list: "1".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig.now,
@@ -7009,14 +7079,14 @@ mod tests {
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s1".into(),
+                    id: "1".into(),
                     state: LifecycleState::Releasing,
                     step: None,
                 },
                 EngineEvent::StepState {
-                    list: "s1".into(),
+                    list: "1".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Releasing,
                 },
             ]
@@ -7027,14 +7097,14 @@ mod tests {
             drain_events(&mut rx),
             vec![
                 EngineEvent::CueListState {
-                    id: "s1".into(),
+                    id: "1".into(),
                     state: LifecycleState::Inactive,
                     step: None,
                 },
                 EngineEvent::StepState {
-                    list: "s1".into(),
+                    list: "1".into(),
                     index: 0,
-                    cue: "q1".into(),
+                    cue: "1".into(),
                     state: LifecycleState::Inactive,
                 },
             ]
@@ -7050,7 +7120,7 @@ mod tests {
 
         let mut q3 = Cue::new("Red", vec![]);
         q3.commands = vec!["f1@red".into()];
-        rig.add_cue("q3", q3);
+        rig.add_cue("3", q3);
 
         // Raw command into programmer
         rig.exec("f1@100");
@@ -7058,9 +7128,9 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, rows } => {
-                assert_eq!(commands, &vec!["F1@100".to_string()]);
+                assert_eq!(commands, &vec!["f1@100".to_string()]);
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].target, "F1");
+                assert_eq!(rows[0].target, "f1");
             }
             other => panic!("unexpected event: {:?}", other),
         }
@@ -7072,7 +7142,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, rows } => {
-                assert_eq!(commands, &vec!["F1@100".to_string(), "add q3".to_string()]);
+                assert_eq!(commands, &vec!["f1@100".to_string(), "add q3".to_string()]);
                 assert_eq!(rows.len(), 2);
             }
             other => panic!("unexpected event: {:?}", other),
@@ -7084,7 +7154,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             EngineEvent::ProgrammerChanged { commands, .. } => {
-                assert_eq!(commands, &vec!["F1@100".to_string()]);
+                assert_eq!(commands, &vec!["f1@100".to_string()]);
             }
             other => panic!("unexpected event: {:?}", other),
         }
@@ -7205,13 +7275,13 @@ mod tests {
 
         // 5. Releasing Red cue fades cleanly to Black with zero White flash
         let mut rig_rel = TestRig::new();
-        let mut q_red = Cue::new("q_red", vec![]);
+        let mut q_red = Cue::new("227", vec![]);
         q_red.ease_out = Some(EffectDuration::seconds(2.0));
         q_red.commands = vec!["f1@red".into(), "f1@full".into()];
-        rig_rel.add_cue("q_red", q_red);
-        rig_rel.exec("go q_red");
+        rig_rel.add_cue("227", q_red);
+        rig_rel.exec("go q227");
         assert_eq!([rig_rel.dmx(1), rig_rel.dmx(2), rig_rel.dmx(3)], [255, 0, 0]);
-        rig_rel.exec("stop q_red");
+        rig_rel.exec("stop q227");
         let mut prev_r = rig_rel.dmx(1);
         for s in 1..=41 {
             rig_rel.step_to(s as f32 * 0.05);
@@ -7230,13 +7300,13 @@ mod tests {
 
         let setup_rig = |list_prio: u8, cue_prio: u8, pb_prio: u8| {
             let mut rig = TestRig::new();
-            let mut q_list = Cue::new("q_list", vec![]);
+            let mut q_list = Cue::new("217", vec![]);
             q_list.priority = cue_prio;
             q_list.commands = vec!["1@100".into()];
-            rig.add_cue("q_list", q_list);
+            rig.add_cue("217", q_list);
 
             rig.proc.show.cuelists.write().unwrap().lists.insert(
-                "s_prio".into(),
+                "113".into(),
                 CueList {
                     name: "PrioList".into(),
                     priority: list_prio,
@@ -7245,15 +7315,15 @@ mod tests {
                     ease_in: None,
                     ease_out: None,
                     override_times: false,
-                    cues: vec![CueListStepConfig::Simple("q_list".into())],
+                    cues: vec![CueListStepConfig::Simple("217".into())],
                 },
             );
 
             rig.proc.show.playbacks.write().unwrap().playbacks.insert(
-                "PB1".into(),
+                "1".into(),
                 PlaybackConfig {
-                    name: "PB1".into(),
-                    cue_list: Some("s_prio".into()),
+                    name: "1".into(),
+                    cue_list: Some("113".into()),
                     priority: pb_prio,
                     min: 0.0,
                     max: 255.0,
@@ -7264,7 +7334,7 @@ mod tests {
                 },
             );
 
-            let pb1_pid = rig.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+            let pb1_pid = rig.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
             rig.proc
                 .effect_engine
                 .read()
@@ -7279,108 +7349,108 @@ mod tests {
 
         // 1. Cue{50} inside CueList{80} runs at 80, beating standalone Cue{70}
         let mut rig1 = setup_rig(80, 50, 30);
-        let mut q_70 = Cue::new("q_70", vec![]);
+        let mut q_70 = Cue::new("70", vec![]);
         q_70.priority = 70;
         q_70.commands = vec!["1@200".into()];
-        rig1.add_cue("q_70", q_70);
-        rig1.exec("go s_prio");
-        rig1.exec("go q_70");
+        rig1.add_cue("70", q_70);
+        rig1.exec("go s113");
+        rig1.exec("go q70");
         assert_eq!(rig1.dmx(1), 100, "CueList{{80}} must keep Cue{{50}} above Cue{{70}}");
 
         // 2. Cue{50} inside CueList{80} triggered via Playback{30} still runs at 80 (HTP max)
         let mut rig2 = setup_rig(80, 50, 30);
-        let mut q_70_2 = Cue::new("q_70", vec![]);
+        let mut q_70_2 = Cue::new("70", vec![]);
         q_70_2.priority = 70;
         q_70_2.commands = vec!["1@200".into()];
-        rig2.add_cue("q_70", q_70_2);
+        rig2.add_cue("70", q_70_2);
         rig2.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_prio".into(),
-                playback: Some("PB1".into()),
+                list: "113".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig2.now,
             rig2.beat,
             rig2.bpm,
         );
-        rig2.exec("go q_70");
+        rig2.exec("go q70");
         assert_eq!(rig2.dmx(1), 100, "Playback{{30}} must NOT lower CueList{{80}} priority");
 
         // 3. Cue{50} inside CueList{80} triggered via Playback{90} elevates to 90, beating Cue{85}
         let mut rig3 = setup_rig(80, 50, 90);
-        let mut q_85 = Cue::new("q_85", vec![]);
+        let mut q_85 = Cue::new("85", vec![]);
         q_85.priority = 85;
         q_85.commands = vec!["1@200".into()];
-        rig3.add_cue("q_85", q_85);
+        rig3.add_cue("85", q_85);
         rig3.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_prio".into(),
-                playback: Some("PB1".into()),
+                list: "113".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig3.now,
             rig3.beat,
             rig3.bpm,
         );
-        rig3.exec("go q_85");
+        rig3.exec("go q85");
         assert_eq!(rig3.dmx(1), 100, "Playback{{90}} must elevate priority above Cue{{85}}");
 
         // 4. Cue{85} inside CueList{40} triggered via Playback{30} preserves 85, beating Cue{80}
         let mut rig4 = setup_rig(40, 85, 30);
-        let mut q_80 = Cue::new("q_80", vec![]);
+        let mut q_80 = Cue::new("80", vec![]);
         q_80.priority = 80;
         q_80.commands = vec!["1@200".into()];
-        rig4.add_cue("q_80", q_80);
+        rig4.add_cue("80", q_80);
         rig4.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_prio".into(),
-                playback: Some("PB1".into()),
+                list: "113".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig4.now,
             rig4.beat,
             rig4.bpm,
         );
-        rig4.exec("go q_80");
+        rig4.exec("go q80");
         assert_eq!(rig4.dmx(1), 100, "Cue{{85}} must NOT be lowered by CueList{{40}}/Playback{{30}}");
 
         // 5. Direct AddCue with Playback HTP: Playback{90} elevates Cue{50} > Cue{85}; Playback{30} keeps Cue{70} > Cue{60}
         let mut rig5 = setup_rig(50, 50, 90);
-        let mut q_85_5 = Cue::new("q_85", vec![]);
+        let mut q_85_5 = Cue::new("85", vec![]);
         q_85_5.priority = 85;
         q_85_5.commands = vec!["1@200".into()];
-        rig5.add_cue("q_85", q_85_5);
+        rig5.add_cue("85", q_85_5);
         rig5.proc.handle(
             vec![SystemCommand::AddCue {
                 workspace: "live".into(),
-                cue: CueOrId::Id("q_list".into()),
-                playback: Some("PB1".into()),
+                cue: CueOrId::Id("217".into()),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig5.now,
             rig5.beat,
             rig5.bpm,
         );
-        rig5.exec("go q_85");
+        rig5.exec("go q85");
         assert_eq!(rig5.dmx(1), 100, "Direct AddCue with Playback{{90}} must elevate Cue{{50}} > Cue{{85}}");
 
         let mut rig6 = setup_rig(50, 70, 30);
-        let mut q_60 = Cue::new("q_60", vec![]);
+        let mut q_60 = Cue::new("60", vec![]);
         q_60.priority = 60;
         q_60.commands = vec!["1@200".into()];
-        rig6.add_cue("q_60", q_60);
+        rig6.add_cue("60", q_60);
         rig6.proc.handle(
             vec![SystemCommand::AddCue {
                 workspace: "live".into(),
-                cue: CueOrId::Id("q_list".into()),
-                playback: Some("PB1".into()),
+                cue: CueOrId::Id("217".into()),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig6.now,
             rig6.beat,
             rig6.bpm,
         );
-        rig6.exec("go q_60");
+        rig6.exec("go q60");
         assert_eq!(rig6.dmx(1), 100, "Direct AddCue with Playback{{30}} must keep Cue{{70}} > Cue{{60}}");
     }
 
@@ -7388,17 +7458,17 @@ mod tests {
     fn test_p2_4_timing_hierarchy_list_master_and_pause() {
         // 1. Level D: CueList.override_times fallback with CueListStep.override_times: Option<bool>
         let mut rig_d = TestRig::new();
-        let mut qc_d = Cue::new("qc_d", vec![]);
+        let mut qc_d = Cue::new("238", vec![]);
         qc_d.ease_in = Some(EffectDuration::seconds(4.0));
         qc_d.commands = vec!["1@100".into()];
-        rig_d.add_cue("qc_d", qc_d);
-        let mut qc_d2 = Cue::new("qc_d2", vec![]);
+        rig_d.add_cue("238", qc_d);
+        let mut qc_d2 = Cue::new("237", vec![]);
         qc_d2.ease_in = Some(EffectDuration::seconds(4.0));
         qc_d2.commands = vec!["2@100".into()];
-        rig_d.add_cue("qc_d2", qc_d2);
+        rig_d.add_cue("237", qc_d2);
 
         rig_d.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_ov".into(),
+            "111".into(),
             CueList {
                 name: "OV".into(),
                 priority: 50,
@@ -7414,7 +7484,7 @@ mod tests {
                         length: None,
                         ease_out: None,
                         override_times: None,
-                        cue: "qc_d".into(),
+                        cue: "238".into(),
                     }),
                     // Explicit Some(false) opts out -> preserves cue's 4s despite step's 1s!
                     CueListStepConfig::Detailed(CueListStep {
@@ -7422,31 +7492,31 @@ mod tests {
                         length: None,
                         ease_out: None,
                         override_times: Some(false),
-                        cue: "qc_d2".into(),
+                        cue: "237".into(),
                     }),
                 ],
             },
         );
-        rig_d.exec("go s_ov");
+        rig_d.exec("go s111");
         rig_d.step_to(0.5);
         assert!((rig_d.ch(1) - 50.0).abs() < 2.0, "Inherited override_times=true must use 1s");
         rig_d.step_to(1.05);
         assert_eq!(rig_d.dmx(1), 100);
-        rig_d.exec("next s_ov");
+        rig_d.exec("next s111");
         rig_d.step_to(3.05); // +2.0s into step 1 -> cue's 4s preserved (ch2 ~= 50)
         assert!((rig_d.ch(2) - 50.0).abs() < 2.5, "Explicit override_times=false must keep cue's 4s");
-        rig_d.exec("next s_ov"); // next on last step with loop=false releases step 1 and stops list
-        assert!(!rig_d.proc.playback_manager.is_running("s_ov"));
+        rig_d.exec("next s111"); // next on last step with loop=false releases step 1 and stops list
+        assert!(!rig_d.proc.playback_manager.is_running("111"));
         assert_eq!(rig_d.dmx(2), 0);
 
         // 2. Level F persisted CueList.ease_in/ease_out + PB1 fader stacking without flashes
         let mut rig_m = TestRig::new();
         rig_m.exec("f1@white");
-        let mut qm = Cue::new("qm", vec![]);
+        let mut qm = Cue::new("249", vec![]);
         qm.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into(), "f2@red".into(), "f2@200".into()];
-        rig_m.add_cue("qm", qm);
+        rig_m.add_cue("249", qm);
         rig_m.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_m".into(),
+            "110".into(),
             CueList {
                 name: "Mastered".into(),
                 priority: 50,
@@ -7455,10 +7525,10 @@ mod tests {
                 ease_in: Some(EffectDuration::seconds(2.0)),
                 ease_out: Some(EffectDuration::seconds(2.0)),
                 override_times: false,
-                cues: vec![CueListStepConfig::Simple("qm".into())],
+                cues: vec![CueListStepConfig::Simple("249".into())],
             },
         );
-        let pb1_pid = rig_m.proc.effect_engine.read().unwrap().registry.lookup("PB1").unwrap();
+        let pb1_pid = rig_m.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
         rig_m
             .proc
             .effect_engine
@@ -7471,8 +7541,8 @@ mod tests {
 
         rig_m.proc.handle(
             vec![SystemCommand::StartCueList {
-                list: "s_m".into(),
-                playback: Some("PB1".into()),
+                list: "110".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig_m.now,
@@ -7487,8 +7557,8 @@ mod tests {
 
         rig_m.proc.handle(
             vec![SystemCommand::StopCueList {
-                list: "s_m".into(),
-                playback: Some("PB1".into()),
+                list: "110".into(),
+                playback: Some("1".into()),
                 timing: TimingSpec::default(),
             }],
             rig_m.now,
@@ -7500,19 +7570,19 @@ mod tests {
         assert!((rig_m.dmx(4) as i32 - 50).abs() <= 4);
         rig_m.step_to(4.10);
         assert_eq!([rig_m.dmx(1), rig_m.dmx(4)], [0, 0]);
-        assert!(!rig_m.proc.playback_manager.is_running("s_m"));
+        assert!(!rig_m.proc.playback_manager.is_running("110"));
 
         // 3. Simple `pause`: stops auto-advance keeping effects running; next/prev stay paused; go unpauses & restarts full length
         let mut rig_p = TestRig::new();
         rig_p.exec("f1@white");
-        let mut qp0 = Cue::new("qp0", vec![]);
+        let mut qp0 = Cue::new("251", vec![]);
         qp0.commands = vec!["f1@fx(tri,h=100%,t=1s,op=abs)".into()];
-        rig_p.add_cue("qp0", qp0);
-        let mut qp1 = Cue::new("qp1", vec![]);
+        rig_p.add_cue("251", qp0);
+        let mut qp1 = Cue::new("252", vec![]);
         qp1.commands = vec!["f2@red".into(), "f2@full".into()];
-        rig_p.add_cue("qp1", qp1);
+        rig_p.add_cue("252", qp1);
         rig_p.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_p".into(),
+            "112".into(),
             CueList {
                 name: "PauseTest".into(),
                 priority: 50,
@@ -7527,23 +7597,23 @@ mod tests {
                         length: Some(EffectDuration::beats(4.0)), // 2.0s at 120 BPM
                         ease_out: None,
                         override_times: None,
-                        cue: "qp0".into(),
+                        cue: "251".into(),
                     }),
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
                         length: Some(EffectDuration::beats(4.0)),
                         ease_out: None,
                         override_times: None,
-                        cue: "qp1".into(),
+                        cue: "252".into(),
                     }),
                 ],
             },
         );
 
-        rig_p.exec("go s_p");
+        rig_p.exec("go s112");
         rig_p.step_to(1.0); // mid step 0 (length 2.0s)
-        rig_p.exec("pause s_p");
-        assert!(rig_p.proc.playback_manager.active_lists["s_p"].paused);
+        rig_p.exec("pause s112");
+        assert!(rig_p.proc.playback_manager.active_lists["112"].paused);
 
         // Wait well past step 0's 2.0s length -> stays on step 0 and F1 cycle keeps running!
         let mut min_p = u8::MAX;
@@ -7552,34 +7622,34 @@ mod tests {
             rig_p.step_to(s as f32 * 0.05); // t = 1.05..3.0s
             min_p = min_p.min(rig_p.dmx(1));
             max_p = max_p.max(rig_p.dmx(1));
-            assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 0);
+            assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 0);
         }
         assert!(min_p < 50 && max_p > 200, "Paused step 0 periodic effect must keep running");
 
-        // next s_p while paused: steps to step 1 (releasing step 0 immediately) and STAYS paused!
-        rig_p.exec("next s_p");
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 1);
-        assert!(rig_p.proc.playback_manager.active_lists["s_p"].paused);
+        // next s112 while paused: steps to step 1 (releasing step 0 immediately) and STAYS paused!
+        rig_p.exec("next s112");
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 1);
+        assert!(rig_p.proc.playback_manager.active_lists["112"].paused);
         assert_eq!(rig_p.dmx(1), 0);
         assert_eq!([rig_p.dmx(4), rig_p.dmx(5), rig_p.dmx(6)], [255, 0, 0]);
         rig_p.step_to(6.0); // well past 2.0s length -> still paused on step 1
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 1);
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 1);
 
-        // prev s_p while paused: steps back to step 0 and STAYS paused!
-        rig_p.exec("prev s_p");
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 0);
-        assert!(rig_p.proc.playback_manager.active_lists["s_p"].paused);
+        // prev s112 while paused: steps back to step 0 and STAYS paused!
+        rig_p.exec("prev s112");
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 0);
+        assert!(rig_p.proc.playback_manager.active_lists["112"].paused);
         assert_eq!(rig_p.dmx(4), 0);
         rig_p.step_to(9.0); // still paused at t=9.0s
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 0);
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 0);
 
-        // go s_p while paused: unpauses AND restarts full 2.0s step length (auto-advances at t=11.0s)!
-        rig_p.exec("go s_p");
-        assert!(!rig_p.proc.playback_manager.active_lists["s_p"].paused);
+        // go s112 while paused: unpauses AND restarts full 2.0s step length (auto-advances at t=11.0s)!
+        rig_p.exec("go s112");
+        assert!(!rig_p.proc.playback_manager.active_lists["112"].paused);
         rig_p.step_to(10.90);
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 0);
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 0);
         rig_p.step_to(11.05);
-        assert_eq!(rig_p.proc.playback_manager.active_lists["s_p"].step_index, 1);
+        assert_eq!(rig_p.proc.playback_manager.active_lists["112"].step_index, 1);
         assert_eq!([rig_p.dmx(4), rig_p.dmx(5), rig_p.dmx(6)], [255, 0, 0]);
     }
 
@@ -7588,9 +7658,9 @@ mod tests {
         // 1. Cue effect envelope: go q301/0/2s/2s/2s -> ramps 0->255 (0..2s), holds (2..4s), ramps 255->0 (4..6s), stops + GCs at 6s
         let mut rig = TestRig::new();
         rig.exec("f1@white");
-        let mut q301 = Cue::new("q301", vec![]);
+        let mut q301 = Cue::new("301", vec![]);
         q301.commands = vec!["f1@fx(tri,h=100%,t=0.2s,op=abs)".into()];
-        rig.add_cue("q301", q301);
+        rig.add_cue("301", q301);
 
         rig.exec("go q301/0/2s/2s/2s");
         // Frame 0 right after trigger must be dark (envelope starts at 0 -> no flash)
@@ -7639,7 +7709,7 @@ mod tests {
         }
 
         // 2. Direct CLI envelope + late `clear/2s` release (clears both f1@white & fx, so dmx(1) = white(t)*dimmer(t)/255),
-        // plus late `stop qfx/2s` while f1@white remains active (linear dimmer fade ~127 at midpoint).
+        // plus late `stop q244/2s` while f1@white remains active (linear dimmer fade ~127 at midpoint).
         let mut rig2 = TestRig::new();
         rig2.exec("f1@white");
         rig2.exec("f1@fx(tri,h=100%,t=0.2s,op=abs)/2s");
@@ -7663,7 +7733,7 @@ mod tests {
         let mut mid_dim2 = 0.0f32;
         for s in 70..=78 {
             rig2.step_to(s as f32 * 0.05); // +0.8..1.2s into 2s release
-            let dim = rig2.proc.fixtures["F1"].parameters["Dimmer"].load();
+            let dim = rig2.proc.fixtures["1"].parameters["Dimmer"].load();
             mid_dim2 = mid_dim2.max(dim);
         }
         assert!(
@@ -7675,20 +7745,20 @@ mod tests {
         assert_eq!(rig2.dmx(1), 0);
         assert!(rig2.proc.effect_engine.read().unwrap().registry.lookup("_fx0.height").is_none());
 
-        // Late stop qfx/2s with independent white base stays pure linear fade on dmx(1)
-        let mut qfx = Cue::new("qfx", vec![]);
+        // Late stop q244/2s with independent white base stays pure linear fade on dmx(1)
+        let mut qfx = Cue::new("244", vec![]);
         qfx.commands = vec!["f1@fx(tri,h=100%,t=0.2s,op=abs)".into()];
-        rig2.add_cue("qfx", qfx);
+        rig2.add_cue("244", qfx);
         rig2.exec("f1@white");
-        rig2.exec("go qfx");
+        rig2.exec("go q244");
         rig2.step_to(5.25);
-        rig2.exec("stop qfx/2s");
+        rig2.exec("stop q244/2s");
         let mut mid_stop = 0u8;
         for s in 121..=129 {
             rig2.step_to(s as f32 * 0.05); // 6.05..6.45s (+0.8..1.2s into release)
             mid_stop = mid_stop.max(rig2.dmx(1));
         }
-        assert!((95..=165).contains(&mid_stop), "stop qfx/2s ease_out dmx peak got {}", mid_stop);
+        assert!((95..=165).contains(&mid_stop), "stop q244/2s ease_out dmx peak got {}", mid_stop);
         rig2.step_to(7.40);
         assert_eq!(rig2.dmx(1), 0);
 
@@ -7770,7 +7840,7 @@ mod tests {
         rig.exec("f1@white");
         rig.exec("f2@red");
         rig.proc.show.executors.write().unwrap().executors.insert(
-            "x2".into(),
+            "2".into(),
             Executor {
                 name: "Exec 2".into(),
                 exec_type: ExecutorType::Button,
@@ -7782,9 +7852,9 @@ mod tests {
             },
         );
 
-        trigger(&mut rig, "x2", true);
+        trigger(&mut rig, "2", true);
         // Programmer must stay untouched
-        assert_eq!(rig.proc.programmer.raw_commands, vec!["F1@white", "F2@red"]);
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["f1@white", "f2@red"]);
         assert_eq!(rig.dmx(1), 0, "Frame 0 under ease_in=2s must stay dark (no flash)");
         assert_eq!(rig.dmx(4), 0);
 
@@ -7797,26 +7867,26 @@ mod tests {
         assert_eq!(rig.dmx(4), 255);
 
         // Release Button -> eases out over 2s
-        trigger(&mut rig, "x2", false);
+        trigger(&mut rig, "2", false);
         assert_eq!(rig.dmx(1), 255);
         rig.step_to(3.05); // +1.0s into release -> ~127
         assert!((rig.dmx(1) as i32 - 127).abs() <= 4, "Button ease_out midpoint dmx(1) got {}", rig.dmx(1));
 
         // Re-press mid-release -> smoothly ramps back up from ~127 toward 255 without dropping to 0
-        trigger(&mut rig, "x2", true);
+        trigger(&mut rig, "2", true);
         assert!((rig.dmx(1) as i32 - 127).abs() <= 6, "Re-press must continue smoothly from ~127, got {}", rig.dmx(1));
         rig.step_to(5.10);
         assert_eq!(rig.dmx(1), 255);
 
         // Final release & finish
-        trigger(&mut rig, "x2", false);
+        trigger(&mut rig, "2", false);
         rig.step_to(7.15);
         assert_eq!([rig.dmx(1), rig.dmx(4)], [0, 0]);
         assert!(rig.proc.active_executors.is_empty());
 
         // 2. Toggle executor: latches ON on press 1, ignores release 1, turns OFF on press 2, ignores release 2
         rig.proc.show.executors.write().unwrap().executors.insert(
-            "xtog".into(),
+            "305".into(),
             Executor {
                 name: "Toggle".into(),
                 exec_type: ExecutorType::Toggle,
@@ -7827,34 +7897,34 @@ mod tests {
                 priority: 50,
             },
         );
-        trigger(&mut rig, "xtog", true);
+        trigger(&mut rig, "305", true);
         assert_eq!(rig.dmx(1), 255);
-        trigger(&mut rig, "xtog", false);
+        trigger(&mut rig, "305", false);
         assert_eq!(rig.dmx(1), 255, "Toggle button-up must keep output latched");
-        trigger(&mut rig, "xtog", true);
+        trigger(&mut rig, "305", true);
         assert_eq!(rig.dmx(1), 0, "Toggle press 2 must release immediately");
-        trigger(&mut rig, "xtog", false);
+        trigger(&mut rig, "305", false);
         assert_eq!(rig.dmx(1), 0);
 
-        // 3. Executor wrapping `go q1` (`x1`): isolated under Origin::Executor("x1"), scales via exec.x1.master, HTP priority
+        // 3. Executor wrapping `go q1` (`x1`): isolated under Origin::Executor("1"), scales via exec.x1.master, HTP priority
         let mut rig_q = TestRig::new();
-        let mut q1 = Cue::new("q1", vec![]);
+        let mut q1 = Cue::new("1", vec![]);
         q1.priority = 50;
         q1.commands = vec!["f1@white".into(), "f1@full".into()];
-        rig_q.add_cue("q1", q1);
-        let mut q_mid = Cue::new("q_mid", vec![]);
+        rig_q.add_cue("1", q1);
+        let mut q_mid = Cue::new("220", vec![]);
         q_mid.priority = 70;
         q_mid.commands = vec!["f1@blue".into(), "f1@full".into()];
-        rig_q.add_cue("q_mid", q_mid);
-        let mut q_hi = Cue::new("q_hi", vec![]);
+        rig_q.add_cue("220", q_mid);
+        let mut q_hi = Cue::new("215", vec![]);
         q_hi.priority = 80;
         q_hi.commands = vec!["f1@red".into(), "f1@full".into()];
-        rig_q.add_cue("q_hi", q_hi);
+        rig_q.add_cue("215", q_hi);
 
         {
             let mut st = rig_q.proc.show.executors.write().unwrap();
             st.executors.insert(
-                "x1".into(),
+                "1".into(),
                 Executor {
                     name: "Exec 1".into(),
                     exec_type: ExecutorType::Button,
@@ -7866,11 +7936,11 @@ mod tests {
                 },
             );
             st.executors.insert(
-                "x_lo".into(),
+                "302".into(),
                 Executor {
                     name: "Low".into(),
                     exec_type: ExecutorType::Toggle,
-                    on_cmd: Some("go q_hi".into()),
+                    on_cmd: Some("go q215".into()),
                     off_cmd: None,
                     ease_in: None,
                     ease_out: None,
@@ -7878,7 +7948,7 @@ mod tests {
                 },
             );
             st.executors.insert(
-                "x_hi".into(),
+                "301".into(),
                 Executor {
                     name: "High".into(),
                     exec_type: ExecutorType::Toggle,
@@ -7893,42 +7963,42 @@ mod tests {
 
         // Isolation from manual `stop q1`
         rig_q.exec("go q1");
-        trigger(&mut rig_q, "x1", true);
+        trigger(&mut rig_q, "1", true);
         rig_q.step_to(1.05);
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [255, 255, 255]);
         rig_q.exec("stop q1");
         assert_eq!(rig_q.dmx(1), 255, "stop q1 must NOT release Origin::Executor(x1)");
-        trigger(&mut rig_q, "x1", false);
+        trigger(&mut rig_q, "1", false);
         rig_q.step_to(1.55); // midpoint of 1s ease_out -> ~127
         assert!((rig_q.dmx(1) as i32 - 127).abs() <= 6);
         rig_q.step_to(2.10);
         assert_eq!(rig_q.dmx(1), 0);
 
         // HTP priority: q_mid (70, blue) vs x_lo (30) + q_hi (80, red) -> max(30, 80) = 80 > 70 -> red!
-        rig_q.exec("go q_mid");
+        rig_q.exec("go q220");
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [0, 0, 255]);
-        trigger(&mut rig_q, "x_lo", true);
+        trigger(&mut rig_q, "302", true);
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [255, 0, 0]);
         // x_hi (85) + q1 (50) -> max(85, 50) = 85 > 80 -> white; releasing returns to red, releasing x_lo returns to blue
-        trigger(&mut rig_q, "x_hi", true);
+        trigger(&mut rig_q, "301", true);
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [255, 255, 255]);
-        trigger(&mut rig_q, "x_hi", true);
+        trigger(&mut rig_q, "301", true);
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [255, 0, 0]);
-        trigger(&mut rig_q, "x_lo", true);
+        trigger(&mut rig_q, "302", true);
         assert_eq!([rig_q.dmx(1), rig_q.dmx(2), rig_q.dmx(3)], [0, 0, 255]);
 
-        // 4. Executor wrapping a CueList (`go s1`): Origin::Executor("x_seq"), master scaling & HTP priority
+        // 4. Executor wrapping a CueList (`go s1`): Origin::Executor("304"), master scaling & HTP priority
         let mut rig_s = TestRig::new();
-        let mut qs0 = Cue::new("qs0", vec![]);
+        let mut qs0 = Cue::new("254", vec![]);
         qs0.priority = 50;
         qs0.commands = vec!["f1@white".into(), "f1@full".into()];
-        rig_s.add_cue("qs0", qs0);
-        let mut q_comp = Cue::new("q_comp", vec![]);
+        rig_s.add_cue("254", qs0);
+        let mut q_comp = Cue::new("207", vec![]);
         q_comp.priority = 70;
         q_comp.commands = vec!["f1@blue".into(), "f1@full".into()];
-        rig_s.add_cue("q_comp", q_comp);
+        rig_s.add_cue("207", q_comp);
         rig_s.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_exec".into(),
+            "109".into(),
             CueList {
                 name: "ExecSeq".into(),
                 priority: 60,
@@ -7942,70 +8012,70 @@ mod tests {
                     length: Some(EffectDuration::seconds(10.0)),
                     ease_out: None,
                     override_times: None,
-                    cue: "qs0".into(),
+                    cue: "254".into(),
                 })],
             },
         );
         rig_s.proc.show.executors.write().unwrap().executors.insert(
-            "x_seq".into(),
+            "304".into(),
             Executor {
                 name: "SeqExec".into(),
                 exec_type: ExecutorType::Button,
-                on_cmd: Some("go s_exec".into()),
+                on_cmd: Some("go s109".into()),
                 off_cmd: None,
                 ease_in: Some(EffectDuration::seconds(1.0)),
                 ease_out: Some(EffectDuration::seconds(1.0)),
                 priority: 80,
             },
         );
-        rig_s.exec("go q_comp");
+        rig_s.exec("go q207");
         assert_eq!([rig_s.dmx(1), rig_s.dmx(2), rig_s.dmx(3)], [0, 0, 255]);
-        trigger(&mut rig_s, "x_seq", true); // max(50, 60, 80) = 80 > 70 -> beats q_comp (white), faded in over 1s
+        trigger(&mut rig_s, "304", true); // max(50, 60, 80) = 80 > 70 -> beats q_comp (white), faded in over 1s
         rig_s.step_to(1.05);
         assert_eq!([rig_s.dmx(1), rig_s.dmx(2), rig_s.dmx(3)], [255, 255, 255]);
-        assert!(rig_s.proc.playback_manager.is_running("s_exec"));
-        trigger(&mut rig_s, "x_seq", false);
+        assert!(rig_s.proc.playback_manager.is_running("109"));
+        trigger(&mut rig_s, "304", false);
         rig_s.step_to(2.10);
-        assert!(!rig_s.proc.playback_manager.is_running("s_exec"));
+        assert!(!rig_s.proc.playback_manager.is_running("109"));
         assert_eq!([rig_s.dmx(1), rig_s.dmx(2), rig_s.dmx(3)], [0, 0, 255]);
 
         // 5. Explicit off_cmd executes custom release action
         let mut rig_off = TestRig::new();
-        let mut qa = Cue::new("qa", vec![]);
+        let mut qa = Cue::new("234", vec![]);
         qa.commands = vec!["1@200".into()];
-        rig_off.add_cue("qa", qa);
-        let mut qb = Cue::new("qb", vec![]);
+        rig_off.add_cue("234", qa);
+        let mut qb = Cue::new("235", vec![]);
         qb.commands = vec!["2@200".into()];
-        rig_off.add_cue("qb", qb);
+        rig_off.add_cue("235", qb);
         rig_off.proc.show.executors.write().unwrap().executors.insert(
-            "x_off".into(),
+            "303".into(),
             Executor {
                 name: "CustomOff".into(),
                 exec_type: ExecutorType::Button,
-                on_cmd: Some("go qa".into()),
-                off_cmd: Some("stop qb".into()),
+                on_cmd: Some("go q234".into()),
+                off_cmd: Some("stop q235".into()),
                 ease_in: None,
                 ease_out: None,
                 priority: 50,
             },
         );
-        rig_off.exec("go qb");
+        rig_off.exec("go q235");
         assert_eq!(rig_off.dmx(2), 200);
-        trigger(&mut rig_off, "x_off", true);
+        trigger(&mut rig_off, "303", true);
         assert_eq!(rig_off.dmx(1), 200);
         assert_eq!(rig_off.dmx(2), 200);
-        trigger(&mut rig_off, "x_off", false);
-        assert_eq!(rig_off.dmx(2), 0, "off_cmd 'stop qb' must stop qb on release");
+        trigger(&mut rig_off, "303", false);
+        assert_eq!(rig_off.dmx(2), 0, "off_cmd 'stop qb' must stop q235 on release");
     }
 
     #[test]
     fn test_b027_configurable_programmer_and_blind_priority() {
         // 1. Default behavior (255): Programmer beats prio-80 cue
         let mut rig_default = TestRig::new();
-        let mut q80 = Cue::new("q80", vec![]);
+        let mut q80 = Cue::new("80", vec![]);
         q80.priority = 80;
         q80.commands = vec!["1@240".into()];
-        rig_default.add_cue("q80", q80);
+        rig_default.add_cue("80", q80);
 
         rig_default.exec("1@180");
         rig_default.exec("go q80");
@@ -8016,15 +8086,15 @@ mod tests {
         rig.proc.programmer_priority = 60;
         rig.proc.blind_priority = 70;
 
-        let mut q50 = Cue::new("q50", vec![]);
+        let mut q50 = Cue::new("50", vec![]);
         q50.priority = 50;
         q50.commands = vec!["1@100".into()];
-        rig.add_cue("q50", q50);
+        rig.add_cue("50", q50);
 
-        let mut q80 = Cue::new("q80", vec![]);
+        let mut q80 = Cue::new("80", vec![]);
         q80.priority = 80;
         q80.commands = vec!["1@240".into()];
-        rig.add_cue("q80", q80);
+        rig.add_cue("80", q80);
 
         rig.exec("go q50");
         assert_eq!(rig.dmx(1), 100);
@@ -8086,9 +8156,9 @@ mod tests {
         assert_eq!(
             rig_q303.proc.programmer.raw_commands,
             vec![
-                "F1..32@fx(triangle,h=100%,t=0.5s,op=abs)",
-                "F1..32@green",
-                "F1..32.Red@fx(triangle,h=100%,t=1s,op=abs)",
+                "f1..32@fx(triangle,h=100%,t=0.5s,op=abs)",
+                "f1..32@green",
+                "f1..32.Red@fx(triangle,h=100%,t=1s,op=abs)",
             ]
         );
 
@@ -8147,17 +8217,17 @@ mod tests {
         for l in ["f1@10", "f1@20", "f1@30/2s", "f1@40"] {
             rig_timing.exec(l);
         }
-        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@40/2s"]);
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["f1@40/2s"]);
 
         rig_timing.exec("clear");
         rig_timing.exec("f1@50/1s/2s/3s/4s");
         rig_timing.exec("f1@80/5s");
-        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@80/1s/5s/3s/4s"]);
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["f1@80/1s/5s/3s/4s"]);
 
         rig_timing.exec("clear");
         rig_timing.exec("f1@blue/2s");
         rig_timing.exec("f1@red");
-        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["F1@red/2s"]);
+        assert_eq!(rig_timing.proc.programmer.raw_commands, vec!["f1@red/2s"]);
 
         // 4. Partial target splits (stripping earlier A and splitting incoming B)
         let mut rig_split = TestRig::new();
@@ -8165,7 +8235,7 @@ mod tests {
         rig_split.exec("f14@80");
         assert_eq!(
             rig_split.proc.programmer.raw_commands,
-            vec!["F1..13,F15..100@50/3s", "F14@80/3s"]
+            vec!["f1..13,f15..100@50/3s", "f14@80/3s"]
         );
 
         rig_split.exec("clear");
@@ -8173,7 +8243,7 @@ mod tests {
         rig_split.exec("f1..4@80");
         assert_eq!(
             rig_split.proc.programmer.raw_commands,
-            vec!["F1@80/3s", "F2..4@80"]
+            vec!["f1@80/3s", "f2..4@80"]
         );
 
         // 5. Explicit multi-param filter split
@@ -8182,7 +8252,7 @@ mod tests {
         rig_params.exec("f1.red@100");
         assert_eq!(
             rig_params.proc.programmer.raw_commands,
-            vec!["F1.Green@50", "F1.Red@100"]
+            vec!["f1.Green@50", "f1.Red@100"]
         );
 
         // 6. Groups unsplit & append-at-end ordering
@@ -8190,10 +8260,10 @@ mod tests {
         {
             let mut gs = rig_grp.proc.show.groups.write().unwrap();
             gs.groups.insert(
-                "g1".to_string(),
+                "1".to_string(),
                 crate::store::group_store::Group {
                     name: "Top".to_string(),
-                    heads: vec!["F1".to_string(), "F2".to_string()],
+                    fixtures: vec!["1".to_string(), "2".to_string()],
                 },
             );
         }
@@ -8202,7 +8272,7 @@ mod tests {
         rig_grp.exec("f1@80");
         assert_eq!(
             rig_grp.proc.programmer.raw_commands,
-            vec!["g1@100", "F1@80"]
+            vec!["g1@100", "f1@80"]
         );
 
         rig_grp.exec("clear");
@@ -8210,7 +8280,7 @@ mod tests {
         rig_grp.exec("f1@80");
         assert_eq!(
             rig_grp.proc.programmer.raw_commands,
-            vec!["g1@50", "F1@80"]
+            vec!["g1@50", "f1@80"]
         );
 
         // 7. Blind normalization -> swap -> save -> reload parity
@@ -8220,27 +8290,27 @@ mod tests {
         }
         assert_eq!(
             rig_blind.proc.blind.raw_commands,
-            vec!["F1@80/2s", "F1@red"]
+            vec!["f1@80/2s", "f1@red"]
         );
         assert!(rig_blind.proc.programmer.raw_commands.is_empty());
 
         rig_blind.exec("swap");
         assert_eq!(
             rig_blind.proc.programmer.raw_commands,
-            vec!["F1@80/2s", "F1@red"]
+            vec!["f1@80/2s", "f1@red"]
         );
         assert!(rig_blind.proc.blind.raw_commands.is_empty());
 
         rig_blind.proc.handle(
             vec![SystemCommand::SaveProgrammer {
                 name: "Norm".into(),
-                id: Some("q_norm".into()),
+                id: Some("222".into()),
             }],
             rig_blind.now,
             rig_blind.beat,
             rig_blind.bpm,
         );
-        let saved = rig_blind.proc.show.cues.read().unwrap().cues["q_norm"].clone();
+        let saved = rig_blind.proc.show.cues.read().unwrap().cues["222"].clone();
         let mut reloaded = Cue::new("NormReloaded", vec![]);
         reloaded.commands = saved.commands.clone();
         reloaded.parse_raw_commands(&ParserState::default());
@@ -8251,12 +8321,12 @@ mod tests {
     fn test_b030_drop_persisted_exclude_cue() {
         let mut q101 = Cue::new("test2", vec![]);
         q101.commands = vec!["add q11".into(), "add q12".into(), "sub q11".into()];
-        q101.parse_raw_commands_with_id("q101", &ParserState::default());
+        q101.parse_raw_commands_with_id("101", &ParserState::default());
         assert_eq!(
             q101.parsed_commands,
             vec![
-                TimedCommand::untimed(Command::IncludeCue { cue: "q11".into() }),
-                TimedCommand::untimed(Command::IncludeCue { cue: "q12".into() }),
+                TimedCommand::untimed(Command::IncludeCue { cue: "11".into() }),
+                TimedCommand::untimed(Command::IncludeCue { cue: "12".into() }),
             ]
         );
     }
@@ -8270,10 +8340,10 @@ mod tests {
         {
             let mut gs = rig.proc.show.groups.write().unwrap();
             gs.groups.insert(
-                "g1".to_string(),
+                "1".to_string(),
                 crate::store::group_store::Group {
                     name: "Top".to_string(),
-                    heads: vec!["F1".to_string(), "F2".to_string(), "F3".to_string()],
+                    fixtures: vec!["1".to_string(), "2".to_string(), "3".to_string()],
                 },
             );
         }
@@ -8281,7 +8351,7 @@ mod tests {
         rig.exec("gTop,f5,f6,f8@red");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1@255", "F5,F6,F8,g1@red"]
+            vec!["g1@255", "f5,f6,f8,g1@red"]
         );
         assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
         assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
@@ -8289,27 +8359,28 @@ mod tests {
         rig.exec("sub f3");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1@255", "F5,F6,F8,g1@red"],
-            "sub f3 must leave group g1 unsplit (Phase 1)"
+            vec!["g1-f3@255", "f5,f6,f8,g1-f3@red"],
+            "sub f3 appends symbolic exclusion -f3 onto g1 (G31 / B068)"
         );
+        assert_eq!(rig.dmx(104), 0, "sub f3 must release fixture 3 dimmer immediately");
 
         rig.exec("sub f5");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1@255", "F6,F8,g1@red"]
+            vec!["g1-f3@255", "f6,f8,g1-f3@red"]
         );
 
         rig.exec("sub gTop");
-        assert_eq!(rig.proc.programmer.raw_commands, vec!["F6,F8@red"]);
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["f6,f8@red"]);
         assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [0, 0, 0]);
         assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
 
         // 2. DMX release & underlying cue reveal + /out fade timing
         let mut rig_fade = TestRig::new();
-        let mut q50 = Cue::new("q50", vec![]);
+        let mut q50 = Cue::new("50", vec![]);
         q50.priority = 50;
         q50.commands = vec!["1@100".into()];
-        rig_fade.add_cue("q50", q50);
+        rig_fade.add_cue("50", q50);
 
         rig_fade.exec("go q50");
         assert_eq!(rig_fade.dmx(1), 100);
@@ -8337,10 +8408,10 @@ mod tests {
         {
             let mut gs = rig_dot.proc.show.groups.write().unwrap();
             gs.groups.insert(
-                "g1".to_string(),
+                "1".to_string(),
                 crate::store::group_store::Group {
                     name: "Top".to_string(),
-                    heads: vec!["F1".to_string(), "F2".to_string()],
+                    fixtures: vec!["1".to_string(), "2".to_string()],
                 },
             );
         }
@@ -8353,7 +8424,7 @@ mod tests {
         rig_dot.exec("sub f1.red");
         assert_eq!(
             rig_dot.proc.programmer.raw_commands,
-            vec!["F1@255", "F1.Green@100"]
+            vec!["f1@255", "f1.Green@100"]
         );
         assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [0, 100, 0]);
         let evs = drain_events(&mut rx);
@@ -8361,7 +8432,7 @@ mod tests {
         assert!(matches!(
             &evs[0],
             EngineEvent::ProgrammerChanged { commands, .. }
-                if commands == &vec!["F1@255".to_string(), "F1.Green@100".to_string()]
+                if commands == &vec!["f1@255".to_string(), "f1.Green@100".to_string()]
         ));
 
         rig_dot.exec("clear");
@@ -8372,16 +8443,17 @@ mod tests {
         rig_dot.exec("sub f1");
         assert_eq!(
             rig_dot.proc.programmer.raw_commands,
-            vec!["g1@255", "g1@red"]
+            vec!["g1-f1@255", "g1-f1@red"]
         );
-        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig_dot.dmx(1), rig_dot.dmx(2), rig_dot.dmx(3)], [0, 0, 0]);
+        assert_eq!([rig_dot.dmx(4), rig_dot.dmx(5), rig_dot.dmx(6)], [255, 0, 0]);
 
         // 4. Blind `sub f5?` edits Blind without touching Live or emitting pgm event
         let mut rig_blind = TestRig::new();
         rig_blind.exec("f5,f6@100?");
-        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["F5,F6@100"]);
+        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["f5,f6@100"]);
         rig_blind.exec("sub f5?");
-        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["F6@100"]);
+        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["f6@100"]);
         assert_eq!(rig_blind.dmx(10), 0);
     }
 
@@ -8395,10 +8467,10 @@ mod tests {
             crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
-        let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
+        let f4 = Arc::new(Fixture::new("4", 1, profile, 0));
         for (p_name, param) in &f4.parameters {
             let pid = ee.registry.register(
-                format!("F4.{}", p_name),
+                format!("4.{}", p_name),
                 param.clone(),
                 ParamCategory::Fixture,
             );
@@ -8408,7 +8480,7 @@ mod tests {
             if let Some(cell) = f4.cells.get(ck) {
                 for (p_name, param) in &cell.parameters {
                     let pid = ee.registry.register(
-                        format!("F4.{}.{}", ck, p_name),
+                        format!("4.{}.{}", ck, p_name),
                         param.clone(),
                         ParamCategory::Fixture,
                     );
@@ -8416,7 +8488,7 @@ mod tests {
                 }
             }
         }
-        fixtures.insert("F4".to_string(), f4);
+        fixtures.insert("4".to_string(), f4);
 
         let mut raw_channels = Vec::with_capacity(512);
         for i in 0..512 {
@@ -8574,10 +8646,10 @@ mod tests {
             crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
-        let f4 = Arc::new(Fixture::new("F4", 1, profile, 0));
+        let f4 = Arc::new(Fixture::new("4", 1, profile, 0));
         for (p_name, param) in &f4.parameters {
             let pid = ee.registry.register(
-                format!("F4.{}", p_name),
+                format!("4.{}", p_name),
                 param.clone(),
                 ParamCategory::Fixture,
             );
@@ -8587,7 +8659,7 @@ mod tests {
             if let Some(cell) = f4.cells.get(ck) {
                 for (p_name, param) in &cell.parameters {
                     let pid = ee.registry.register(
-                        format!("F4.{}.{}", ck, p_name),
+                        format!("4.{}.{}", ck, p_name),
                         param.clone(),
                         ParamCategory::Fixture,
                     );
@@ -8595,7 +8667,7 @@ mod tests {
                 }
             }
         }
-        fixtures.insert("F4".to_string(), f4);
+        fixtures.insert("4".to_string(), f4);
 
         let mut raw_channels = Vec::with_capacity(512);
         for i in 0..512 {
@@ -8703,7 +8775,7 @@ mod tests {
         exec_line(&mut proc, "f4.p3@green", now, beat);
         assert_eq!(
             proc.programmer.raw_commands,
-            vec!["F4.P1,F4.P2,F4.P4..16@red", "F4.P3@green"]
+            vec!["f4.P1,f4.P2,f4.P4..16@red", "f4.P3@green"]
         );
         let dmx = render(&proc);
         assert!(dmx[2..27].iter().all(|&v| v == 0));
@@ -8720,7 +8792,7 @@ mod tests {
         exec_line(&mut proc, "sub f4.p3", now, beat);
         assert_eq!(
             proc.programmer.raw_commands,
-            vec!["F4.P1,F4.P2,F4.P4..16@red"]
+            vec!["f4.P1,f4.P2,f4.P4..16@red"]
         );
         let dmx_sub = render(&proc);
         let p3_base = 27 + 2 * 3;
@@ -8734,12 +8806,12 @@ mod tests {
         exec_line(&mut proc, "f4.p3@green", now, beat);
         assert_eq!(
             proc.programmer.raw_commands,
-            vec!["F4@red", "F4.P3@green"]
+            vec!["f4@red", "f4.P3@green"]
         );
         let dmx_ovr = render(&proc);
         assert_eq!(&dmx_ovr[p3_base..p3_base + 3], &[0, 255, 0]);
         exec_line(&mut proc, "sub f4.p3", now, beat);
-        assert_eq!(proc.programmer.raw_commands, vec!["F4@red"]);
+        assert_eq!(proc.programmer.raw_commands, vec!["f4@red"]);
         let dmx_rev = render(&proc);
         assert_eq!(&dmx_rev[p3_base..p3_base + 3], &[255, 0, 0]);
 
@@ -8772,14 +8844,14 @@ mod tests {
             (0..16).map(|p| dmx_fx[27 + p * 3]).collect();
         assert!(
             rgb_reds.len() >= 4,
-            "F4.RGB chase should spread across cells, got {:?}",
+            "4.RGB chase should spread across cells, got {:?}",
             rgb_reds
         );
 
         let beam_vals: std::collections::HashSet<u8> = dmx_fx[2..14].iter().copied().collect();
         assert!(
             beam_vals.len() >= 4,
-            "F4.Beams chase should spread across cells, got {:?}",
+            "4.Beams chase should spread across cells, got {:?}",
             beam_vals
         );
     }
@@ -8794,25 +8866,25 @@ mod tests {
             crate::engine::profile::OflProfile::load("config/profiles/stage_wash_7x12w.json")
                 .expect("stage_wash_7x12w.json should load"),
         );
-        let f1 = Arc::new(Fixture::new("F1", 1, sw_profile, 1));
+        let f1 = Arc::new(Fixture::new("1", 1, sw_profile, 1));
         for (p_name, param) in &f1.parameters {
             let pid = ee.registry.register(
-                format!("F1.{}", p_name),
+                format!("1.{}", p_name),
                 param.clone(),
                 ParamCategory::Fixture,
             );
             ptr_to_param_id.insert(Arc::as_ptr(param) as usize, pid);
         }
-        fixtures.insert("F1".to_string(), f1);
+        fixtures.insert("1".to_string(), f1);
 
         let bar_profile = Arc::new(
             crate::engine::profile::OflProfile::load("config/profiles/3in1_pixel_bar.json")
                 .expect("3in1_pixel_bar.json should load"),
         );
-        let f2 = Arc::new(Fixture::new("F2", 21, bar_profile, 0));
+        let f2 = Arc::new(Fixture::new("2", 21, bar_profile, 0));
         for (p_name, param) in &f2.parameters {
             let pid = ee.registry.register(
-                format!("F2.{}", p_name),
+                format!("2.{}", p_name),
                 param.clone(),
                 ParamCategory::Fixture,
             );
@@ -8822,7 +8894,7 @@ mod tests {
             if let Some(cell) = f2.cells.get(ck) {
                 for (p_name, param) in &cell.parameters {
                     let pid = ee.registry.register(
-                        format!("F2.{}.{}", ck, p_name),
+                        format!("2.{}.{}", ck, p_name),
                         param.clone(),
                         ParamCategory::Fixture,
                     );
@@ -8830,7 +8902,7 @@ mod tests {
                 }
             }
         }
-        fixtures.insert("F2".to_string(), f2);
+        fixtures.insert("2".to_string(), f2);
 
         let mut raw_channels = Vec::with_capacity(512);
         for i in 0..512 {
@@ -8932,7 +9004,7 @@ mod tests {
 
         add_cue(
             &proc,
-            "q1",
+            "1",
             vec![
                 "f1.pan@255/1s".into(),
                 "f1@full".into(),
@@ -8971,7 +9043,7 @@ mod tests {
         // Part B: 3in1_pixel_bar (75ch map + cell/range/group cue + chase spread + isolation)
         add_cue(
             &proc,
-            "qbar",
+            "236",
             vec![
                 "f2@full".into(),
                 "f2.beams@Warm_White".into(),
@@ -8980,7 +9052,7 @@ mod tests {
                 "f2.p8@Green".into(),
             ],
         );
-        exec_line(&mut proc, "go qbar", now, beat);
+        exec_line(&mut proc, "go q236", now, beat);
         let dmx_bar = render(&proc);
         assert_eq!(dmx_bar[20], 255);
         assert_eq!(dmx_bar[21], 0);
@@ -9005,7 +9077,7 @@ mod tests {
             (0..16).map(|p| dmx_chase[47 + p * 3 + 2]).collect();
         assert!(
             blue_vals.len() >= 4,
-            "F2.RGB blue chase should spread sequentially across cells, got {:?}",
+            "2.RGB blue chase should spread sequentially across cells, got {:?}",
             blue_vals
         );
         assert_eq!(dmx_chase[69], 255, "P8 Green must remain untouched");
@@ -9023,7 +9095,7 @@ mod tests {
         let mut rig = TestRig::new();
         rig.proc.attach_event_bus(tx, snapshot);
         rig.proc.show.patch.write().unwrap().fixtures.insert(
-            "F1".into(),
+            "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "Wash1".into(),
                 address: 1,
@@ -9043,7 +9115,7 @@ mod tests {
         // 1. Live non-empty (active cue) -> reload refused, state untouched
         let mut q1 = Cue::new("Live", vec![]);
         q1.commands = vec!["1@100".into()];
-        rig.add_cue("q1", q1);
+        rig.add_cue("1", q1);
         rig.exec("go q1");
         assert!(!rig.proc.is_live_empty());
         assert!(rig.proc.reload(LoadTarget::Show, Some(std::path::Path::new("config/show"))).is_err());
@@ -9054,7 +9126,7 @@ mod tests {
 
         // 2. Live non-empty (active cue list) -> reload refused
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s1".into(),
+            "1".into(),
             CueList {
                 name: "Seq1".into(),
                 priority: 50,
@@ -9063,7 +9135,7 @@ mod tests {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
-                cues: vec![CueListStepConfig::Simple("q1".into())],
+                cues: vec![CueListStepConfig::Simple("1".into())],
             },
         );
         rig.exec("go s1");
@@ -9084,7 +9156,7 @@ mod tests {
         rig.proc.handle(
             vec![SystemCommand::AddCue {
                 workspace: "blind".into(),
-                cue: CueOrId::Id("q1".into()),
+                cue: CueOrId::Id("1".into()),
                 playback: None,
                 timing: TimingSpec::default(),
             }],
@@ -9100,7 +9172,7 @@ mod tests {
         ));
         std::fs::write(
             &tmp_cues,
-            r#"{"cues":{"q99":{"name":"ReloadedCue","commands":["f1@red"]}}}"#,
+            r#"{"cues":{"99":{"name":"ReloadedCue","commands":["f1@red"]}}}"#,
         )
         .unwrap();
         rig.proc
@@ -9108,7 +9180,7 @@ mod tests {
             .expect("single-store reload should succeed when Live is empty");
         let _ = std::fs::remove_file(&tmp_cues);
         assert!(rig.proc.blind.commands.is_empty());
-        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q99"));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("99"));
         let evs = drain_events(&mut rx);
         assert!(evs.contains(&EngineEvent::ShowReloaded));
 
@@ -9123,7 +9195,7 @@ mod tests {
             .reload(LoadTarget::Store(StoreKind::Cues), Some(&bad_cues))
             .is_err());
         let _ = std::fs::remove_file(&bad_cues);
-        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q99"));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("99"));
 
         // 5. Full-show `.zip` reload moves F1 to DMX address 20 and updates shared/parser/render state
         let tmp_zip = std::env::temp_dir().join(format!(
@@ -9132,7 +9204,7 @@ mod tests {
         ));
         rig.proc.show.patch.write().unwrap().fixtures.clear();
         rig.proc.show.patch.write().unwrap().fixtures.insert(
-            "F1".into(),
+            "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "MovedWash".into(),
                 address: 20,
@@ -9142,7 +9214,7 @@ mod tests {
         );
         rig.proc.show.export_to_zip(&tmp_zip).unwrap();
         // Restore old address locally before reloading from zip
-        rig.proc.show.patch.write().unwrap().fixtures.get_mut("F1").unwrap().address = 1;
+        rig.proc.show.patch.write().unwrap().fixtures.get_mut("1").unwrap().address = 1;
 
         let shared_fix_handle = rig.proc.shared_fixtures.clone();
         rig.proc
@@ -9150,10 +9222,10 @@ mod tests {
             .expect("full-show zip reload should succeed");
         let _ = std::fs::remove_file(&tmp_zip);
 
-        assert_eq!(rig.proc.fixtures["F1"].address, 20);
-        assert_eq!(shared_fix_handle.read().unwrap()["F1"].address, 20);
+        assert_eq!(rig.proc.fixtures["1"].address, 20);
+        assert_eq!(shared_fix_handle.read().unwrap()["1"].address, 20);
         assert_eq!(
-            rig.proc.parser_state.lock().unwrap().fixtures.as_ref().unwrap()["F1"].address,
+            rig.proc.parser_state.lock().unwrap().fixtures.as_ref().unwrap()["1"].address,
             20
         );
         let evs = drain_events(&mut rx);
@@ -9172,7 +9244,7 @@ mod tests {
         let mut rig = TestRig::new();
         rig.proc.attach_event_bus(tx, snapshot);
         rig.proc.show.patch.write().unwrap().fixtures.insert(
-            "F1".into(),
+            "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "Wash1".into(),
                 address: 20,
@@ -9182,7 +9254,7 @@ mod tests {
         );
         let mut q_zip = Cue::new("ZipCue", vec![]);
         q_zip.commands = vec!["f1@255".into()];
-        rig.proc.show.cues.write().unwrap().cues.insert("q_zip".into(), q_zip);
+        rig.proc.show.cues.write().unwrap().cues.insert("231".into(), q_zip);
 
         let base = std::env::temp_dir().join(format!("svetd_b042_show_{}", uuid::Uuid::new_v4()));
         let zip_path = std::path::PathBuf::from(format!("{}.zip", base.display()));
@@ -9193,7 +9265,7 @@ mod tests {
             let mut patch = rig.proc.show.patch.write().unwrap();
             patch.fixtures.clear();
             patch.fixtures.insert(
-                "F1".into(),
+                "1".into(),
                 crate::engine::patch::PatchEntry {
                     name: "Old1".into(),
                     address: 1,
@@ -9202,7 +9274,7 @@ mod tests {
                 },
             );
             patch.fixtures.insert(
-                "F2".into(),
+                "2".into(),
                 crate::engine::patch::PatchEntry {
                     name: "Old2".into(),
                     address: 4,
@@ -9226,7 +9298,7 @@ mod tests {
         assert!(!rig.proc.is_live_empty());
         rig.exec(&format!("load show \"{}\"", base.display()));
         assert!((rig.ch(1) - 100.0).abs() < 1e-2);
-        assert!(rig.proc.show.patch.read().unwrap().fixtures.contains_key("F2"));
+        assert!(rig.proc.show.patch.read().unwrap().fixtures.contains_key("2"));
         let refused_evs = drain_events(&mut rx);
         assert!(!refused_evs.contains(&EngineEvent::ShowReloaded));
         assert!(refused_evs
@@ -9243,7 +9315,7 @@ mod tests {
         assert!(loaded_evs
             .iter()
             .any(|ev| matches!(ev, EngineEvent::Info(m) if m.starts_with("Loaded show from "))));
-        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q_zip"));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("231"));
         assert!(parse_command_line("f1@255", &rig.proc.parser_state).is_ok());
         assert!(
             parse_command_line("f2@255", &rig.proc.parser_state).is_err(),
@@ -9259,7 +9331,7 @@ mod tests {
         rig.step_to(0.2);
         rig.proc.show.cues.write().unwrap().cues.clear();
         rig.exec(&format!("load cues \"{}\"", zip_path.display()));
-        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("q_zip"));
+        assert!(rig.proc.show.cues.read().unwrap().cues.contains_key("231"));
         assert!(drain_events(&mut rx).contains(&EngineEvent::ShowReloaded));
 
         // 4. `load patch "<temp_patch_without_ext>"` uses `.json` shorthand and updates DMX address
@@ -9270,11 +9342,11 @@ mod tests {
         let patch_json = std::path::PathBuf::from(format!("{}.json", patch_base.display()));
         std::fs::write(
             &patch_json,
-            r#"{"fixtures":{"F1":{"name":"Moved30","address":30,"profile":"generic_rgb","mode":0}}}"#,
+            r#"{"fixtures":{"1":{"name":"Moved30","address":30,"profile":"generic_rgb","mode":0}}}"#,
         )
         .unwrap();
         rig.exec(&format!("load patch \"{}\"", patch_base.display()));
-        assert_eq!(rig.proc.fixtures["F1"].address, 30);
+        assert_eq!(rig.proc.fixtures["1"].address, 30);
         rig.exec("f1@255");
         rig.exec("f1.red@180");
         assert_eq!(rig.dmx(20), 0);
@@ -9343,10 +9415,10 @@ mod tests {
 
         // 2. Stored group named "All" takes precedence over virtual gAll (both CLI and pre-parsed cues)
         rig.proc.show.groups.write().unwrap().groups.insert(
-            "g_all".into(),
+            "9".into(),
             Group {
                 name: "All".into(),
-                heads: vec!["F1".into()],
+                fixtures: vec!["1".into()],
             },
         );
         rig.exec("gAll@100");
@@ -9359,12 +9431,12 @@ mod tests {
         let cue = Cue::new_untimed(
             "VirtualAllRef",
             vec![Command::At {
-                target: Target::Groups(vec!["gAll".into()]),
+                target: Target::Groups(vec![crate::engine::target::GroupSelector::simple("gAll")]),
                 value: AtValue::Level(150.0),
             }],
         );
-        rig.add_cue("q_all", cue);
-        rig.exec("go q_all");
+        rig.add_cue("203", cue);
+        rig.exec("go q203");
         assert!((rig.f1_param("Dimmer") - 150.0).abs() < 1e-2);
         assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
         assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
@@ -9389,15 +9461,15 @@ mod tests {
         };
         let fx_a = parse_fx("f1@fx(bell,h=40%,t=1s,op=abs)", &rig.proc.parser_state);
         let fx_b = parse_fx("f1@fx(bell,h=20%,t=1s,op=add)", &rig.proc.parser_state);
-        rig.add_cue("q1", Cue::new("FxA", fx_a));
-        rig.add_cue("q2", Cue::new("FxB", fx_b));
+        rig.add_cue("1", Cue::new("FxA", fx_a));
+        rig.add_cue("2", Cue::new("FxB", fx_b));
         rig.add_cue(
-            "q3",
+            "3",
             Cue::new(
                 "Combo",
                 vec![
-                    TimedCommand::untimed(Command::IncludeCue { cue: "q1".into() }),
-                    TimedCommand::untimed(Command::IncludeCue { cue: "q2".into() }),
+                    TimedCommand::untimed(Command::IncludeCue { cue: "1".into() }),
+                    TimedCommand::untimed(Command::IncludeCue { cue: "2".into() }),
                 ],
             ),
         );
@@ -9441,11 +9513,11 @@ mod tests {
         {
             let s = snap.read().unwrap();
             assert_eq!(
-                s.cues.get("q3").copied(),
+                s.cues.get("3").copied(),
                 Some(crate::engine::events::LifecycleState::Active)
             );
-            assert!(!s.cues.contains_key("q1"));
-            assert!(!s.cues.contains_key("q2"));
+            assert!(!s.cues.contains_key("1"));
+            assert!(!s.cues.contains_key("2"));
         }
 
         // `stop q3` cleanly removes both q3.q1 and q3.q2 back to default
@@ -9460,46 +9532,46 @@ mod tests {
     fn test_b043_cuelist_master_scales_included_child_cue_and_releases_on_advance() {
         let mut rig = TestRig::new();
         rig.add_cue(
-            "q1",
+            "1",
             Cue::new_untimed(
                 "Inner1",
                 vec![Command::At {
-                    target: Target::Fixtures(vec!["F1".into()]),
+                    target: Target::Fixtures(vec!["1".into()]),
                     value: AtValue::Level(200.0),
                 }],
             ),
         );
         rig.add_cue(
-            "q2",
+            "2",
             Cue::new_untimed(
                 "Inner2",
                 vec![Command::At {
-                    target: Target::Fixtures(vec!["F1".into()]),
+                    target: Target::Fixtures(vec!["1".into()]),
                     value: AtValue::Level(100.0),
                 }],
             ),
         );
         rig.add_cue(
-            "q3",
+            "3",
             Cue::new(
                 "Outer1",
                 vec![TimedCommand::untimed(Command::IncludeCue {
-                    cue: "q1".into(),
+                    cue: "1".into(),
                 })],
             ),
         );
         rig.add_cue(
-            "q4",
+            "4",
             Cue::new(
                 "Outer2",
                 vec![TimedCommand::untimed(Command::IncludeCue {
-                    cue: "q2".into(),
+                    cue: "2".into(),
                 })],
             ),
         );
 
         rig.proc.show.cuelists.write().unwrap().lists.insert(
-            "s_child".into(),
+            "108".into(),
             crate::store::cue_list_store::CueList {
                 name: "ChildList".into(),
                 priority: 50,
@@ -9509,14 +9581,14 @@ mod tests {
                 ease_out: None,
                 override_times: false,
                 cues: vec![
-                    crate::store::cue_list_store::CueListStepConfig::Simple("q3".into()),
-                    crate::store::cue_list_store::CueListStepConfig::Simple("q4".into()),
+                    crate::store::cue_list_store::CueListStepConfig::Simple("3".into()),
+                    crate::store::cue_list_store::CueListStepConfig::Simple("4".into()),
                 ],
             },
         );
 
         // Start s_child with a 2s master ease_in -> at t=1.0s master is 0.5 so F1 = 200 * 0.5 = 100
-        rig.exec("go s_child/2s");
+        rig.exec("go s108/2s");
         rig.step_to(1.0);
         let mid = rig.f1_param("Dimmer");
         assert!(
@@ -9534,7 +9606,7 @@ mod tests {
         );
 
         // Advance to step 1 (q4 includes q2=100) -> stale child origin s_child.q3.q1 must NOT linger
-        rig.exec("next s_child");
+        rig.exec("next s108");
         rig.step_to(2.1);
         assert!(
             (rig.f1_param("Dimmer") - 100.0).abs() < 2.0,
@@ -9547,11 +9619,11 @@ mod tests {
     fn test_b043_sub_target_in_programmer_preserves_included_child_cue() {
         let mut rig = TestRig::new();
         rig.add_cue(
-            "q1",
+            "1",
             Cue::new_untimed(
                 "ChildStatic",
                 vec![Command::At {
-                    target: Target::Fixtures(vec!["F1".into()]),
+                    target: Target::Fixtures(vec!["1".into()]),
                     value: AtValue::Level(200.0),
                 }],
             ),
@@ -9606,29 +9678,29 @@ mod tests {
             ease_param: None,
         };
         rig.add_cue(
-            "q_alt",
+            "204",
             Cue::new_untimed(
                 "AltWave",
                 vec![Command::At {
-                    target: Target::Fixtures(vec!["F1".into()]),
+                    target: Target::Fixtures(vec!["1".into()]),
                     value: AtValue::Effect(alt_spec),
                 }],
             ),
         );
 
-        rig.exec("go q_alt");
+        rig.exec("go q204");
         rig.step_to(0.2);
         let fwd_val = rig.f1_param("Dimmer");
         assert!(fwd_val < 100.0, "First Alternate run should be Forward (RampUp at 0.2 -> ~51), got {}", fwd_val);
 
-        rig.exec("stop q_alt");
+        rig.exec("stop q204");
         rig.step_to(1.0); // aligned at 1.0s
-        rig.exec("go q_alt");
+        rig.exec("go q204");
         rig.step_to(1.2);
         let bwd_val = rig.f1_param("Dimmer");
         assert!(bwd_val > 150.0, "Second Alternate run should be Backward (RampUp at 0.2 -> ~204), got {}", bwd_val);
 
-        rig.exec("stop q_alt");
+        rig.exec("stop q204");
         rig.step_to(2.0);
 
         // 2. Finite `once` Wave cue transitions Active -> Inactive automatically upon retirement
@@ -9652,20 +9724,20 @@ mod tests {
             ease_param: None,
         };
         rig.add_cue(
-            "q_once",
+            "223",
             Cue::new_untimed(
                 "OnceWave",
                 vec![Command::At {
-                    target: Target::Fixtures(vec!["F1".into(), "F2".into()]),
+                    target: Target::Fixtures(vec!["1".into(), "2".into()]),
                     value: AtValue::Effect(once_spec),
                 }],
             ),
         );
 
-        rig.exec("go q_once");
+        rig.exec("go q223");
         rig.step_to(2.5);
         assert_eq!(
-            rig.proc.state_snapshot().read().unwrap().cues.get("q_once").copied(),
+            rig.proc.state_snapshot().read().unwrap().cues.get("223").copied(),
             Some(LifecycleState::Active)
         );
         assert!(rig.f1_param("Dimmer") > 200.0);
@@ -9674,7 +9746,7 @@ mod tests {
         rig.step_to(3.6);
         assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
         assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
-        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("q_once"));
+        assert!(!rig.proc.state_snapshot().read().unwrap().cues.contains_key("223"));
     }
 
     #[test]
@@ -9708,7 +9780,7 @@ mod tests {
             width: 100.0,
             ease_param: None,
         };
-        let target_f12 = Target::Fixtures(vec!["F1".into(), "F2".into()]);
+        let target_f12 = Target::Fixtures(vec!["1".into(), "2".into()]);
 
         // 1. Add Wave to Programmer, then apply consecutive FxControl mutations -> folds in place!
         let add_wave = SystemCommand::AddCue {
@@ -9773,7 +9845,7 @@ mod tests {
             cue: CueOrId::Cue(Cue::new_untimed(
                 "Partial",
                 vec![Command::FxControl {
-                    target: Target::Fixtures(vec!["F1".into()]),
+                    target: Target::Fixtures(vec!["1".into()]),
                     control: FxControl::Reverse,
                 }],
             )),
@@ -9798,7 +9870,7 @@ mod tests {
         rig.exec("clear pgm");
         rig.step_to(0.2);
         rig.add_cue(
-            "q_wave",
+            "230",
             Cue::new_untimed(
                 "LiveWave",
                 vec![Command::At {
@@ -9808,7 +9880,7 @@ mod tests {
             ),
         );
         rig.add_cue(
-            "q_mod",
+            "221",
             Cue::new_untimed(
                 "LiveMod",
                 vec![Command::FxControl {
@@ -9820,10 +9892,10 @@ mod tests {
             ),
         );
 
-        rig.exec("go q_wave");
+        rig.exec("go q230");
         rig.step_to(0.3);
         assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-1);
-        rig.exec("go q_mod");
+        rig.exec("go q221");
         assert!((rig.f1_param("Dimmer") - 127.5).abs() < 1.0);
         assert!((rig.f2_param("Dimmer") - 127.5).abs() < 1.0);
     }
@@ -9851,7 +9923,7 @@ mod tests {
         ));
         std::fs::write(
             &tmp_bindings,
-            r#"{"levels":{"ch2.lvl.1":{"kind":"playback","id":"PB1"}},"buttons":{}}"#,
+            r#"{"levels":{"ch2.lvl.1":{"kind":"playback","id":"1"}},"buttons":{}}"#,
         )
         .unwrap();
 
@@ -9944,5 +10016,306 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, EngineEvent::Warn(m) if m.contains("Unknown MIDI device 'nope'"))));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_b066_group_step_and_offset_execution_and_pgm() {
+        use crate::store::group_store::Group;
+
+        let mut rig = TestRig::new();
+        rig.proc.show.groups.write().unwrap().groups.insert(
+            "1".into(),
+            Group {
+                name: "Rig".into(),
+                fixtures: vec!["1".into(), "2".into(), "3".into()],
+            },
+        );
+
+        // g1*2 -> [1, 3]; g1*2+1 -> [2]
+        rig.exec("g1*2@full");
+        rig.exec("g1*2@red");
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+        assert_eq!(rig.dmx(104), 255);
+        assert_eq!([rig.dmx(105), rig.dmx(106), rig.dmx(107)], [255, 0, 0]);
+
+        // g1*2+1 stays separate in Programmer and targets fixture 2
+        rig.exec("g1*2+1@full");
+        rig.exec("g1*2+1@blue");
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 255]);
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1*2@255", "g1*2@red", "g1*2+1@255", "g1*2+1@blue"]
+        );
+
+        // Updating g1*2@green replaces only g1*2@red
+        rig.exec("g1*2@green");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1*2@255", "g1*2+1@255", "g1*2+1@blue", "g1*2@green"]
+        );
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [0, 255, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 255]);
+
+        // `sub g1*2` removes g1*2 and keeps g1*2+1
+        rig.exec("sub g1*2");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1*2+1@255", "g1*2+1@blue"]
+        );
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [0, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 255]);
+
+        // gAll*2 resolves in numeric order ([1, 3])
+        rig.exec("clear all");
+        rig.exec("gAll*2@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 255.0).abs() < 1e-2);
+
+        // Stored cue with g1*2@full + g1*2@red resolves dynamically after group reorder/edit
+        let mut q = Cue::new("DynStep", vec![]);
+        q.commands = vec!["g1*2@full".into(), "g1*2@red".into()];
+        rig.add_cue("1", q);
+        rig.exec("clear all");
+        rig.proc.show.groups.write().unwrap().groups.get_mut("1").unwrap().fixtures =
+            vec!["2".into(), "1".into()];
+        rig.exec("go q1");
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [0, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
+    }
+
+    #[test]
+    fn test_b067_group_exclusions_step_before_exclude_and_dynamic() {
+        use crate::store::group_store::Group;
+
+        let mut rig = TestRig::new();
+        {
+            let mut gs = rig.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "1".into(),
+                Group {
+                    name: "Rig".into(),
+                    fixtures: vec!["1".into(), "2".into(), "3".into()],
+                },
+            );
+            gs.groups.insert(
+                "2".into(),
+                Group {
+                    name: "Skip".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+        }
+
+        // g1-f2 lights 1 & 3, leaves 2 dark
+        rig.exec("g1-f2@full");
+        rig.exec("g1-f2@red");
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+        assert_eq!(rig.dmx(104), 255);
+        assert_eq!([rig.dmx(105), rig.dmx(106), rig.dmx(107)], [255, 0, 0]);
+
+        // Step BEFORE exclude: on g1=[1, 2, 3], g1*2=[1, 3]; excluding 2 is a no-op
+        rig.exec("clear all");
+        rig.exec("g1*2-f2@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 255.0).abs() < 1e-2);
+
+        // g1*2-f3 -> [1] only
+        rig.exec("clear all");
+        rig.exec("g1*2-f3@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+
+        // Dynamic g1-g2 reflects edits to g2 when re-triggering stored cue
+        let mut q = Cue::new("DynEx", vec![]);
+        q.commands = vec!["g1-g2@full".into()];
+        rig.add_cue("1", q);
+        rig.exec("clear all");
+        rig.exec("go q1");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 255.0).abs() < 1e-2);
+
+        rig.exec("clear all");
+        rig.proc.show.groups.write().unwrap().groups.get_mut("2").unwrap().fixtures =
+            vec!["1".into(), "3".into()];
+        rig.exec("go q1");
+        assert!((rig.f1_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+
+        // gAll-f2, g1-f2.red, and union re-add g1-f2,f2
+        rig.exec("clear all");
+        rig.exec("gAll-f2@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 255.0).abs() < 1e-2);
+
+        rig.exec("clear all");
+        rig.exec("g1-f2.red@100");
+        assert!((rig.f1_param("Red") - 100.0).abs() < 1e-2);
+        assert!((rig.f2_param("Red") - 0.0).abs() < 1e-2);
+        assert!((rig.f3_param("Red") - 100.0).abs() < 1e-2);
+
+        rig.exec("clear all");
+        rig.exec("g1-f2,f2@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 255.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_b068_sub_group_exclusion_normalization_and_live_release() {
+        use crate::store::group_store::Group;
+
+        let setup_rig = || {
+            let rig = TestRig::new();
+            {
+                let mut gs = rig.proc.show.groups.write().unwrap();
+                gs.groups.insert(
+                    "1".into(),
+                    Group {
+                        name: "Rig".into(),
+                        fixtures: vec!["1".into(), "2".into(), "3".into()],
+                    },
+                );
+                gs.groups.insert(
+                    "2".into(),
+                    Group {
+                        name: "Mid".into(),
+                        fixtures: vec!["2".into()],
+                    },
+                );
+            }
+            rig
+        };
+
+        // 1. Basic `sub f2` -> `g1-f2`, idempotent repeat, draining last members drops command
+        let mut rig = setup_rig();
+        rig.exec("g1@full");
+        rig.exec("g1@red");
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
+
+        rig.exec("sub f2");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1-f2@255", "g1-f2@red"]
+        );
+        assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [0, 0, 0]);
+        assert_eq!(rig.dmx(104), 255);
+
+        // Repeating `sub f2` is a no-op
+        rig.exec("sub f2");
+        assert_eq!(
+            rig.proc.programmer.raw_commands,
+            vec!["g1-f2@255", "g1-f2@red"]
+        );
+
+        // Save & reload parity
+        rig.proc.handle(
+            vec![SystemCommand::SaveProgrammer {
+                name: "ExclCue".into(),
+                id: Some("10".into()),
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+        let saved = rig.proc.show.cues.read().unwrap().cues["10"].clone();
+        assert_eq!(saved.commands, vec!["g1-f2@255", "g1-f2@red"]);
+        let mut reloaded = Cue::new("Reloaded", vec![]);
+        reloaded.commands = saved.commands.clone();
+        reloaded.parse_raw_commands(&ParserState::default());
+        assert_eq!(reloaded.parsed_commands, saved.parsed_commands);
+
+        // Emptying remaining members removes the group commands cleanly
+        rig.exec("sub f1");
+        rig.exec("sub f3");
+        assert!(rig.proc.programmer.raw_commands.is_empty());
+        assert_eq!([rig.dmx(1), rig.dmx(4), rig.dmx(104)], [0, 0, 0]);
+
+        // 2. Stepped group: `sub f2` (not in g1*2) is no-op; `sub f3` -> `g1*2-f3`
+        let mut rig_step = setup_rig();
+        rig_step.exec("g1*2@full");
+        rig_step.exec("g1*2@red");
+        rig_step.exec("sub f2");
+        assert_eq!(
+            rig_step.proc.programmer.raw_commands,
+            vec!["g1*2@255", "g1*2@red"]
+        );
+        rig_step.exec("sub f3");
+        assert_eq!(
+            rig_step.proc.programmer.raw_commands,
+            vec!["g1*2-f3@255", "g1*2-f3@red"]
+        );
+        assert_eq!([rig_step.dmx(1), rig_step.dmx(2), rig_step.dmx(3)], [255, 0, 0]);
+        assert_eq!(rig_step.dmx(104), 0);
+
+        // 3. Group-from-group: `gAll@red` + `sub g2` -> `gAll-g2`
+        let mut rig_gg = setup_rig();
+        rig_gg.exec("gAll@full");
+        rig_gg.exec("gAll@red");
+        rig_gg.exec("sub g2");
+        assert_eq!(
+            rig_gg.proc.programmer.raw_commands,
+            vec!["gAll-g2@255", "gAll-g2@red"]
+        );
+        assert_eq!([rig_gg.dmx(1), rig_gg.dmx(2), rig_gg.dmx(3)], [255, 0, 0]);
+        assert_eq!([rig_gg.dmx(4), rig_gg.dmx(5), rig_gg.dmx(6)], [0, 0, 0]);
+        assert_eq!(rig_gg.dmx(104), 255);
+
+        // 4. Release fade timing reveals underlying Cue smoothly
+        let mut rig_fade = setup_rig();
+        let mut q1 = Cue::new("BlueBase", vec![]);
+        q1.priority = 50;
+        q1.commands = vec!["f2@full".into(), "f2@blue".into()];
+        rig_fade.add_cue("1", q1);
+        rig_fade.exec("go q1");
+        assert_eq!([rig_fade.dmx(4), rig_fade.dmx(5), rig_fade.dmx(6)], [0, 0, 255]);
+
+        rig_fade.exec("g1@full");
+        rig_fade.exec("g1@red");
+        assert_eq!([rig_fade.dmx(4), rig_fade.dmx(5), rig_fade.dmx(6)], [255, 0, 0]);
+
+        rig_fade.exec("sub f2/1s");
+        assert_eq!(
+            rig_fade.proc.programmer.raw_commands,
+            vec!["g1-f2@255", "g1-f2@red"]
+        );
+        rig_fade.step_to(0.5);
+        assert!((rig_fade.dmx(4) as i32 - 127).abs() <= 6, "f2 red mid got {}", rig_fade.dmx(4));
+        assert!((rig_fade.dmx(6) as i32 - 127).abs() <= 6, "f2 blue mid got {}", rig_fade.dmx(6));
+        rig_fade.step_to(1.05);
+        assert_eq!([rig_fade.dmx(4), rig_fade.dmx(5), rig_fade.dmx(6)], [0, 0, 255]);
+        assert_eq!([rig_fade.dmx(1), rig_fade.dmx(2), rig_fade.dmx(3)], [255, 0, 0]);
+
+        // 5. Multi-param split on group: `g1.red.green@100` + `sub f2.red`
+        let mut rig_mp = setup_rig();
+        rig_mp.exec("g1.red.green@100");
+        rig_mp.exec("sub f2.red");
+        assert_eq!(
+            rig_mp.proc.programmer.raw_commands,
+            vec!["g1-f2.Red.Green@100", "f2.Green@100"]
+        );
+        assert!((rig_mp.f1_param("Red") - 100.0).abs() < 1e-2);
+        assert!((rig_mp.f1_param("Green") - 100.0).abs() < 1e-2);
+        assert!((rig_mp.f2_param("Red") - 0.0).abs() < 1e-2);
+        assert!((rig_mp.f2_param("Green") - 100.0).abs() < 1e-2);
+        assert!((rig_mp.f3_param("Red") - 100.0).abs() < 1e-2);
+        assert!((rig_mp.f3_param("Green") - 100.0).abs() < 1e-2);
+
+        // 6. Blind workspace: `g1@red?` + `sub f2?` leaves Live untouched
+        let mut rig_blind = setup_rig();
+        rig_blind.exec("g1@red?");
+        rig_blind.exec("sub f2?");
+        assert_eq!(rig_blind.proc.blind.raw_commands, vec!["g1-f2@red"]);
+        assert_eq!(rig_blind.dmx(1), 0);
+        assert_eq!(rig_blind.dmx(4), 0);
     }
 }
