@@ -126,7 +126,7 @@ impl PlaybackManager {
         cli_timing: &TimingSpec,
     ) -> Option<SequenceAction> {
         if let Some(active) = self.active_lists.get_mut(list_name) {
-            if playback_name.is_none() {
+            if active.seq_phase != SequencePhase::Releasing {
                 if active.paused {
                     active.paused = false;
                     active.start_time = now;

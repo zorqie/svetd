@@ -7,6 +7,7 @@ pub mod patch;
 pub mod playback;
 pub mod processor;
 pub mod profile;
+mod store_mut;
 pub mod target;
 pub mod workspace;
 
@@ -23,7 +24,8 @@ use crate::engine::processor::CommandProcessor;
 use crate::engine::{command::SystemCommand, profile::OflProfile};
 use crate::store::show::Show;
 use crate::{
-    output::artnet::ArtNetSender,
+    output::config::OutputsConfig,
+    output::manager::{OutputManager, SharedOutputManager},
     param::FloatParam,
     timing::Timer,
 };
@@ -31,21 +33,30 @@ use crate::{
 pub fn render_frame(
     fixtures: &HashMap<String, Arc<Fixture>>,
     raw_channels: &[Arc<FloatParam>],
-    out: &mut [u8],
+    out: &mut [[u8; 512]],
 ) {
-    let mut fixture_data = [0u8; 512];
-    let mut fixture_times = [0u64; 512];
+    let num_universes = out.len();
+    let mut fixture_data = vec![[0u8; 512]; num_universes];
+    let mut fixture_times = vec![[0u64; 512]; num_universes];
 
     for f in fixtures.values() {
-        f.render(&mut fixture_data, &mut fixture_times);
+        if f.universe >= 1 && (f.universe as usize) <= num_universes {
+            let u_idx = (f.universe - 1) as usize;
+            f.render(&mut fixture_data[u_idx], &mut fixture_times[u_idx]);
+        }
     }
 
-    for i in 0..512.min(out.len()).min(raw_channels.len()) {
-        let raw_time = raw_channels[i].last_updated();
-        if raw_time > fixture_times[i] {
-            out[i] = raw_channels[i].load() as u8;
-        } else {
-            out[i] = fixture_data[i];
+    for u_idx in 0..num_universes {
+        let base = u_idx * 512;
+        for i in 0..512 {
+            let raw_idx = base + i;
+            if raw_idx < raw_channels.len()
+                && raw_channels[raw_idx].last_updated() > fixture_times[u_idx][i]
+            {
+                out[u_idx][i] = raw_channels[raw_idx].load() as u8;
+            } else {
+                out[u_idx][i] = fixture_data[u_idx][i];
+            }
         }
     }
 }
@@ -102,6 +113,7 @@ fn parse_button_command(
             default_time_unit: st.default_time_unit,
             fixture_cells: st.fixture_cells.clone(),
             fixtures: st.fixtures.clone(),
+            universe_count: st.universe_count,
             ..Default::default()
         }
     };
@@ -447,6 +459,8 @@ pub struct Engine {
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub show: Arc<Show>,
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
+    pub universe_count: usize,
+    pub outputs_config: OutputsConfig,
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
     pub settings: crate::settings::Settings,
@@ -457,6 +471,7 @@ pub struct Engine {
 pub(crate) fn hydrate_fixtures(
     patch_store: &crate::engine::patch::PatchStore,
     profiles_dir: &str,
+    universe_count: usize,
 ) -> HashMap<String, Arc<Fixture>> {
     let mut fixtures: HashMap<String, Arc<Fixture>> = HashMap::new();
     let mut profiles: HashMap<String, Option<Arc<OflProfile>>> = HashMap::new();
@@ -479,15 +494,36 @@ pub(crate) fn hydrate_fixtures(
             continue;
         };
 
-        fixtures.insert(
-            id.clone(),
-            Arc::new(Fixture::new(
-                &entry.name,
-                entry.address,
-                profile,
-                entry.mode,
-            )),
+        let fixture = Fixture::new_in_universe(
+            &entry.name,
+            entry.universe,
+            entry.address,
+            profile,
+            entry.mode,
         );
+
+        if entry.universe == 0 || (entry.universe as usize) > universe_count {
+            log::warn!(
+                "Fixture '{}' ({}) patched to out-of-range universe {} (configured: 1..={})",
+                id,
+                entry.name,
+                entry.universe,
+                universe_count
+            );
+        }
+        let footprint = fixture.mode_channels.len();
+        if entry.address == 0 || (footprint > 0 && (entry.address as usize - 1 + footprint) > 512) {
+            log::warn!(
+                "Fixture '{}' ({}) at universe {} address {} ({}ch) exceeds 512-channel boundary",
+                id,
+                entry.name,
+                entry.universe,
+                entry.address,
+                footprint
+            );
+        }
+
+        fixtures.insert(id.clone(), Arc::new(fixture));
     }
 
     fixtures
@@ -557,8 +593,85 @@ pub(crate) fn build_effect_engine_and_ptrs(
     (effect_engine, ptr_to_param_id)
 }
 
+fn is_shutdown(rx: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+pub struct EngineHandle {
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    midi_manager: crate::input::midi::SharedMidiManager,
+    output_manager: SharedOutputManager,
+    timing: Arc<RwLock<Timer>>,
+    threads: Vec<(&'static str, thread::JoinHandle<()>)>,
+    shut_down: bool,
+}
+
+impl EngineHandle {
+    pub fn shutdown_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        log::info!("Shutting down svetd...");
+        let _ = self.shutdown_tx.send(true);
+
+        if let Ok(mut mgr) = self.midi_manager.lock() {
+            mgr.disconnect_all();
+        }
+
+        if let Ok(mut out_mgr) = self.output_manager.lock() {
+            out_mgr.stop_all();
+        }
+
+        for (name, handle) in self.threads.drain(..) {
+            if let Err(e) = handle.join() {
+                log::warn!("Worker thread '{}' panicked during shutdown: {:?}", name, e);
+            }
+        }
+
+        if let Ok(mut t) = self.timing.write() {
+            t.shutdown();
+        }
+        log::info!("Shutdown complete.");
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl Engine {
     pub fn new(settings: crate::settings::Settings) -> Self {
+        let outputs_config = match OutputsConfig::load_from_file(&settings.outputs.config) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "Failed to load outputs config '{}': {}; starting with default {} universes and no outputs",
+                    settings.outputs.config,
+                    e,
+                    crate::engine::bus::DEFAULT_UNIVERSE_COUNT
+                );
+                OutputsConfig::default()
+            }
+        };
+        let universe_count = outputs_config.universe_count;
         let show = Arc::new(Show::load_from_settings(
             &settings.store,
             settings.default.time_unit,
@@ -566,7 +679,11 @@ impl Engine {
 
         let fixtures = {
             let patch_store = show.patch.read().unwrap();
-            Arc::new(hydrate_fixtures(&patch_store, &settings.store.profiles_dir))
+            Arc::new(hydrate_fixtures(
+                &patch_store,
+                &settings.store.profiles_dir,
+                universe_count,
+            ))
         };
 
         let parser_state = {
@@ -578,6 +695,7 @@ impl Engine {
                 effect_store: Some(show.effects.clone()),
                 default_time_unit: settings.default.time_unit,
                 fixtures: Some(fixtures.clone()),
+                universe_count: universe_count as u16,
                 ..Default::default()
             };
             state.set_fixture_cells(&fixtures);
@@ -585,8 +703,9 @@ impl Engine {
             Arc::new(Mutex::new(state))
         };
 
-        let mut raw_channels = Vec::with_capacity(512);
-        for _ in 0..512 {
+        let total_channels = universe_count * 512;
+        let mut raw_channels = Vec::with_capacity(total_channels);
+        for _ in 0..total_channels {
             raw_channels.push(Arc::new(crate::param::FloatParam::new_with_time(0.0, 0)));
         }
 
@@ -611,6 +730,8 @@ impl Engine {
             effect_engine: Arc::new(RwLock::new(effect_engine)),
             show,
             raw_channels: Arc::new(raw_channels),
+            universe_count,
+            outputs_config,
             ptr_to_param_id: Arc::new(ptr_to_param_id),
             settings,
             playbacks,
@@ -618,45 +739,65 @@ impl Engine {
         }
     }
 
-    pub fn start(&self) {
-        let (bus, mut receivers) = crate::engine::bus::EngineBus::new();
+    #[must_use]
+    pub fn start(&self) -> EngineHandle {
+        let (bus, mut receivers) = crate::engine::bus::EngineBus::new_with_universes(self.universe_count);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+        let mut threads: Vec<(&'static str, thread::JoinHandle<()>)> = Vec::new();
 
-        let a = ArtNetSender::new(
-            &self.settings.artnet.target_ip,
-            self.settings.artnet.universe.into(),
-        );
-        a.start(Arc::clone(&bus.dmx));
+        let output_manager = Arc::new(Mutex::new(OutputManager::new(
+            self.settings.outputs.config.clone(),
+            self.outputs_config.clone(),
+        )));
+        output_manager
+            .lock()
+            .unwrap()
+            .start_all(Arc::clone(&bus.dmx));
 
         let data_clone = Arc::clone(&bus.dmx);
         let fixtures = self.fixtures.clone();
         let effect_engine_render = self.effect_engine.clone();
         let timing = self.timing.clone();
         let raw_channels = self.raw_channels.clone();
+        let universe_count = self.universe_count;
+        let shutdown_render = shutdown_rx.clone();
 
         // Render thread (~50 Hz)
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(1));
-            loop {
-                let (beat_progression, tempo) = {
-                    let mut t = timing.write().unwrap();
-                    t.tick();
-                    (t.beat_progression(), t.beats_per_minute())
-                };
+        threads.push((
+            "render",
+            thread::spawn(move || {
+                for _ in 0..20 {
+                    if is_shutdown(&shutdown_render) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let mut local_buf = vec![[0u8; 512]; universe_count];
+                loop {
+                    if is_shutdown(&shutdown_render) {
+                        break;
+                    }
+                    let (beat_progression, tempo) = {
+                        let mut t = timing.write().unwrap();
+                        t.tick();
+                        (t.beat_progression(), t.beats_per_minute())
+                    };
 
-                let mut local_buf = [0u8; 512];
-                {
-                    let current_fixtures = fixtures.read().unwrap().clone();
-                    let mut ee = effect_engine_render.write().unwrap();
-                    ee.tick(beat_progression, tempo);
-                    render_frame(&current_fixtures, &raw_channels, &mut local_buf);
+                    {
+                        let current_fixtures = fixtures.read().unwrap().clone();
+                        let mut ee = effect_engine_render.write().unwrap();
+                        ee.tick(beat_progression, tempo);
+                        render_frame(&current_fixtures, &raw_channels, &mut local_buf);
+                    }
+                    {
+                        let mut writable_data = data_clone.write().unwrap();
+                        writable_data.copy_from_slice(&local_buf);
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                {
-                    let mut writable_data = data_clone.write().unwrap();
-                    writable_data.copy_from_slice(&local_buf);
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
+            }),
+        ));
 
         let midi_manager = Arc::new(Mutex::new(crate::input::midi::MidiManager::new(
             self.settings.midi.clone(),
@@ -670,17 +811,33 @@ impl Engine {
             mgr.connect_boot_devices();
         }
 
-        crate::input::cli::start_cli_thread(bus.commands.clone(), self.parser_state.clone());
-        crate::input::web::start_web_server(
-            self.settings.web.clone(),
-            self.show.clone(),
-            self.fixtures.clone(),
-            bus.clone(),
+        crate::input::cli::start_cli_thread(
+            bus.commands.clone(),
             self.parser_state.clone(),
-            midi_manager.clone(),
+            Arc::clone(&shutdown_tx),
         );
+        threads.push((
+            "web",
+            crate::input::web::start_web_server(
+                self.settings.web.clone(),
+                self.show.clone(),
+                self.fixtures.clone(),
+                bus.clone(),
+                self.parser_state.clone(),
+                midi_manager.clone(),
+                output_manager.clone(),
+                shutdown_rx.clone(),
+            ),
+        ));
 
-        crate::input::osc::start_osc_thread(self.settings.osc.clone(), bus.clone());
+        threads.push((
+            "osc",
+            crate::input::osc::start_osc_thread(
+                self.settings.osc.clone(),
+                bus.clone(),
+                shutdown_rx.clone(),
+            ),
+        ));
         let _midi_manager_router = midi_manager.clone();
         let router_ctx = InputRouterContext {
             show: self.show.clone(),
@@ -691,13 +848,30 @@ impl Engine {
             sys_tx: bus.commands.clone(),
             sync_tx: bus.sync.clone(),
         };
+        let mut shutdown_router = shutdown_rx.clone();
 
-        thread::spawn(move || {
-            while let Some(cmd) = receivers.inputs.blocking_recv() {
-                let _keep_midi_alive = &_midi_manager_router;
-                route_input_command(cmd, &router_ctx);
-            }
-        });
+        threads.push((
+            "input_router",
+            thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let _keep_midi_alive = &_midi_manager_router;
+                    loop {
+                        let maybe_cmd = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_router) => break,
+                            cmd = receivers.inputs.recv() => cmd,
+                        };
+                        match maybe_cmd {
+                            Some(cmd) => route_input_command(cmd, &router_ctx),
+                            None => break,
+                        }
+                    }
+                });
+            }),
+        ));
 
         let mut processor = CommandProcessor::new(
             self.fixtures.clone(),
@@ -715,75 +889,105 @@ impl Engine {
         );
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
         processor.attach_midi_manager(midi_manager.clone());
+        processor.attach_output_manager(output_manager.clone());
+        processor.attach_input_tx(bus.inputs.clone());
 
         let timing_exec = self.timing.clone();
+        let mut shutdown_cmd = shutdown_rx.clone();
 
         // Command & Deadline Thread
-        thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                loop {
-                    let (beat, bpm) = {
-                        let t = timing_exec.read().unwrap();
-                        (t.beat_progression(), t.beats_per_minute())
-                    };
-                    let now = Instant::now();
-                    processor.advance(now, beat, bpm);
-
-                    let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
-                    let wait_dur = match (dl_opt, has_beat) {
-                        (Some(dl), true) => Some(
-                            dl.saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(20)),
-                        ),
-                        (Some(dl), false) => Some(dl.saturating_duration_since(Instant::now())),
-                        (None, true) => Some(Duration::from_millis(20)),
-                        (None, false) => None,
-                    };
-
-                    enum RecvOutcome {
-                        Cmds(Vec<SystemCommand>),
-                        Timeout,
-                        Closed,
-                    }
-
-                    let outcome = match wait_dur {
-                        Some(d) => match tokio::time::timeout(d, receivers.commands.recv()).await {
-                            Ok(Some(cmds)) => RecvOutcome::Cmds(cmds),
-                            Ok(None) => RecvOutcome::Closed,
-                            Err(_) => RecvOutcome::Timeout,
-                        },
-                        None => match receivers.commands.recv().await {
-                            Some(cmds) => RecvOutcome::Cmds(cmds),
-                            None => RecvOutcome::Closed,
-                        },
-                    };
-
-                    match outcome {
-                        RecvOutcome::Cmds(sys_cmds) => {
-                            let (beat, bpm) = {
-                                let t = timing_exec.read().unwrap();
-                                (t.beat_progression(), t.beats_per_minute())
-                            };
-                            let now = Instant::now();
-                            processor.advance(now, beat, bpm);
-                            processor.handle(sys_cmds, now, beat, bpm);
+        threads.push((
+            "command",
+            thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    loop {
+                        if is_shutdown(&shutdown_cmd) {
+                            break;
                         }
-                        RecvOutcome::Timeout => {
-                            let (beat, bpm) = {
-                                let t = timing_exec.read().unwrap();
-                                (t.beat_progression(), t.beats_per_minute())
-                            };
-                            processor.advance(Instant::now(), beat, bpm);
+                        let (beat, bpm) = {
+                            let t = timing_exec.read().unwrap();
+                            (t.beat_progression(), t.beats_per_minute())
+                        };
+                        let now = Instant::now();
+                        processor.advance(now, beat, bpm);
+
+                        let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
+                        let wait_dur = match (dl_opt, has_beat) {
+                            (Some(dl), true) => Some(
+                                dl.saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(20)),
+                            ),
+                            (Some(dl), false) => Some(dl.saturating_duration_since(Instant::now())),
+                            (None, true) => Some(Duration::from_millis(20)),
+                            (None, false) => None,
+                        };
+
+                        enum RecvOutcome {
+                            Cmds(Vec<SystemCommand>),
+                            Timeout,
+                            Closed,
                         }
-                        RecvOutcome::Closed => break,
+
+                        let outcome = match wait_dur {
+                            Some(d) => {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut shutdown_cmd) => RecvOutcome::Closed,
+                                    res = tokio::time::timeout(d, receivers.commands.recv()) => match res {
+                                        Ok(Some(cmds)) => RecvOutcome::Cmds(cmds),
+                                        Ok(None) => RecvOutcome::Closed,
+                                        Err(_) => RecvOutcome::Timeout,
+                                    },
+                                }
+                            }
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut shutdown_cmd) => RecvOutcome::Closed,
+                                    res = receivers.commands.recv() => match res {
+                                        Some(cmds) => RecvOutcome::Cmds(cmds),
+                                        None => RecvOutcome::Closed,
+                                    },
+                                }
+                            }
+                        };
+
+                        match outcome {
+                            RecvOutcome::Cmds(sys_cmds) => {
+                                let (beat, bpm) = {
+                                    let t = timing_exec.read().unwrap();
+                                    (t.beat_progression(), t.beats_per_minute())
+                                };
+                                let now = Instant::now();
+                                processor.advance(now, beat, bpm);
+                                processor.handle(sys_cmds, now, beat, bpm);
+                            }
+                            RecvOutcome::Timeout => {
+                                let (beat, bpm) = {
+                                    let t = timing_exec.read().unwrap();
+                                    (t.beat_progression(), t.beats_per_minute())
+                                };
+                                processor.advance(Instant::now(), beat, bpm);
+                            }
+                            RecvOutcome::Closed => break,
+                        }
                     }
-                }
-            });
-        });
+                });
+            }),
+        ));
+
+        EngineHandle {
+            shutdown_tx,
+            midi_manager,
+            output_manager,
+            timing: self.timing.clone(),
+            threads,
+            shut_down: false,
+        }
     }
 }
 
@@ -806,6 +1010,7 @@ mod tests {
             "F1".into(),
             PatchEntry {
                 name: "Valid RGB".into(),
+                universe: 1,
                 address: 1,
                 profile: "generic_rgb".into(),
                 mode: 0,
@@ -815,6 +1020,7 @@ mod tests {
             "F2".into(),
             PatchEntry {
                 name: "Corrupt Fixture".into(),
+                universe: 1,
                 address: 10,
                 profile: "corrupt".into(),
                 mode: 0,
@@ -824,6 +1030,7 @@ mod tests {
             "F3".into(),
             PatchEntry {
                 name: "Missing Fixture".into(),
+                universe: 1,
                 address: 20,
                 profile: "does_not_exist".into(),
                 mode: 0,
@@ -831,7 +1038,7 @@ mod tests {
         );
 
         let dir_str = dir.to_string_lossy().into_owned();
-        let fixtures = hydrate_fixtures(&patch, &dir_str);
+        let fixtures = hydrate_fixtures(&patch, &dir_str, 4);
 
         let _ = fs::remove_dir_all(&dir);
 
@@ -1378,5 +1585,158 @@ mod tests {
         );
         assert!(sys_rx.try_recv().is_err());
         assert!(sync_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_b082_engine_handle_shutdown_joins_workers_and_is_idempotent() {
+        let (bus, _receivers) = crate::engine::bus::EngineBus::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+
+        let missing_cfg = std::env::temp_dir()
+            .join(format!("svetd_b082_midi_{}.json", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let midi_manager = Arc::new(Mutex::new(crate::input::midi::MidiManager::new(
+            crate::settings::MidiSettings {
+                config: missing_cfg,
+                surfaces_dir: "config/surfaces".into(),
+            },
+            bus.inputs.clone(),
+        )));
+        let timing = Arc::new(RwLock::new(Timer::default()));
+        let show = Arc::new(Show::default());
+        let fixtures = Arc::new(RwLock::new(Arc::new(HashMap::new())));
+        let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState::default()));
+
+        let osc_handle = crate::input::osc::start_osc_thread(
+            crate::settings::OscSettings {
+                bind_address: "127.0.0.1".into(),
+                port: 0,
+            },
+            bus.clone(),
+            shutdown_rx.clone(),
+        );
+        let output_manager = Arc::new(Mutex::new(OutputManager::new(
+            "config/outputs.json".into(),
+            OutputsConfig::default(),
+        )));
+        let web_handle = crate::input::web::start_web_server(
+            crate::settings::WebSettings {
+                bind_address: "127.0.0.1:0".into(),
+            },
+            show,
+            fixtures,
+            bus,
+            parser_state,
+            midi_manager.clone(),
+            output_manager.clone(),
+            shutdown_rx.clone(),
+        );
+        let mut worker_rx = shutdown_rx.clone();
+        let worker_handle = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(wait_for_shutdown(&mut worker_rx));
+        });
+
+        let mut handle = EngineHandle {
+            shutdown_tx,
+            midi_manager,
+            output_manager,
+            timing,
+            threads: vec![
+                ("osc", osc_handle),
+                ("web", web_handle),
+                ("worker", worker_handle),
+            ],
+            shut_down: false,
+        };
+
+        let rx_check = handle.shutdown_receiver();
+        assert!(!*rx_check.borrow());
+
+        let t0 = Instant::now();
+        handle.shutdown();
+        let elapsed = t0.elapsed();
+        assert!(*rx_check.borrow());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "EngineHandle::shutdown took too long: {:?}",
+            elapsed
+        );
+
+        // Idempotent second call (plus Drop on exit)
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_b083_multi_universe_patch_render_and_raw_channels() {
+        let json = r#"{
+            "fixtures": {
+                "1": { "name": "U1", "address": 1, "profile": "generic_rgb", "mode": 0 },
+                "2": { "name": "U2", "universe": 2, "address": 1, "profile": "generic_rgb", "mode": 0 },
+                "3": { "name": "U3", "universe": 3, "address": 10, "profile": "generic_rgb", "mode": 0 },
+                "4": { "name": "U4", "universe": 4, "address": 5, "profile": "generic_rgb", "mode": 0 },
+                "5": { "name": "OOB", "universe": 5, "address": 1, "profile": "generic_rgb", "mode": 0 },
+                "6": { "name": "Overflow", "universe": 1, "address": 511, "profile": "generic_rgb", "mode": 0 }
+            }
+        }"#;
+        let patch = PatchStore::from_json_str(json).unwrap();
+        assert_eq!(patch.fixtures["1"].universe, 1);
+        assert_eq!(patch.fixtures["2"].universe, 2);
+        assert_eq!(patch.fixtures["3"].universe, 3);
+        assert_eq!(patch.fixtures["4"].universe, 4);
+        assert_eq!(patch.fixtures["5"].universe, 5);
+        assert_eq!(patch.fixtures["6"].universe, 1);
+
+        let fixtures = hydrate_fixtures(&patch, "config/profiles", 4);
+        assert_eq!(fixtures.len(), 6);
+        assert_eq!(fixtures["1"].universe, 1);
+        assert_eq!(fixtures["2"].universe, 2);
+
+        for (id, r, g) in [
+            ("1", 11.0, 0.0),
+            ("2", 22.0, 0.0),
+            ("3", 33.0, 0.0),
+            ("4", 44.0, 0.0),
+            ("5", 55.0, 0.0),
+            ("6", 66.0, 77.0),
+        ] {
+            let fix = &fixtures[id];
+            fix.parameters["Dimmer"].store(255.0);
+            fix.parameters["Red"].store(r);
+            fix.parameters["Green"].store(g);
+        }
+
+        let raw_channels: Vec<Arc<FloatParam>> = (0..(4 * 512))
+            .map(|_| Arc::new(FloatParam::new_with_time(0.0, 0)))
+            .collect();
+
+        let mut out = [[0u8; 512]; 4];
+        render_frame(&fixtures, &raw_channels, &mut out);
+
+        assert_eq!(out[0][0], 11);
+        assert_eq!(out[1][0], 22);
+        assert_eq!(out[2][9], 33);
+        assert_eq!(out[3][4], 44);
+        // Zero bleed across universes
+        assert_eq!(out[0][9], 0);
+        assert_eq!(out[1][9], 0);
+        assert_eq!(out[2][0], 0);
+        assert_eq!(out[3][0], 0);
+        // Fixture 6 writes R@511, G@512 in universe 1 without bleeding B into universe 2
+        assert_eq!(out[0][510], 66);
+        assert_eq!(out[0][511], 77);
+        assert_eq!(out[1][0], 22);
+
+        // Raw channel in universe 3, ch 217 -> flat 1-based 1241 (index 1240)
+        raw_channels[1240].store(188.0);
+        render_frame(&fixtures, &raw_channels, &mut out);
+        assert_eq!(out[2][216], 188);
+        assert_eq!(out[0][216], 0);
+        assert_eq!(out[1][216], 0);
+        assert_eq!(out[3][216], 0);
     }
 }

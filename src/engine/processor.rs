@@ -36,6 +36,8 @@ struct TimedEffectEntry {
     origin: Origin,
     priority: u8,
     params: Vec<(ParamId, Arc<FloatParam>)>,
+    elements: Vec<Vec<(ParamId, Arc<FloatParam>)>>,
+    chase_data: HashMap<ParamId, (Vec<f32>, bool)>,
     spec: crate::engine::fx::EffectSpec,
     env: Envelope,
     phase: TimedEffectPhase,
@@ -69,6 +71,8 @@ pub struct CommandProcessor {
     timed_effects: Vec<TimedEffectEntry>,
     active_executors: HashMap<String, ActiveExecutor>,
     midi_manager: Option<crate::input::midi::SharedMidiManager>,
+    output_manager: Option<crate::output::manager::SharedOutputManager>,
+    input_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::input::InputCommand>>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub show: Arc<Show>,
     #[allow(dead_code)] // unused until G7 (generic param command, e.g. global.tempo)
@@ -326,6 +330,8 @@ impl CommandProcessor {
             timed_effects: Vec::new(),
             active_executors: HashMap::new(),
             midi_manager: None,
+            output_manager: None,
+            input_tx: None,
             effect_engine,
             show,
             timing,
@@ -354,6 +360,17 @@ impl CommandProcessor {
 
     pub fn attach_midi_manager(&mut self, mgr: crate::input::midi::SharedMidiManager) {
         self.midi_manager = Some(mgr);
+    }
+
+    pub fn attach_output_manager(&mut self, mgr: crate::output::manager::SharedOutputManager) {
+        self.output_manager = Some(mgr);
+    }
+
+    pub fn attach_input_tx(
+        &mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<crate::input::InputCommand>,
+    ) {
+        self.input_tx = Some(tx);
     }
 
     pub fn is_live_empty(&self) -> bool {
@@ -435,6 +452,49 @@ impl CommandProcessor {
         Ok(())
     }
 
+    pub fn set_store_property(
+        &mut self,
+        store: crate::store::show::StoreKind,
+        id: &str,
+        path: &[String],
+        value: &str,
+    ) -> Result<(), String> {
+        if !self.is_live_empty() {
+            let msg =
+                "Unable to edit store: output is active (run 'clear all' first)".to_string();
+            log::warn!("{}", msg);
+            return Err(msg);
+        }
+
+        let parse_ctx = {
+            let st = self.parser_state.lock().unwrap();
+            crate::input::parser::ParserState {
+                saved_effects: st.saved_effects.clone(),
+                cue_store: st.cue_store.clone(),
+                group_store: st.group_store.clone(),
+                cuelist_store: st.cuelist_store.clone(),
+                effect_store: st.effect_store.clone(),
+                default_time_unit: st.default_time_unit,
+                fixture_cells: st.fixture_cells.clone(),
+                fixtures: st.fixtures.clone(),
+                ..Default::default()
+            }
+        };
+
+        crate::engine::store_mut::apply_store_property(
+            &self.show,
+            &self.fixtures,
+            &parse_ctx,
+            store,
+            id,
+            path,
+            value,
+        )?;
+        self.show.save_store(store)?;
+        self.rehydrate_runtime();
+        Ok(())
+    }
+
     fn rehydrate_runtime(&mut self) {
         self.programmer.clear();
         self.blind.clear();
@@ -450,7 +510,11 @@ impl CommandProcessor {
 
         let new_fixtures = {
             let patch = self.show.patch.read().unwrap();
-            Arc::new(crate::engine::hydrate_fixtures(&patch, &self.profiles_dir))
+            Arc::new(crate::engine::hydrate_fixtures(
+                &patch,
+                &self.profiles_dir,
+                (self.raw_channels.len() / 512).max(1),
+            ))
         };
         self.fixtures = new_fixtures.clone();
         *self.shared_fixtures.write().unwrap() = new_fixtures.clone();
@@ -890,6 +954,61 @@ impl CommandProcessor {
                     self.show.save_cues();
                     log::info!("Saved as {} [{}]", new_id, name);
                     self.emit_info(format!("Saved cue {} ({})", new_id, name));
+                }
+                SystemCommand::SaveGroup { name, id } => {
+                    let name = name.trim().to_string();
+                    if let Err(msg) = crate::store::id::validate_entity_name(&name) {
+                        log::warn!("{}", msg);
+                        self.emit_warn(msg);
+                        continue;
+                    }
+                    if let Some(ref i) = id {
+                        if !crate::store::id::is_valid_int_id(i) {
+                            let msg = format!("Invalid group id for save: g{}", i);
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                            continue;
+                        }
+                    }
+
+                    let fixtures = self.collect_programmer_group_fixtures();
+                    if fixtures.is_empty() {
+                        let msg =
+                            "No active fixtures in Programmer to save as group.".to_string();
+                        log::warn!("{}", msg);
+                        self.emit_warn(msg);
+                        continue;
+                    }
+
+                    let mut store = self.show.groups.write().unwrap();
+                    let new_id = if let Some(i) = id {
+                        if store.groups.contains_key(&i) {
+                            drop(store);
+                            let msg = format!("Group ID {} already exists, cannot overwrite.", i);
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                            continue;
+                        }
+                        i
+                    } else {
+                        store.next_id()
+                    };
+
+                    store.groups.insert(
+                        new_id.clone(),
+                        crate::store::group_store::Group {
+                            name: name.clone(),
+                            fixtures,
+                        },
+                    );
+                    drop(store);
+
+                    if let Err(e) = self.show.save_groups() {
+                        log::warn!("{}", e);
+                        self.emit_warn(e);
+                    }
+                    log::info!("Saved group {} [{}]", new_id, name);
+                    self.emit_info(format!("Saved group {} ({})", new_id, name));
                 }
                 SystemCommand::SwapWorkspaces => {
                     std::mem::swap(&mut self.programmer, &mut self.blind);
@@ -1577,6 +1696,176 @@ impl CommandProcessor {
                         },
                     }
                 }
+                SystemCommand::Output(out_cmd) => {
+                    use crate::engine::command::OutputCommand;
+
+                    let Some(mgr_arc) = self.output_manager.clone() else {
+                        let msg = "Output manager not initialized".to_string();
+                        log::warn!("{}", msg);
+                        self.emit_warn(msg);
+                        continue;
+                    };
+
+                    match out_cmd {
+                        OutputCommand::Status => {
+                            let statuses = mgr_arc.lock().unwrap().status();
+                            let msg = if statuses.is_empty() {
+                                "No outputs configured".to_string()
+                            } else {
+                                statuses
+                                    .iter()
+                                    .map(|s| {
+                                        let state = if s.active {
+                                            "active"
+                                        } else if !s.enabled {
+                                            "disabled"
+                                        } else {
+                                            "inactive"
+                                        };
+                                        let routes = s.routes.join(", ");
+                                        match &s.last_error {
+                                            Some(err) => format!(
+                                                "{} [{} -> {}, {}] {} (err: {})",
+                                                s.id, s.kind, s.target, routes, state, err
+                                            ),
+                                            None => format!(
+                                                "{} [{} -> {}, {}] {}",
+                                                s.id, s.kind, s.target, routes, state
+                                            ),
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            };
+                            log::info!("Output status: {}", msg);
+                            self.emit_info(format!("Output status: {}", msg));
+                        }
+                        OutputCommand::Enable { id } => {
+                            let res = {
+                                let mut mgr = mgr_arc.lock().unwrap();
+                                mgr.set_enabled(&id, true).map(|()| {
+                                    mgr.status()
+                                        .into_iter()
+                                        .find(|s| s.id.eq_ignore_ascii_case(&id))
+                                        .and_then(|s| s.last_error)
+                                })
+                            };
+                            match res {
+                                Ok(Some(err)) => {
+                                    let msg = format!("Enabled output '{}' with error: {}", id, err);
+                                    log::warn!("{}", msg);
+                                    self.emit_warn(msg);
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Ok(None) => {
+                                    let msg = format!("Enabled output '{}'", id);
+                                    log::info!("{}", msg);
+                                    self.emit_info(msg);
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Err(e) => {
+                                    log::warn!("{}", e);
+                                    self.emit_warn(e);
+                                }
+                            }
+                        }
+                        OutputCommand::Disable { id } => {
+                            let res = mgr_arc.lock().unwrap().set_enabled(&id, false);
+                            match res {
+                                Ok(()) => {
+                                    let msg = format!("Disabled output '{}'", id);
+                                    log::info!("{}", msg);
+                                    self.emit_info(msg);
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Err(e) => {
+                                    log::warn!("{}", e);
+                                    self.emit_warn(e);
+                                }
+                            }
+                        }
+                        OutputCommand::Restart { id } => {
+                            let res = {
+                                let mut mgr = mgr_arc.lock().unwrap();
+                                mgr.restart(&id).map(|()| {
+                                    mgr.status()
+                                        .into_iter()
+                                        .find(|s| s.id.eq_ignore_ascii_case(&id))
+                                        .and_then(|s| s.last_error)
+                                })
+                            };
+                            match res {
+                                Ok(Some(err)) => {
+                                    let msg = format!("Restarted output '{}' with error: {}", id, err);
+                                    log::warn!("{}", msg);
+                                    self.emit_warn(msg);
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Ok(None) => {
+                                    let msg = format!("Restarted output '{}'", id);
+                                    log::info!("{}", msg);
+                                    self.emit_info(msg);
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Err(e) => {
+                                    log::warn!("{}", e);
+                                    self.emit_warn(e);
+                                }
+                            }
+                        }
+                        OutputCommand::Reload => {
+                            let res = mgr_arc.lock().unwrap().reload();
+                            match res {
+                                Ok((count, changed_u)) => {
+                                    let msg = format!("Reloaded outputs config ({} output(s))", count);
+                                    log::info!("{}", msg);
+                                    self.emit_info(msg);
+                                    if let Some(new_u) = changed_u {
+                                        let w = format!(
+                                            "outputs.json universe_count changed to {}; restart svetd to resize engine universes",
+                                            new_u
+                                        );
+                                        log::warn!("{}", w);
+                                        self.emit_warn(w);
+                                    }
+                                    self.emit_events(vec![EngineEvent::ShowReloaded]);
+                                }
+                                Err(e) => {
+                                    log::warn!("{}", e);
+                                    self.emit_warn(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                SystemCommand::SetTransient { target, value } => {
+                    if let Some(ref tx) = self.input_tx {
+                        let _ = tx.send(crate::input::InputCommand::Direct {
+                            target,
+                            value,
+                            source: crate::input::InputTriggerSource::Cli,
+                        });
+                    } else {
+                        let msg = "Input bus is not connected".to_string();
+                        log::warn!("{}", msg);
+                        self.emit_warn(msg);
+                    }
+                }
+                SystemCommand::SetStoreProperty {
+                    store,
+                    id,
+                    path,
+                    value,
+                } => match self.set_store_property(store, &id, &path, &value) {
+                    Ok(()) => {
+                        let store_name = store.filename().trim_end_matches(".json");
+                        self.emit_info(format!("Updated /{}/{}/{}", store_name, id, path.join("/")));
+                    }
+                    Err(e) => {
+                        log::warn!("{}", e);
+                        self.emit_warn(e);
+                    }
+                },
             }
             self.reconcile_lifecycle();
             if pgm_touched {
@@ -2280,6 +2569,97 @@ impl CommandProcessor {
             .unwrap_or(0)
     }
 
+    fn collect_target_group_fixtures(
+        &self,
+        target: &Target,
+        group_store: &crate::store::group_store::GroupStore,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        match target {
+            Target::Fixtures(fxs) => {
+                for tok in fxs {
+                    if seen.insert(tok.to_lowercase()) {
+                        out.push(tok.clone());
+                    }
+                }
+            }
+            Target::Groups(sels) => {
+                for sel in sels {
+                    for tok in
+                        resolve_group_selector_tokens(sel, Some(group_store), &self.fixtures)
+                    {
+                        if seen.insert(tok.to_lowercase()) {
+                            out.push(tok);
+                        }
+                    }
+                }
+            }
+            Target::WithParameters(inner, _) => {
+                self.collect_target_group_fixtures(inner, group_store, seen, out);
+            }
+            Target::Mixed(items) => {
+                for item in items {
+                    self.collect_target_group_fixtures(item, group_store, seen, out);
+                }
+            }
+            Target::Channels(_) | Target::Parameters(_) => {}
+        }
+    }
+
+    fn collect_group_fixtures_from_commands(
+        &self,
+        commands: &[TimedCommand],
+        cues_store: &crate::store::cue_store::CueStore,
+        group_store: &crate::store::group_store::GroupStore,
+        visited_cues: &mut HashSet<String>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        for tc in commands {
+            match &tc.cmd {
+                Command::At { target, .. } | Command::FxControl { target, .. } => {
+                    self.collect_target_group_fixtures(target, group_store, seen, out);
+                }
+                Command::IncludeCue { cue } => {
+                    let resolved_id = cues_store
+                        .resolve_id_by_name(cue)
+                        .unwrap_or_else(|| cue.clone());
+                    if visited_cues.insert(resolved_id.clone()) {
+                        if let Some(nested) = cues_store.cues.get(&resolved_id) {
+                            self.collect_group_fixtures_from_commands(
+                                &nested.parsed_commands,
+                                cues_store,
+                                group_store,
+                                visited_cues,
+                                seen,
+                                out,
+                            );
+                        }
+                    }
+                }
+                Command::Channel { .. } | Command::StopEffect { .. } => {}
+            }
+        }
+    }
+
+    fn collect_programmer_group_fixtures(&self) -> Vec<String> {
+        let cues_store = self.show.cues.read().unwrap();
+        let group_store = self.show.groups.read().unwrap();
+        let mut visited_cues = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        self.collect_group_fixtures_from_commands(
+            &self.programmer.commands,
+            &cues_store,
+            &group_store,
+            &mut visited_cues,
+            &mut seen,
+            &mut out,
+        );
+        out
+    }
+
     fn resolve_cue_id(&self, name_or_id: &str) -> String {
         self.show.cues
             .read()
@@ -2430,7 +2810,7 @@ impl CommandProcessor {
     fn resolve_channel_params(&self, chs: &ChannelList) -> Vec<Arc<FloatParam>> {
         let mut params = Vec::new();
         for ch in &chs.0 {
-            if *ch > 0 && *ch <= 512 {
+            if *ch > 0 && (*ch as usize) <= self.raw_channels.len() {
                 let addr = (*ch - 1) as usize;
                 params.push(self.raw_channels[addr].clone());
             }
@@ -2632,11 +3012,631 @@ impl CommandProcessor {
         (update, touched)
     }
 
-    fn activate_effect_params(
+    fn resolve_fixture_token_params(
+        &self,
+        token: &str,
+        param_filter: Option<&[String]>,
+    ) -> Vec<Arc<FloatParam>> {
+        let mut out = Vec::new();
+        if let Some(fix) = self.fixtures.get(token) {
+            if let Some(p_names) = param_filter {
+                for p_name in p_names {
+                    if let Some(p) = fix.find_param(p_name) {
+                        out.push(p.clone());
+                    }
+                    for cell_key in &fix.cell_order {
+                        if let Some(cell) = fix.cells.get(cell_key) {
+                            if let Some(p) = cell.find_param(p_name) {
+                                out.push(p.clone());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(p) = fix.parameters.get("Dimmer") {
+                out.push(p.clone());
+            } else {
+                for cell_key in &fix.cell_order {
+                    if let Some(cell) = fix.cells.get(cell_key) {
+                        if let Some(p) = cell.parameters.get("Dimmer") {
+                            out.push(p.clone());
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        if let Some((fix_id, sub_key)) = token.split_once('.') {
+            if let Some(fix) = self.find_fixture_by_id(fix_id) {
+                let cell_keys: Vec<String> = if let Some(ck) = fix
+                    .cell_order
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(sub_key))
+                {
+                    vec![ck.clone()]
+                } else if let Some((_, group_cells)) = fix
+                    .cell_groups
+                    .iter()
+                    .find(|(g, _)| g.eq_ignore_ascii_case(sub_key))
+                {
+                    group_cells.clone()
+                } else {
+                    return out;
+                };
+                for ck in &cell_keys {
+                    if let Some(cell) = fix.cells.get(ck) {
+                        if let Some(p_names) = param_filter {
+                            for p_name in p_names {
+                                if let Some(p) = cell.find_param(p_name) {
+                                    out.push(p.clone());
+                                }
+                            }
+                        } else if let Some(p) = cell.parameters.get("Dimmer") {
+                            out.push(p.clone());
+                        } else if cell.parameters.len() == 1 {
+                            if let Some(p) = cell.parameters.values().next() {
+                                out.push(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a single fixture or cell/cell-group token into per-cell element buckets
+    /// (preserving cell-level chasing for single targets like `f301.RGB` or `f301.Beams`).
+    fn resolve_fixture_token_cell_elements(
+        &self,
+        token: &str,
+        param_filter: Option<&[String]>,
+    ) -> Vec<Vec<Arc<FloatParam>>> {
+        self.resolve_fixture_token_params(token, param_filter)
+            .into_iter()
+            .map(|p| vec![p])
+            .collect()
+    }
+
+    fn params_to_pid_bucket(
+        &self,
+        params: Vec<Arc<FloatParam>>,
+    ) -> Vec<(ParamId, Arc<FloatParam>)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in params {
+            let p_addr = Arc::as_ptr(&p) as usize;
+            if let Some(&pid) = self.ptr_to_param_id.get(&p_addr) {
+                if seen.insert(pid) {
+                    out.push((pid, p));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve effect target elements honoring Smart Rule E1:
+    /// - Single group (`gTop`, `gAll`, `g1*2-f3`) spreads across its resolved fixtures.
+    /// - Single fixture/cell-group (`f301.RGB`, `f301.Beams`) spreads across its cells.
+    /// - Multi-element targets (`g1..4`, `g1,g2`, `f1,g1,f2,g2`) treat each token/group as 1 element
+    ///   in exact left-to-right order, preserving overlaps across distinct elements and empty group buckets.
+    fn resolve_effect_elements(
+        &self,
+        target: &Target,
+    ) -> Vec<Vec<(ParamId, Arc<FloatParam>)>> {
+        let (base, param_filter) = match target {
+            Target::WithParameters(inner, ps) => (inner.as_ref(), Some(ps.as_slice())),
+            other => (other, None),
+        };
+
+        let mut elements: Vec<Vec<(ParamId, Arc<FloatParam>)>> = Vec::new();
+        match base {
+            Target::Groups(gs) if gs.len() == 1 => {
+                let store = self.show.groups.read().unwrap();
+                let tokens =
+                    resolve_group_selector_tokens(&gs[0], Some(&store), &self.fixtures);
+                drop(store);
+                if tokens.len() == 1 {
+                    for b in self.resolve_fixture_token_cell_elements(&tokens[0], param_filter) {
+                        elements.push(self.params_to_pid_bucket(b));
+                    }
+                } else {
+                    for tok in tokens {
+                        let b = self.resolve_fixture_token_params(&tok, param_filter);
+                        if !b.is_empty() {
+                            elements.push(self.params_to_pid_bucket(b));
+                        }
+                    }
+                }
+            }
+            Target::Fixtures(fxs) if fxs.len() == 1 => {
+                for b in self.resolve_fixture_token_cell_elements(&fxs[0], param_filter) {
+                    elements.push(self.params_to_pid_bucket(b));
+                }
+            }
+            other => {
+                let store = self.show.groups.read().unwrap();
+                self.collect_multi_effect_elements(
+                    other,
+                    param_filter,
+                    &store,
+                    &mut elements,
+                );
+            }
+        }
+        elements
+    }
+
+    fn collect_multi_effect_elements(
+        &self,
+        t: &Target,
+        param_filter: Option<&[String]>,
+        group_store: &crate::store::group_store::GroupStore,
+        out: &mut Vec<Vec<(ParamId, Arc<FloatParam>)>>,
+    ) {
+        match t {
+            Target::Fixtures(fxs) => {
+                for tok in fxs {
+                    let b = self.resolve_fixture_token_params(tok, param_filter);
+                    if !b.is_empty() {
+                        out.push(self.params_to_pid_bucket(b));
+                    }
+                }
+            }
+            Target::Groups(gs) => {
+                for sel in gs {
+                    let mut group_params = Vec::new();
+                    for tok in
+                        resolve_group_selector_tokens(sel, Some(group_store), &self.fixtures)
+                    {
+                        group_params.extend(self.resolve_fixture_token_params(&tok, param_filter));
+                    }
+                    // Keep empty group buckets so `g1, g2(empty), g3, g4` keeps its 4-element spread grid.
+                    out.push(self.params_to_pid_bucket(group_params));
+                }
+            }
+            Target::Mixed(items) => {
+                for inner in items {
+                    self.collect_multi_effect_elements(inner, param_filter, group_store, out);
+                }
+            }
+            Target::WithParameters(inner, ps) => {
+                self.collect_multi_effect_elements(inner, Some(ps.as_slice()), group_store, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_scope_chase_params(
+        &self,
+        fix: &Fixture,
+        parameters: &HashMap<String, Arc<FloatParam>>,
+        param_order: &[String],
+        preset_names: &[String],
+        param_filter: Option<&[String]>,
+        global_presets: &crate::store::preset_store::PresetStore,
+        missing_presets: &mut Vec<String>,
+        mismatched_params: &mut Vec<String>,
+        chase_data: &mut HashMap<ParamId, (Vec<f32>, bool)>,
+    ) -> Vec<(ParamId, Arc<FloatParam>)> {
+        let mut resolved_presets = Vec::with_capacity(preset_names.len());
+        let mut any_missing = false;
+        for name in preset_names {
+            if let Some(p) = fix.presets.get(name).or_else(|| global_presets.get(name)) {
+                resolved_presets.push(p);
+            } else {
+                any_missing = true;
+                if !missing_presets.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+                    missing_presets.push(name.clone());
+                }
+            }
+        }
+        if any_missing {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for param_name in param_order {
+            if let Some(filter) = param_filter {
+                if !filter.iter().any(|f| f.eq_ignore_ascii_case(param_name)) {
+                    continue;
+                }
+            }
+            let Some(param) = parameters.get(param_name) else {
+                continue;
+            };
+            let mut vals = Vec::with_capacity(resolved_presets.len());
+            let mut present_count = 0usize;
+            for preset in &resolved_presets {
+                if let Some((_, v_pct)) = preset
+                    .params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(param_name))
+                {
+                    vals.push(v_pct * 2.55);
+                    present_count += 1;
+                }
+            }
+            if present_count == resolved_presets.len() {
+                if let Some(&pid) = self.ptr_to_param_id.get(&(Arc::as_ptr(param) as usize)) {
+                    chase_data.insert(pid, (vals, is_fixture_param_easeable(fix, param_name)));
+                    out.push((pid, param.clone()));
+                }
+            } else if present_count > 0
+                && !mismatched_params
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(param_name))
+            {
+                mismatched_params.push(param_name.clone());
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_fixture_token_chase_elements(
+        &self,
+        token: &str,
+        preset_names: &[String],
+        param_filter: Option<&[String]>,
+        global_presets: &crate::store::preset_store::PresetStore,
+        split_cells: bool,
+        saw_fixture: &mut bool,
+        missing_presets: &mut Vec<String>,
+        mismatched_params: &mut Vec<String>,
+        chase_data: &mut HashMap<ParamId, (Vec<f32>, bool)>,
+    ) -> Vec<Vec<(ParamId, Arc<FloatParam>)>> {
+        let mut elements = Vec::new();
+        if let Some(fix) = self.fixtures.get(token) {
+            *saw_fixture = true;
+            let parent = self.resolve_scope_chase_params(
+                fix,
+                &fix.parameters,
+                &fix.param_order,
+                preset_names,
+                param_filter,
+                global_presets,
+                missing_presets,
+                mismatched_params,
+                chase_data,
+            );
+            let mut combined = parent;
+            if split_cells && !fix.cell_order.is_empty() {
+                if !combined.is_empty() {
+                    elements.push(std::mem::take(&mut combined));
+                }
+                for ck in &fix.cell_order {
+                    if let Some(cell) = fix.cells.get(ck) {
+                        let b = self.resolve_scope_chase_params(
+                            fix,
+                            &cell.parameters,
+                            &cell.param_order,
+                            preset_names,
+                            param_filter,
+                            global_presets,
+                            missing_presets,
+                            mismatched_params,
+                            chase_data,
+                        );
+                        if !b.is_empty() {
+                            elements.push(b);
+                        }
+                    }
+                }
+            } else {
+                for ck in &fix.cell_order {
+                    if let Some(cell) = fix.cells.get(ck) {
+                        combined.extend(self.resolve_scope_chase_params(
+                            fix,
+                            &cell.parameters,
+                            &cell.param_order,
+                            preset_names,
+                            param_filter,
+                            global_presets,
+                            missing_presets,
+                            mismatched_params,
+                            chase_data,
+                        ));
+                    }
+                }
+                if !combined.is_empty() {
+                    elements.push(combined);
+                }
+            }
+            return elements;
+        }
+        if let Some((fix_id, sub_key)) = token.split_once('.') {
+            if let Some(fix) = self.find_fixture_by_id(fix_id) {
+                let cell_keys: Vec<String> = if let Some(ck) = fix
+                    .cell_order
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(sub_key))
+                {
+                    vec![ck.clone()]
+                } else if let Some((_, group_cells)) = fix
+                    .cell_groups
+                    .iter()
+                    .find(|(g, _)| g.eq_ignore_ascii_case(sub_key))
+                {
+                    group_cells.clone()
+                } else {
+                    return elements;
+                };
+                *saw_fixture = true;
+                if split_cells {
+                    for ck in &cell_keys {
+                        if let Some(cell) = fix.cells.get(ck) {
+                            let b = self.resolve_scope_chase_params(
+                                fix,
+                                &cell.parameters,
+                                &cell.param_order,
+                                preset_names,
+                                param_filter,
+                                global_presets,
+                                missing_presets,
+                                mismatched_params,
+                                chase_data,
+                            );
+                            if !b.is_empty() {
+                                elements.push(b);
+                            }
+                        }
+                    }
+                } else {
+                    let mut combined = Vec::new();
+                    for ck in &cell_keys {
+                        if let Some(cell) = fix.cells.get(ck) {
+                            combined.extend(self.resolve_scope_chase_params(
+                                fix,
+                                &cell.parameters,
+                                &cell.param_order,
+                                preset_names,
+                                param_filter,
+                                global_presets,
+                                missing_presets,
+                                mismatched_params,
+                                chase_data,
+                            ));
+                        }
+                    }
+                    if !combined.is_empty() {
+                        elements.push(combined);
+                    }
+                }
+            }
+        }
+        elements
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_multi_preset_chase_elements(
+        &self,
+        t: &Target,
+        param_filter: Option<&[String]>,
+        preset_names: &[String],
+        group_store: &crate::store::group_store::GroupStore,
+        global_presets: &crate::store::preset_store::PresetStore,
+        saw_channel: &mut bool,
+        saw_fixture: &mut bool,
+        missing_presets: &mut Vec<String>,
+        mismatched_params: &mut Vec<String>,
+        chase_data: &mut HashMap<ParamId, (Vec<f32>, bool)>,
+        out: &mut Vec<Vec<(ParamId, Arc<FloatParam>)>>,
+    ) {
+        match t {
+            Target::Channels(chs) => {
+                if !chs.0.is_empty() {
+                    *saw_channel = true;
+                }
+            }
+            Target::Fixtures(fxs) => {
+                for tok in fxs {
+                    let els = self.resolve_fixture_token_chase_elements(
+                        tok,
+                        preset_names,
+                        param_filter,
+                        global_presets,
+                        false,
+                        saw_fixture,
+                        missing_presets,
+                        mismatched_params,
+                        chase_data,
+                    );
+                    for el in els {
+                        if !el.is_empty() {
+                            out.push(el);
+                        }
+                    }
+                }
+            }
+            Target::Groups(gs) => {
+                for sel in gs {
+                    let mut group_params = Vec::new();
+                    let mut seen = HashSet::new();
+                    for tok in
+                        resolve_group_selector_tokens(sel, Some(group_store), &self.fixtures)
+                    {
+                        for el in self.resolve_fixture_token_chase_elements(
+                            &tok,
+                            preset_names,
+                            param_filter,
+                            global_presets,
+                            false,
+                            saw_fixture,
+                            missing_presets,
+                            mismatched_params,
+                            chase_data,
+                        ) {
+                            for (pid, p) in el {
+                                if seen.insert(pid) {
+                                    group_params.push((pid, p));
+                                }
+                            }
+                        }
+                    }
+                    // Preserve empty group bucket so multi-group spread stays aligned.
+                    out.push(group_params);
+                }
+            }
+            Target::Mixed(items) => {
+                for inner in items {
+                    self.collect_multi_preset_chase_elements(
+                        inner,
+                        param_filter,
+                        preset_names,
+                        group_store,
+                        global_presets,
+                        saw_channel,
+                        saw_fixture,
+                        missing_presets,
+                        mismatched_params,
+                        chase_data,
+                        out,
+                    );
+                }
+            }
+            Target::WithParameters(inner, ps) => {
+                self.collect_multi_preset_chase_elements(
+                    inner,
+                    Some(ps.as_slice()),
+                    preset_names,
+                    group_store,
+                    global_presets,
+                    saw_channel,
+                    saw_fixture,
+                    missing_presets,
+                    mismatched_params,
+                    chase_data,
+                    out,
+                );
+            }
+            Target::Parameters(_) => {}
+        }
+    }
+
+    fn resolve_preset_chase_elements(
+        &mut self,
+        target: &Target,
+        preset_names: &[String],
+    ) -> (
+        Vec<Vec<(ParamId, Arc<FloatParam>)>>,
+        HashMap<ParamId, (Vec<f32>, bool)>,
+    ) {
+        if preset_names.len() < 2 {
+            let msg = "PresetChase requires at least 2 presets".to_string();
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
+            return (Vec::new(), HashMap::new());
+        }
+
+        let (base, param_filter) = match target {
+            Target::WithParameters(inner, ps) => (inner.as_ref(), Some(ps.as_slice())),
+            other => (other, None),
+        };
+
+        let mut elements: Vec<Vec<(ParamId, Arc<FloatParam>)>> = Vec::new();
+        let mut chase_data: HashMap<ParamId, (Vec<f32>, bool)> = HashMap::new();
+        let mut saw_channel = false;
+        let mut saw_fixture = false;
+        let mut missing_presets = Vec::new();
+        let mut mismatched_params = Vec::new();
+
+        {
+            let global_presets = self.show.presets.read().unwrap();
+            match base {
+                Target::Channels(chs) => {
+                    if !chs.0.is_empty() {
+                        saw_channel = true;
+                    }
+                }
+                Target::Groups(gs) if gs.len() == 1 => {
+                    let group_store = self.show.groups.read().unwrap();
+                    let tokens =
+                        resolve_group_selector_tokens(&gs[0], Some(&group_store), &self.fixtures);
+                    drop(group_store);
+                    let split_cells = tokens.len() == 1;
+                    for tok in tokens {
+                        elements.extend(self.resolve_fixture_token_chase_elements(
+                            &tok,
+                            preset_names,
+                            param_filter,
+                            &global_presets,
+                            split_cells,
+                            &mut saw_fixture,
+                            &mut missing_presets,
+                            &mut mismatched_params,
+                            &mut chase_data,
+                        ));
+                    }
+                }
+                Target::Fixtures(fxs) if fxs.len() == 1 => {
+                    elements.extend(self.resolve_fixture_token_chase_elements(
+                        &fxs[0],
+                        preset_names,
+                        param_filter,
+                        &global_presets,
+                        true,
+                        &mut saw_fixture,
+                        &mut missing_presets,
+                        &mut mismatched_params,
+                        &mut chase_data,
+                    ));
+                }
+                other => {
+                    let group_store = self.show.groups.read().unwrap();
+                    self.collect_multi_preset_chase_elements(
+                        other,
+                        param_filter,
+                        preset_names,
+                        &group_store,
+                        &global_presets,
+                        &mut saw_channel,
+                        &mut saw_fixture,
+                        &mut missing_presets,
+                        &mut mismatched_params,
+                        &mut chase_data,
+                        &mut elements,
+                    );
+                }
+            }
+        }
+
+        if saw_channel {
+            let msg = "PresetChase cannot be applied to raw DMX channels".to_string();
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
+        }
+        for name in &missing_presets {
+            let msg = format!("PresetChase: unknown preset '{}'", name);
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
+        }
+        if !mismatched_params.is_empty() {
+            let msg = format!(
+                "PresetChase: skipping mismatched parameter(s) [{}] not present in all presets",
+                mismatched_params.join(", ")
+            );
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
+        }
+        if saw_fixture && chase_data.is_empty() && missing_presets.is_empty() {
+            let msg = format!(
+                "PresetChase: no common parameters across presets [{}]",
+                preset_names.join(", ")
+            );
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
+        }
+
+        (elements, chase_data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_effect_elements(
         &mut self,
         origin: &Origin,
         priority: u8,
-        params: &[Arc<FloatParam>],
+        elements: Vec<Vec<(ParamId, Arc<FloatParam>)>>,
+        chase_data: HashMap<ParamId, (Vec<f32>, bool)>,
         spec: &crate::engine::fx::EffectSpec,
         env: Envelope,
         touched_params: &mut HashSet<ParamId>,
@@ -2645,12 +3645,14 @@ impl CommandProcessor {
         current_beat: f32,
         bpm: f32,
     ) {
+        let mut seen = HashSet::new();
         let mut fx_params = Vec::new();
-        for param in params {
-            let p_addr = Arc::as_ptr(param) as usize;
-            if let Some(&pid) = self.ptr_to_param_id.get(&p_addr) {
-                touched_params.insert(pid);
-                fx_params.push((pid, param.clone()));
+        for el in &elements {
+            for (pid, param) in el {
+                if seen.insert(*pid) {
+                    touched_params.insert(*pid);
+                    fx_params.push((*pid, param.clone()));
+                }
             }
         }
         if fx_params.is_empty() {
@@ -2665,6 +3667,8 @@ impl CommandProcessor {
                 origin: origin.clone(),
                 priority,
                 params: fx_params,
+                elements,
+                chase_data,
                 spec: spec.clone(),
                 env,
                 phase: TimedEffectPhase::Delayed,
@@ -2724,6 +3728,8 @@ impl CommandProcessor {
                 priority,
                 seq,
                 &fx_params,
+                &elements,
+                &chase_data,
                 spec,
                 &env,
                 now,
@@ -2748,6 +3754,8 @@ impl CommandProcessor {
                 origin: origin.clone(),
                 priority,
                 params: fx_params,
+                elements,
+                chase_data,
                 spec: spec.clone(),
                 env,
                 phase,
@@ -2815,11 +3823,17 @@ impl CommandProcessor {
                         }
                     }
                     AtValue::Effect(spec) => {
-                        let (_, effect_params) = self.resolve_fixture_targets(target);
-                        self.activate_effect_params(
+                        let (elements, chase_data) = match &spec.effect {
+                            EffectFn::PresetChase { presets, .. } => {
+                                self.resolve_preset_chase_elements(target, presets)
+                            }
+                            _ => (self.resolve_effect_elements(target), HashMap::new()),
+                        };
+                        self.activate_effect_elements(
                             origin,
                             priority,
-                            &effect_params,
+                            elements,
+                            chase_data,
                             spec,
                             env,
                             &mut touched_params,
@@ -2853,10 +3867,25 @@ impl CommandProcessor {
                             }
                         }
                         ChannelValue::Effect(spec) => {
-                            self.activate_effect_params(
+                            if matches!(spec.effect, EffectFn::PresetChase { .. }) {
+                                let msg =
+                                    "PresetChase cannot be applied to raw DMX channels".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                                continue;
+                            }
+                            let elements: Vec<Vec<(ParamId, Arc<FloatParam>)>> = ch_params
+                                .into_iter()
+                                .filter_map(|p| {
+                                    let pid = *self.ptr_to_param_id.get(&(Arc::as_ptr(&p) as usize))?;
+                                    Some(vec![(pid, p)])
+                                })
+                                .collect();
+                            self.activate_effect_elements(
                                 origin,
                                 priority,
-                                &ch_params,
+                                elements,
+                                HashMap::new(),
                                 spec,
                                 env,
                                 &mut touched_params,
@@ -2959,14 +3988,20 @@ impl CommandProcessor {
         owned_params: &mut Vec<ParamId>,
     ) -> Option<(ParamId, f32, bool)> {
         let param_ref = match (root_effect, prop) {
-            (EffectFn::Wave { height, .. }, "height") => height,
-            (EffectFn::Wave { width, .. }, "width") => width,
-            (EffectFn::Wave { time, .. }, "time" | "duration") => match time {
-                EffectDuration::Seconds(p) | EffectDuration::Beats(p) => p,
-            },
-            (EffectFn::Random { max, .. }, "max") => max,
-            (EffectFn::Random { min, .. }, "min") => min,
-            (EffectFn::Random { duration, .. }, "duration") => match duration {
+            (EffectFn::Wave { height, .. } | EffectFn::Random { height, .. }, "height") => height,
+            (EffectFn::PresetChase { mix, .. }, "mix" | "height") => mix,
+            (
+                EffectFn::Wave { periodic, .. }
+                | EffectFn::Random { periodic, .. }
+                | EffectFn::PresetChase { periodic, .. },
+                "width",
+            ) => &mut periodic.width,
+            (
+                EffectFn::Wave { periodic, .. }
+                | EffectFn::Random { periodic, .. }
+                | EffectFn::PresetChase { periodic, .. },
+                "time" | "duration",
+            ) => match &mut periodic.time {
                 EffectDuration::Seconds(p) | EffectDuration::Beats(p) => p,
             },
             _ => return None,
@@ -3035,6 +4070,8 @@ impl CommandProcessor {
         priority: u8,
         seq: u64,
         fx_params: &[(ParamId, Arc<FloatParam>)],
+        elements: &[Vec<(ParamId, Arc<FloatParam>)>],
+        chase_data: &HashMap<ParamId, (Vec<f32>, bool)>,
         spec: &crate::engine::fx::EffectSpec,
         env: &Envelope,
         now: Instant,
@@ -3100,83 +4137,95 @@ impl CommandProcessor {
             None
         };
 
-        let wave_setup = match &root_effect {
-            EffectFn::Wave {
-                phase,
-                split,
-                mirror,
-                group_by,
-                direction,
-                ..
-            } => {
-                self.wave_rng_state = self
-                    .wave_rng_state
-                    .wrapping_add(seq)
-                    .wrapping_add(1);
-                let mut rng = self.wave_rng_state;
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                self.wave_rng_state = rng;
-                let offsets =
-                    crate::engine::fx::compute_wave_offsets(fx_params.len(), *group_by, *split, *mirror, *phase, rng);
-                let min_off = offsets.iter().copied().fold(f32::INFINITY, f32::min);
-                let max_off = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let min_off = if min_off.is_finite() { min_off } else { 0.0 };
-                let max_off = if max_off.is_finite() { max_off } else { 0.0 };
+        let elem_count = elements.len();
+        let periodic_setup = root_effect.periodic().map(|periodic| {
+            self.wave_rng_state = self
+                .wave_rng_state
+                .wrapping_add(seq)
+                .wrapping_add(1);
+            let mut rng = self.wave_rng_state;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            self.wave_rng_state = rng;
+            let offsets = crate::engine::fx::compute_wave_offsets(
+                elem_count,
+                periodic.group_by,
+                periodic.split,
+                periodic.mirror,
+                periodic.phase,
+                rng,
+            );
+            let min_off = offsets.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_off = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let min_off = if min_off.is_finite() { min_off } else { 0.0 };
+            let max_off = if max_off.is_finite() { max_off } else { 0.0 };
 
-                let resolved_dir = match direction {
-                    crate::engine::fx::WaveDirection::Random => {
-                        if rng & 1 == 0 {
-                            crate::engine::fx::WaveDirection::Forward
-                        } else {
-                            crate::engine::fx::WaveDirection::Backward
-                        }
+            let resolved_dir = match periodic.direction {
+                crate::engine::fx::WaveDirection::Random => {
+                    if rng & 1 == 0 {
+                        crate::engine::fx::WaveDirection::Forward
+                    } else {
+                        crate::engine::fx::WaveDirection::Backward
                     }
-                    crate::engine::fx::WaveDirection::Alternate => {
-                        let pids: Vec<ParamId> = fx_params.iter().map(|(pid, _)| *pid).collect();
-                        let key = (origin.clone(), pids);
-                        let entry = self.alternate_wave_toggle.entry(key).or_insert(false);
-                        let dir = if *entry {
-                            crate::engine::fx::WaveDirection::Backward
-                        } else {
-                            crate::engine::fx::WaveDirection::Forward
-                        };
-                        *entry = !*entry;
-                        dir
-                    }
-                    other => *other,
-                };
-                Some((offsets, resolved_dir, min_off, max_off))
-            }
-            _ => None,
-        };
+                }
+                crate::engine::fx::WaveDirection::Alternate => {
+                    let pids: Vec<ParamId> = fx_params.iter().map(|(pid, _)| *pid).collect();
+                    let key = (origin.clone(), pids);
+                    let entry = self.alternate_wave_toggle.entry(key).or_insert(false);
+                    let dir = if *entry {
+                        crate::engine::fx::WaveDirection::Backward
+                    } else {
+                        crate::engine::fx::WaveDirection::Forward
+                    };
+                    *entry = !*entry;
+                    dir
+                }
+                other => other,
+            };
+            (
+                offsets,
+                resolved_dir,
+                min_off,
+                max_off,
+                periodic.group_by.max(1),
+                rng,
+            )
+        });
 
-        let offset_step = if spec.width == 0.0 || (spec.width == 100.0 && fx_params.len() <= 1) {
-            0.0
-        } else {
-            let elements_per_cycle = (spec.width / 100.0) * fx_params.len() as f32;
-            if elements_per_cycle > 0.0 {
-                1.0 / elements_per_cycle
-            } else {
-                0.0
+        // Aggregate (phase_offsets, rng_slots) across all elements containing each unique ParamId.
+        let mut pid_layout: HashMap<ParamId, (Vec<f32>, Vec<usize>)> = HashMap::new();
+        let gb_safe = periodic_setup.as_ref().map(|s| s.4).unwrap_or(1);
+        for (elem_idx, el) in elements.iter().enumerate() {
+            let off = periodic_setup
+                .as_ref()
+                .map(|(offs, _, _, _, _, _)| offs[elem_idx])
+                .unwrap_or(0.0);
+            let slot_idx = elem_idx / gb_safe;
+            for &(pid, _) in el {
+                let entry = pid_layout.entry(pid).or_default();
+                entry.0.push(off);
+                entry.1.push(slot_idx);
             }
-        };
+        }
 
-        let mut group_pids = Vec::with_capacity(fx_params.len());
+        let element_pid_buckets: Vec<Vec<ParamId>> = elements
+            .iter()
+            .map(|el| el.iter().map(|(pid, _)| *pid).collect())
+            .collect();
         let mut group_eids = Vec::with_capacity(fx_params.len());
 
-        for (i, (pid, param)) in fx_params.iter().enumerate() {
+        for (pid, param) in fx_params {
             ee.clear_non_master_effects_for_origin(*pid, origin, bpm);
-            let phase_offset = wave_setup
-                .as_ref()
-                .map(|(offs, _, _, _)| offs[i])
-                .unwrap_or(offset_step * i as f32);
+            let (p_offsets, p_slots) = pid_layout
+                .remove(pid)
+                .unwrap_or_else(|| (vec![0.0], vec![0]));
+            let primary_off = p_offsets.first().copied().unwrap_or(0.0);
             let eid = ee.add_effect_with_priority(
                 *pid,
                 root_effect.clone(),
                 spec.op,
-                phase_offset,
+                primary_off,
                 origin.clone(),
                 priority,
                 seq,
@@ -3184,11 +4233,25 @@ impl CommandProcessor {
                 false,
                 now,
             );
-            if let Some((_, resolved_dir, min_off, max_off)) = &wave_setup {
-                ee.set_wave_state(eid, *resolved_dir, *min_off, *max_off);
+            if let Some((_, resolved_dir, min_off, max_off, _, group_seed)) = &periodic_setup {
+                ee.set_element_layout(eid, p_offsets, p_slots, *resolved_dir, *min_off, *max_off);
+                if matches!(&root_effect, EffectFn::Random { .. }) {
+                    ee.set_random_seed(eid, (*group_seed).max(1));
+                }
+            } else {
+                ee.set_element_layout(
+                    eid,
+                    p_offsets,
+                    p_slots,
+                    crate::engine::fx::WaveDirection::Forward,
+                    0.0,
+                    0.0,
+                );
+            }
+            if let Some((vals, easeable)) = chase_data.get(pid) {
+                ee.set_chase_values(eid, vals.clone(), *easeable);
             }
             ee.register_owned_params(eid, owned_params.clone());
-            group_pids.push(*pid);
             group_eids.push(eid);
             Self::attach_origin_masters_for_param(
                 &self.fixtures,
@@ -3204,7 +4267,7 @@ impl CommandProcessor {
         }
 
         if !group_eids.is_empty() {
-            ee.register_effect_group(origin.clone(), group_pids, group_eids);
+            ee.register_effect_group(origin.clone(), element_pid_buckets, group_eids);
         }
 
         envelope_param
@@ -3255,6 +4318,8 @@ impl CommandProcessor {
                         entry.priority,
                         entry.seq,
                         &entry.params,
+                        &entry.elements,
+                        &entry.chase_data,
                         &entry.spec,
                         &entry.env,
                         ev_now,
@@ -3509,6 +4574,17 @@ impl CommandProcessor {
                     kept.push(TimedEffectEntry {
                         origin: entry.origin.clone(),
                         priority: entry.priority,
+                        elements: entry
+                            .elements
+                            .iter()
+                            .map(|el| {
+                                el.iter()
+                                    .filter(|(pid, _)| affected.iter().any(|(ap, _)| ap == pid))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .collect(),
+                        chase_data: entry.chase_data.clone(),
                         params: affected,
                         spec: entry.spec.clone(),
                         env: new_env,
@@ -3521,6 +4597,17 @@ impl CommandProcessor {
                     kept.push(TimedEffectEntry {
                         origin: entry.origin.clone(),
                         priority: entry.priority,
+                        elements: entry
+                            .elements
+                            .iter()
+                            .map(|el| {
+                                el.iter()
+                                    .filter(|(pid, _)| affected.iter().any(|(ap, _)| ap == pid))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .collect(),
+                        chase_data: entry.chase_data.clone(),
                         params: affected,
                         spec: entry.spec.clone(),
                         env: entry.env.clone(),
@@ -3565,6 +4652,17 @@ impl CommandProcessor {
                     kept.push(TimedEffectEntry {
                         origin: entry.origin.clone(),
                         priority: entry.priority,
+                        elements: entry
+                            .elements
+                            .iter()
+                            .map(|el| {
+                                el.iter()
+                                    .filter(|(pid, _)| affected.iter().any(|(ap, _)| ap == pid))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .collect(),
+                        chase_data: entry.chase_data.clone(),
                         params: affected,
                         spec: entry.spec.clone(),
                         env: new_env,
@@ -3592,6 +4690,17 @@ impl CommandProcessor {
                 kept.push(TimedEffectEntry {
                     origin: entry.origin.clone(),
                     priority: entry.priority,
+                    elements: entry
+                        .elements
+                        .iter()
+                        .map(|el| {
+                            el.iter()
+                                .filter(|(pid, _)| affected.iter().any(|(ap, _)| ap == pid))
+                                .cloned()
+                                .collect()
+                        })
+                        .collect(),
+                    chase_data: entry.chase_data.clone(),
                     params: affected,
                     spec: entry.spec.clone(),
                     env: new_env,
@@ -3846,22 +4955,22 @@ impl CommandProcessor {
 
 pub fn resolve_sub_effects(effect: &mut EffectFn, sub_param_ids: &[ParamId]) {
     match effect {
-        EffectFn::Random {
-            min, max, duration, ..
-        } => {
-            resolve_param_ref(min, sub_param_ids);
-            resolve_param_ref(max, sub_param_ids);
-            resolve_duration_ref(duration, sub_param_ids);
-        }
         EffectFn::Wave {
-            height,
-            width,
-            time,
+            height: amp,
+            periodic,
             ..
+        }
+        | EffectFn::Random {
+            height: amp,
+            periodic,
+            ..
+        }
+        | EffectFn::PresetChase {
+            mix: amp, periodic, ..
         } => {
-            resolve_param_ref(height, sub_param_ids);
-            resolve_param_ref(width, sub_param_ids);
-            resolve_duration_ref(time, sub_param_ids);
+            resolve_param_ref(amp, sub_param_ids);
+            resolve_param_ref(&mut periodic.width, sub_param_ids);
+            resolve_duration_ref(&mut periodic.time, sub_param_ids);
         }
         EffectFn::Follow { delay, .. } => {
             resolve_duration_ref(delay, sub_param_ids);
@@ -4190,9 +5299,11 @@ mod tests {
         }
 
         fn dmx(&self, addr_1_based: usize) -> u8 {
-            let mut out = [0u8; 512];
+            let u_count = (self.proc.raw_channels.len() / 512).max(1);
+            let mut out = vec![[0u8; 512]; u_count];
             crate::engine::render_frame(&self.proc.fixtures, &self.proc.raw_channels, &mut out);
-            out[addr_1_based - 1]
+            let idx = addr_1_based - 1;
+            out[idx / 512][idx % 512]
         }
 
         fn add_cue(&mut self, id: &str, mut cue: Cue) {
@@ -8351,7 +9462,7 @@ mod tests {
         rig.exec("gTop,f5,f6,f8@red");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1@255", "f5,f6,f8,g1@red"]
+            vec!["g1@255", "g1,f5,f6,f8@red"]
         );
         assert_eq!([rig.dmx(1), rig.dmx(2), rig.dmx(3)], [255, 0, 0]);
         assert_eq!([rig.dmx(4), rig.dmx(5), rig.dmx(6)], [255, 0, 0]);
@@ -8359,7 +9470,7 @@ mod tests {
         rig.exec("sub f3");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1-f3@255", "f5,f6,f8,g1-f3@red"],
+            vec!["g1-f3@255", "g1-f3,f5,f6,f8@red"],
             "sub f3 appends symbolic exclusion -f3 onto g1 (G31 / B068)"
         );
         assert_eq!(rig.dmx(104), 0, "sub f3 must release fixture 3 dimmer immediately");
@@ -8367,7 +9478,7 @@ mod tests {
         rig.exec("sub f5");
         assert_eq!(
             rig.proc.programmer.raw_commands,
-            vec!["g1-f3@255", "f6,f8,g1-f3@red"]
+            vec!["g1-f3@255", "g1-f3,f6,f8@red"]
         );
 
         rig.exec("sub gTop");
@@ -8581,9 +9692,9 @@ mod tests {
             }
         };
         let render = |proc: &CommandProcessor| {
-            let mut out = [0u8; 512];
+            let mut out = [[0u8; 512]; 1];
             crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
-            out
+            out[0]
         };
 
         // 1. f4@full -> master Dimmer (DMX ch 1) = 255; Beams/W/RGB stay 0
@@ -8765,9 +9876,9 @@ mod tests {
             }
         };
         let render = |proc: &CommandProcessor| {
-            let mut out = [0u8; 512];
+            let mut out = [[0u8; 512]; 1];
             crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
-            out
+            out[0]
         };
 
         // 1. Cell-range + single cell override + Programmer normalization
@@ -8991,9 +10102,9 @@ mod tests {
         };
 
         let render = |proc: &CommandProcessor| {
-            let mut out = [0u8; 512];
+            let mut out = [[0u8; 512]; 1];
             crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
-            out
+            out[0]
         };
 
         // Part A: stage_wash_7x12w (15ch 16-bit Pan/Tilt + defaultValue + cue fade + release)
@@ -9098,6 +10209,7 @@ mod tests {
             "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "Wash1".into(),
+                universe: 1,
                 address: 1,
                 profile: "generic_rgb".into(),
                 mode: 0,
@@ -9207,6 +10319,7 @@ mod tests {
             "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "MovedWash".into(),
+                universe: 1,
                 address: 20,
                 profile: "generic_rgb".into(),
                 mode: 0,
@@ -9247,6 +10360,7 @@ mod tests {
             "1".into(),
             crate::engine::patch::PatchEntry {
                 name: "Wash1".into(),
+                universe: 1,
                 address: 20,
                 profile: "generic_rgb".into(),
                 mode: 0,
@@ -9268,6 +10382,7 @@ mod tests {
                 "1".into(),
                 crate::engine::patch::PatchEntry {
                     name: "Old1".into(),
+                    universe: 1,
                     address: 1,
                     profile: "generic_rgb".into(),
                     mode: 0,
@@ -9277,6 +10392,7 @@ mod tests {
                 "2".into(),
                 crate::engine::patch::PatchEntry {
                     name: "Old2".into(),
+                    universe: 1,
                     address: 4,
                     profile: "generic_rgb".into(),
                     mode: 0,
@@ -9662,19 +10778,20 @@ mod tests {
             effect: EffectFn::Wave {
                 shape: WaveShape::RampUp,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::seconds(1.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(0.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Alternate,
-                offset: 0.0,
-                loops: None,
+                periodic: crate::engine::fx::PeriodicParams {
+                    time: EffectDuration::seconds(1.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(0.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Alternate,
+                    offset: 0.0,
+                    loops: None,
+                },
             },
             op: MathOp::Add,
             sub_effects: vec![],
-            width: 100.0,
             ease_param: None,
         };
         rig.add_cue(
@@ -9708,19 +10825,20 @@ mod tests {
             effect: EffectFn::Wave {
                 shape: WaveShape::Bell,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::seconds(1.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(100.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Forward,
-                offset: 0.0,
-                loops: Some(1),
+                periodic: crate::engine::fx::PeriodicParams {
+                    time: EffectDuration::seconds(1.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(100.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Forward,
+                    offset: 0.0,
+                    loops: Some(1),
+                },
             },
             op: MathOp::Add,
             sub_effects: vec![],
-            width: 100.0,
             ease_param: None,
         };
         rig.add_cue(
@@ -9765,19 +10883,20 @@ mod tests {
             effect: EffectFn::Wave {
                 shape: WaveShape::Square,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::seconds(2.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(0.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Forward,
-                offset: 0.0,
-                loops: None,
+                periodic: crate::engine::fx::PeriodicParams {
+                    time: EffectDuration::seconds(2.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(0.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Forward,
+                    offset: 0.0,
+                    loops: None,
+                },
             },
             op: MathOp::Add,
             sub_effects: vec![],
-            width: 100.0,
             ease_param: None,
         };
         let target_f12 = Target::Fixtures(vec!["1".into(), "2".into()]);
@@ -10317,5 +11436,1560 @@ mod tests {
         assert_eq!(rig_blind.proc.blind.raw_commands, vec!["g1-f2@red"]);
         assert_eq!(rig_blind.dmx(1), 0);
         assert_eq!(rig_blind.dmx(4), 0);
+    }
+
+    #[test]
+    fn test_b070_save_group_from_programmer() {
+        use crate::store::group_store::Group;
+
+        let setup_rig = || {
+            let mut rig = TestRig::new();
+            let (tx, _rx) = tokio::sync::broadcast::channel::<EngineEvent>(32);
+            let rx = tx.subscribe();
+            let snap = Arc::new(RwLock::new(EngineSnapshot::default()));
+            rig.proc.attach_event_bus(tx, snap);
+            {
+                let mut gs = rig.proc.show.groups.write().unwrap();
+                gs.groups.insert(
+                    "1".into(),
+                    Group {
+                        name: "Rig".into(),
+                        fixtures: vec!["1".into(), "2".into(), "3".into()],
+                    },
+                );
+            }
+            (rig, rx)
+        };
+
+        let drain_warns = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| -> Vec<String> {
+            let mut warns = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::Warn(msg) = ev {
+                    warns.push(msg);
+                }
+            }
+            warns
+        };
+
+        // 1. Empty Programmer with populated last_target -> NO fallback, warns & saves nothing
+        let (mut rig, mut rx) = setup_rig();
+        {
+            let mut st = rig.proc.parser_state.lock().unwrap();
+            st.last_target = Some(Target::Fixtures(vec!["1".into(), "2".into()]));
+        }
+        rig.exec("save g=EmptyFail");
+        assert!(!drain_warns(&mut rx).is_empty());
+        assert_eq!(rig.proc.show.groups.read().unwrap().groups.len(), 1);
+
+        // 2. Pure raw DMX channels -> ignored, warns & saves nothing
+        rig.exec("1..4@255");
+        rig.exec("save g=RawOnly");
+        assert!(!drain_warns(&mut rx).is_empty());
+        assert_eq!(rig.proc.show.groups.read().unwrap().groups.len(), 1);
+
+        // 3. Flattens group + step + exclusion, preserves order/dedup, ignores raw channels,
+        //    and auto-assigns next_id ("2")
+        rig.exec("clear all");
+        rig.exec("1..4@200");
+        rig.exec("g1*2-f3@red"); // resolves to ["1"]
+        rig.exec("f2@blue");
+        rig.exec("f1@green"); // duplicate of "1"
+        rig.exec("save g=Front");
+        assert!(drain_warns(&mut rx).is_empty());
+        {
+            let gs = rig.proc.show.groups.read().unwrap();
+            let g2 = gs.groups.get("2").expect("auto id 2 should exist");
+            assert_eq!(g2.name, "Front");
+            assert_eq!(g2.fixtures, vec!["1", "2"]);
+        }
+
+        // Newly saved group is immediately resolvable via CLI
+        rig.exec("clear all");
+        rig.exec("gFront@full");
+        assert!((rig.f1_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f2_param("Dimmer") - 255.0).abs() < 1e-2);
+        assert!((rig.f3_param("Dimmer") - 0.0).abs() < 1e-2);
+
+        // 4. Explicit ID & overwrite refusal
+        rig.exec("save g10=Custom");
+        assert!(drain_warns(&mut rx).is_empty());
+        assert_eq!(
+            rig.proc.show.groups.read().unwrap().groups["10"].name,
+            "Custom"
+        );
+        rig.exec("save g10=ShouldFail");
+        assert!(!drain_warns(&mut rx).is_empty());
+        assert_eq!(
+            rig.proc.show.groups.read().unwrap().groups["10"].name,
+            "Custom"
+        );
+
+        // 5. Matrix cell & cell-group tokens preserved verbatim when present in Programmer
+        rig.exec("clear all");
+        rig.proc.programmer.commands.push(TimedCommand::untimed(Command::At {
+            target: Target::Fixtures(vec!["301.P1".into(), "301.RGB".into(), "1".into()]),
+            value: AtValue::Level(255.0),
+        }));
+        rig.exec("save g11=Cells");
+        assert!(drain_warns(&mut rx).is_empty());
+        assert_eq!(
+            rig.proc.show.groups.read().unwrap().groups["11"].fixtures,
+            vec!["301.P1", "301.RGB", "1"]
+        );
+
+        // 6. Recursive capture from `add qN` included cues (nested chain)
+        let (mut rig_rec, mut rx_rec) = setup_rig();
+        let mut qa = Cue::new("A", vec![]);
+        qa.commands = vec!["f1@red".into(), "add q2".into()];
+        let mut qb = Cue::new("B", vec![]);
+        qb.commands = vec!["f3@blue".into()];
+        rig_rec.add_cue("1", qa);
+        rig_rec.add_cue("2", qb);
+        rig_rec.exec("add q1");
+        rig_rec.exec("f2@green");
+        rig_rec.exec("save g=FromCues");
+        assert!(drain_warns(&mut rx_rec).is_empty());
+        assert_eq!(
+            rig_rec.proc.show.groups.read().unwrap().groups["2"].fixtures,
+            vec!["1", "3", "2"]
+        );
+
+        // 7. Cycle guard in group fixture collector (mutual q10 <-> q11)
+        let mut qc = Cue::new("C", vec![]);
+        qc.commands = vec!["f1@red".into(), "add q11".into()];
+        let mut qd = Cue::new("D", vec![]);
+        qd.commands = vec!["f3@blue".into(), "add q10".into()];
+        rig_rec.add_cue("10", qc);
+        rig_rec.add_cue("11", qd);
+        rig_rec.proc.programmer.commands = vec![TimedCommand::untimed(Command::IncludeCue {
+            cue: "10".into(),
+        })];
+        rig_rec.exec("save g20=CyclicSafe");
+        assert!(drain_warns(&mut rx_rec).is_empty());
+        assert_eq!(
+            rig_rec.proc.show.groups.read().unwrap().groups["20"].fixtures,
+            vec!["1", "3"]
+        );
+    }
+
+    #[test]
+    fn test_b072_store_mutations_and_transient_forwarding() {
+        use crate::engine::fx::{EffectDuration, EffectFn, ParamRef};
+        use crate::input::{InputCommand, InputTriggerSource, PlaybackSyncAction, SyncTarget};
+        use crate::param::executor::{Executor, ExecutorType};
+        use crate::store::cue_list_store::{CueList, CueListStepConfig};
+        use crate::store::effect_store::SavedEffect;
+        use crate::store::group_store::Group;
+        use crate::store::playback_store::{PlayCommand, PlaybackConfig};
+        use crate::store::preset_store::{Preset, PresetKind};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("svetd_b072_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store_settings = crate::settings::StoreSettings {
+            patch: dir.join("patch.json").to_string_lossy().into_owned(),
+            profiles_dir: dir.join("profiles").to_string_lossy().into_owned(),
+            cues: dir.join("cues.json").to_string_lossy().into_owned(),
+            presets: dir.join("presets.json").to_string_lossy().into_owned(),
+            groups: dir.join("groups.json").to_string_lossy().into_owned(),
+            layouts: dir.join("layouts").to_string_lossy().into_owned(),
+            effects: dir.join("effects.json").to_string_lossy().into_owned(),
+            cuelists: dir.join("cuelists.json").to_string_lossy().into_owned(),
+            playbacks: dir.join("playbacks.json").to_string_lossy().into_owned(),
+            executors: dir.join("executors.json").to_string_lossy().into_owned(),
+            bindings: dir.join("bindings.json").to_string_lossy().into_owned(),
+        };
+
+        let mut rig = TestRig::new();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<EngineEvent>(64);
+        let mut ev_rx = tx.subscribe();
+        let snap = Arc::new(RwLock::new(EngineSnapshot::default()));
+        rig.proc.attach_event_bus(tx, snap);
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<InputCommand>();
+        rig.proc.attach_input_tx(in_tx);
+
+        // Seed `show.patch` so `rehydrate_runtime()` keeps fixtures `1`, `2`, `3` alive
+        // (matching `test_b041_single_path_reboot_guard_and_rehydrate`).
+        {
+            let mut patch = rig.proc.show.patch.write().unwrap();
+            for (id, name, addr) in [("1", "Wash1", 1), ("2", "Wash2", 4), ("3", "Wash3", 7)] {
+                patch.fixtures.insert(
+                    id.into(),
+                    crate::engine::patch::PatchEntry {
+                        name: name.into(),
+                        universe: 1,
+                        address: addr,
+                        profile: "generic_rgb".into(),
+                        mode: 0,
+                    },
+                );
+            }
+        }
+
+        // Seed all 7 hot-mutable stores
+        let mut q1 = Cue::new("Intro", vec![]);
+        q1.commands = vec!["f1@red".into()];
+        rig.add_cue("1", q1);
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
+            "6".into(),
+            CueList {
+                name: "Main".into(),
+                priority: 50,
+                release_on_advance: true,
+                loop_list: true,
+                ease_in: None,
+                ease_out: None,
+                override_times: false,
+                cues: vec![CueListStepConfig::Simple("1".into())],
+            },
+        );
+        rig.proc.show.groups.write().unwrap().groups.insert(
+            "1".into(),
+            Group {
+                name: "Rig".into(),
+                fixtures: vec!["1".into(), "2".into(), "3".into()],
+            },
+        );
+        rig.proc.show.playbacks.write().unwrap().playbacks.insert(
+            "1".into(),
+            PlaybackConfig {
+                name: "PB1".into(),
+                cue_list: Some("6".into()),
+                priority: 50,
+                min: 0.0,
+                max: 255.0,
+                at_min: None,
+                above_min: None,
+                at_max: None,
+                below_max: None,
+            },
+        );
+        rig.proc.show.executors.write().unwrap().executors.insert(
+            "1".into(),
+            Executor {
+                name: "Exec1".into(),
+                exec_type: ExecutorType::Button,
+                on_cmd: Some("go q1".into()),
+                off_cmd: None,
+                ease_in: None,
+                ease_out: None,
+                priority: 50,
+            },
+        );
+        rig.proc.show.effects.write().unwrap().effects.insert(
+            "3".into(),
+            SavedEffect {
+                name: "Slow".into(),
+                raw: "fx(sine,100%,4b)".into(),
+                spec: None,
+            },
+        );
+        rig.proc.show.presets.write().unwrap().insert(
+            "Red",
+            Preset::typed(
+                PresetKind::Color,
+                HashMap::from([("Red".into(), 255.0), ("Green".into(), 0.0)]),
+            ),
+        );
+
+        let drain_events =
+            |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| -> (Vec<String>, usize) {
+                let mut warns = Vec::new();
+                let mut reloads = 0usize;
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        EngineEvent::Warn(m) => warns.push(m),
+                        EngineEvent::ShowReloaded => reloads += 1,
+                        _ => {}
+                    }
+                }
+                (warns, reloads)
+            };
+
+        // 1. Live-empty guard: persisted edit rejected while Live is active;
+        //    transient commands still forward cleanly.
+        rig.exec("f1@full");
+        rig.exec("/q/1/priority=80");
+        let (warns, reloads) = drain_events(&mut ev_rx);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("output is active"));
+        assert_eq!(reloads, 0);
+        assert_eq!(rig.proc.show.cues.read().unwrap().cues["1"].priority, 50);
+
+        // Transient forwarding works even while Live is active
+        rig.exec("/pb/1/level=50%");
+        rig.exec("/pb/1/flash=1");
+        rig.exec("/x/1=true");
+        rig.exec("/global/tempo=128");
+        assert_eq!(
+            in_rx.try_recv().unwrap(),
+            InputCommand::Direct {
+                target: SyncTarget::Playback {
+                    id: "1".into(),
+                    action: PlaybackSyncAction::Level,
+                },
+                value: 0.5,
+                source: InputTriggerSource::Cli,
+            }
+        );
+        assert_eq!(
+            in_rx.try_recv().unwrap(),
+            InputCommand::Direct {
+                target: SyncTarget::Playback {
+                    id: "1".into(),
+                    action: PlaybackSyncAction::Flash,
+                },
+                value: 1.0,
+                source: InputTriggerSource::Cli,
+            }
+        );
+        assert_eq!(
+            in_rx.try_recv().unwrap(),
+            InputCommand::Direct {
+                target: SyncTarget::Executor { id: "1".into() },
+                value: 1.0,
+                source: InputTriggerSource::Cli,
+            }
+        );
+        assert_eq!(
+            in_rx.try_recv().unwrap(),
+            InputCommand::Direct {
+                target: SyncTarget::GlobalParam {
+                    name: "tempo".into(),
+                },
+                value: 128.0,
+                source: InputTriggerSource::Cli,
+            }
+        );
+
+        rig.exec("clear all");
+        let _ = drain_events(&mut ev_rx);
+
+        // 2. Cues
+        for cmd in [
+            "/q/1/name=New Intro",
+            "/q/1/priority=80",
+            "/q/1/in=2s",
+            "/q/1/hold=3s",
+            "/q/1/out=1s",
+            "/q/1/override_times=true",
+            "/q/1/commands/1=f2@blue",
+        ] {
+            rig.exec(cmd);
+        }
+        let (warns, reloads) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "cue warns: {:?}", warns);
+        assert_eq!(reloads, 7);
+        {
+            let q = &rig.proc.show.cues.read().unwrap().cues["1"];
+            assert_eq!(q.name, "New Intro");
+            assert_eq!(q.priority, 80);
+            assert_eq!(q.ease_in, Some(EffectDuration::Seconds(ParamRef::Literal(2.0))));
+            assert_eq!(q.hold, Some(Hold::For(EffectDuration::Seconds(ParamRef::Literal(3.0)))));
+            assert_eq!(q.ease_out, Some(EffectDuration::Seconds(ParamRef::Literal(1.0))));
+            assert!(q.override_times);
+            assert_eq!(q.commands, vec!["f2@blue"]);
+            assert_eq!(q.parsed_commands.len(), 1);
+        }
+        rig.exec("/q/1/hold=");
+        assert!(rig.proc.show.cues.read().unwrap().cues["1"].hold.is_none());
+        let _ = drain_events(&mut ev_rx);
+        for bad in [
+            "/q/1/commands/0=f1@red",
+            "/q/1/commands/2=f1@red",
+            "/q/1/commands/1=/q/1/priority=10",
+        ] {
+            rig.exec(bad);
+            let (w, r) = drain_events(&mut ev_rx);
+            assert_eq!(w.len(), 1, "expected warn for {}", bad);
+            assert_eq!(r, 0, "expected no reload for {}", bad);
+        }
+
+        // 3. CueLists + Simple -> Detailed auto-promotion
+        for cmd in [
+            "/s/6/name=Show List",
+            "/s/6/priority=75",
+            "/s/6/loop=false",
+            "/s/6/release_on_advance=false",
+            "/s/6/in=1s",
+            "/s/6/out=2s",
+            "/s/6/override_times=true",
+            "/s/6/cues/1/cue=10.5",
+            "/s/6/steps/1/hold=2b",
+        ] {
+            rig.exec(cmd);
+        }
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "cuelist warns: {:?}", warns);
+        {
+            let cl = &rig.proc.show.cuelists.read().unwrap().lists["6"];
+            assert_eq!(cl.name, "Show List");
+            assert_eq!(cl.priority, 75);
+            assert!(!cl.loop_list);
+            assert!(!cl.release_on_advance);
+            assert_eq!(cl.ease_in, Some(EffectDuration::Seconds(ParamRef::Literal(1.0))));
+            assert_eq!(cl.ease_out, Some(EffectDuration::Seconds(ParamRef::Literal(2.0))));
+            assert!(cl.override_times);
+            match &cl.cues[0] {
+                CueListStepConfig::Detailed(d) => {
+                    assert_eq!(d.cue, "10.5");
+                    assert_eq!(d.length, Some(EffectDuration::Beats(ParamRef::Literal(2.0))));
+                }
+                other => panic!("expected Detailed step, got {:?}", other),
+            }
+        }
+        rig.exec("/s/6/steps/1/length=");
+        match &rig.proc.show.cuelists.read().unwrap().lists["6"].cues[0] {
+            CueListStepConfig::Detailed(d) => assert!(d.length.is_none()),
+            other => panic!("expected Detailed step, got {:?}", other),
+        }
+        let _ = drain_events(&mut ev_rx);
+        rig.exec("/s/6/steps/2/hold=1s");
+        assert_eq!(drain_events(&mut ev_rx).0.len(), 1);
+
+        // 4. Groups (flattening + reject raw channels / empty)
+        rig.exec("/g/1/name=Front");
+        rig.exec("/g/1/fixtures=g1*2-f3,f2");
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "group warns: {:?}", warns);
+        {
+            let g = &rig.proc.show.groups.read().unwrap().groups["1"];
+            assert_eq!(g.name, "Front");
+            // `Target::Mixed` preserves left-to-right token order (`g1*2-f3` then `f2`)
+            assert_eq!(g.fixtures, vec!["1", "2"]);
+        }
+        rig.exec("/g/1/fixtures=1..4");
+        assert_eq!(drain_events(&mut ev_rx).0.len(), 1);
+
+        // 5. Playbacks (verifies hydrated runtime Playback reflects changes)
+        for cmd in [
+            "/pb/1/name=MasterPB",
+            "/pb/1/cue_list=6",
+            "/pb/1/priority=90",
+            "/pb/1/min=10",
+            "/pb/1/max=200",
+            "/pb/1/at_min=Stop",
+            "/pb/1/above_min=Go",
+        ] {
+            rig.exec(cmd);
+        }
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "playback warns: {:?}", warns);
+        {
+            let pb_cfg = &rig.proc.show.playbacks.read().unwrap().playbacks["1"];
+            assert_eq!(pb_cfg.name, "MasterPB");
+            assert_eq!(pb_cfg.priority, 90);
+            assert_eq!(pb_cfg.min, 10.0);
+            assert_eq!(pb_cfg.max, 200.0);
+            assert_eq!(pb_cfg.at_min, Some(PlayCommand::Stop));
+            assert_eq!(pb_cfg.above_min, Some(PlayCommand::Go));
+            let hydrated = rig.proc.playbacks.read().unwrap();
+            let h_pb = hydrated.get("1").expect("hydrated playback 1");
+            assert_eq!(h_pb.priority, 90);
+            assert_eq!(h_pb.min, 10.0);
+            assert_eq!(h_pb.max, 200.0);
+        }
+        rig.exec("/pb/1/at_min=");
+        assert!(rig.proc.show.playbacks.read().unwrap().playbacks["1"].at_min.is_none());
+        let _ = drain_events(&mut ev_rx);
+
+        // 6. Executors
+        for cmd in [
+            "/x/1/name=FlashAll",
+            "/x/1/type=Toggle",
+            "/x/1/on_cmd=go q1/2s",
+            "/x/1/off_cmd=stop q1",
+            "/x/1/in=0.5s",
+            "/x/1/out=1s",
+            "/x/1/priority=88",
+        ] {
+            rig.exec(cmd);
+        }
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "executor warns: {:?}", warns);
+        {
+            let ex = &rig.proc.show.executors.read().unwrap().executors["1"];
+            assert_eq!(ex.name, "FlashAll");
+            assert_eq!(ex.exec_type, ExecutorType::Toggle);
+            assert_eq!(ex.on_cmd.as_deref(), Some("go q1/2s"));
+            assert_eq!(ex.off_cmd.as_deref(), Some("stop q1"));
+            assert_eq!(ex.ease_in, Some(EffectDuration::Seconds(ParamRef::Literal(0.5))));
+            assert_eq!(ex.ease_out, Some(EffectDuration::Seconds(ParamRef::Literal(1.0))));
+            assert_eq!(ex.priority, 88);
+        }
+        rig.exec("/x/1/off_cmd=");
+        assert!(rig.proc.show.executors.read().unwrap().executors["1"].off_cmd.is_none());
+        let _ = drain_events(&mut ev_rx);
+        for bad in ["/x/1/on_cmd=/q/1/priority=5", "/x/1/on_cmd=bogus_verb"] {
+            rig.exec(bad);
+            assert_eq!(drain_events(&mut ev_rx).0.len(), 1, "expected warn for {}", bad);
+        }
+
+        // 7. Effects (re-parses spec & updates parser_state.saved_effects)
+        rig.exec("/fx/3/name=FastWave");
+        rig.exec("/fx/3/raw=fx(sine,50%,2b)");
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "effect warns: {:?}", warns);
+        {
+            let fx = &rig.proc.show.effects.read().unwrap().effects["3"];
+            assert_eq!(fx.name, "FastWave");
+            assert_eq!(fx.raw, "fx(sine,50%,2b)");
+            assert!(matches!(fx.spec.as_ref().unwrap().effect, EffectFn::Wave { .. }));
+            assert!(rig.proc.parser_state.lock().unwrap().saved_effects.contains_key("3"));
+        }
+        rig.exec("/fx/3/raw=50");
+        assert_eq!(drain_events(&mut ev_rx).0.len(), 1);
+
+        // 8. Presets (case-insensitive lookup, add/update, remove, refuse last param)
+        rig.exec("/p/red/kind=Color");
+        rig.exec("/p/red/params/blue=10");
+        let (warns, _) = drain_events(&mut ev_rx);
+        assert!(warns.is_empty(), "preset warns: {:?}", warns);
+        assert_eq!(
+            rig.proc.show.presets.read().unwrap().get("Red").unwrap().params["blue"],
+            10.0
+        );
+        rig.exec("/p/red/params/green=");
+        rig.exec("/p/red/params/blue=");
+        assert_eq!(
+            rig.proc.show.presets.read().unwrap().get("Red").unwrap().params.len(),
+            1
+        );
+        let _ = drain_events(&mut ev_rx);
+        rig.exec("/p/red/params/red=");
+        assert_eq!(drain_events(&mut ev_rx).0.len(), 1);
+        assert_eq!(
+            rig.proc.show.presets.read().unwrap().get("Red").unwrap().params.len(),
+            1
+        );
+
+        // 9. Temp-file persistence round-trip
+        let file_show = Show::load_from_settings(&store_settings, crate::settings::TimeUnit::Seconds);
+        file_show.cues.write().unwrap().cues.insert("1".into(), Cue::new("DiskCue", vec![]));
+        crate::engine::store_mut::apply_store_property(
+            &file_show,
+            &rig.proc.fixtures,
+            &crate::input::parser::ParserState::default(),
+            crate::store::show::StoreKind::Cues,
+            "1",
+            &["priority".into()],
+            "99",
+        )
+        .unwrap();
+        file_show.save_store(crate::store::show::StoreKind::Cues).unwrap();
+        let reloaded = crate::store::cue_store::CueStore::from_json_str(
+            &fs::read_to_string(&store_settings.cues).unwrap(),
+            &crate::input::parser::ParserState::default(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.cues["1"].priority, 99);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pb_go_advances_same_as_cli_go() {
+        use crate::store::cue_list_store::{CueList, CueListStepConfig};
+
+        let mut rig = TestRig::new();
+        {
+            let mut q1 = Cue::new("Step1", vec![]);
+            q1.commands = vec!["f1@full".into(), "f1@red".into()];
+            rig.add_cue("1", q1);
+            let mut q2 = Cue::new("Step2", vec![]);
+            q2.commands = vec!["f2@full".into(), "f2@green".into()];
+            rig.add_cue("2", q2);
+            let mut q3 = Cue::new("Step3", vec![]);
+            q3.commands = vec!["f3@full".into(), "f3@blue".into()];
+            rig.add_cue("3", q3);
+        }
+        rig.proc.show.cuelists.write().unwrap().lists.insert(
+            "5".into(),
+            CueList {
+                name: "List5".into(),
+                priority: 50,
+                release_on_advance: true,
+                loop_list: true,
+                ease_in: None,
+                ease_out: None,
+                override_times: false,
+                cues: vec![
+                    CueListStepConfig::Simple("1".into()),
+                    CueListStepConfig::Simple("2".into()),
+                    CueListStepConfig::Simple("3".into()),
+                ],
+            },
+        );
+        // Set PB5 fader at full so master scaling doesn't zero output
+        rig.proc
+            .playbacks
+            .read()
+            .unwrap()
+            .get("5")
+            .unwrap()
+            .set_level(255.0);
+
+        let pb_go = |rig: &mut TestRig| {
+            rig.proc.handle(
+                vec![SystemCommand::StartCueList {
+                    list: "5".into(),
+                    playback: Some("5".into()),
+                    timing: TimingSpec::default(),
+                }],
+                rig.now,
+                rig.beat,
+                rig.bpm,
+            );
+        };
+
+        // Repeated /PB/5/Go=1 advances 0 -> 1 -> 2 while keeping Playback("5") origin
+        pb_go(&mut rig);
+        assert_eq!(rig.proc.playback_manager.active_lists["5"].step_index, 0);
+        assert_eq!(
+            rig.proc.playback_manager.active_lists["5"].origin(),
+            Origin::Playback("5".into())
+        );
+        assert_eq!(rig.dmx(1), 255);
+
+        pb_go(&mut rig);
+        assert_eq!(rig.proc.playback_manager.active_lists["5"].step_index, 1);
+        assert_eq!(
+            rig.proc.playback_manager.active_lists["5"].origin(),
+            Origin::Playback("5".into())
+        );
+        assert_eq!([rig.dmx(1), rig.dmx(5)], [0, 255]);
+
+        pb_go(&mut rig);
+        assert_eq!(rig.proc.playback_manager.active_lists["5"].step_index, 2);
+        // Fixture 3 is 5ch at addr 104 (Dimmer=104, Red=105, Green=106, Blue=107)
+        assert_eq!([rig.dmx(5), rig.dmx(104), rig.dmx(107)], [0, 255, 255]);
+
+        // Pausing then sending PB Go unpauses cleanly without restarting at step 0
+        rig.exec("pause s5");
+        assert!(rig.proc.playback_manager.active_lists["5"].paused);
+        pb_go(&mut rig);
+        assert!(!rig.proc.playback_manager.active_lists["5"].paused);
+        assert_eq!(rig.proc.playback_manager.active_lists["5"].step_index, 2);
+
+        // CLI `go s5` advances identically (wrapping 2 -> 0)
+        rig.exec("go s5");
+        assert_eq!(rig.proc.playback_manager.active_lists["5"].step_index, 0);
+        assert_eq!(rig.dmx(1), 255);
+    }
+
+    #[test]
+    fn test_stop_cue_releases_included_child_cue_static_params() {
+        let mut rig = TestRig::new();
+        let mut q312 = Cue::new("bitAred", vec![]);
+        q312.commands = vec!["f1.red@20".into()];
+        rig.add_cue("312", q312);
+
+        let mut q314 = Cue::new("red-white", vec![]);
+        q314.commands = vec![
+            "f1@255".into(),
+            "f1.red@255".into(),
+            "f2@255".into(),
+            "f2.red@255".into(),
+        ];
+        rig.add_cue("314", q314);
+
+        let mut q319 = Cue::new("More red-white", vec![]);
+        q319.commands = vec!["add q312".into(), "add q314".into()];
+        rig.add_cue("319", q319);
+
+        // Immediate stop releases included child origins AND resets DMX to 0
+        rig.exec("go q319");
+        assert_eq!(rig.dmx(1), 255);
+        assert_eq!(rig.dmx(4), 255);
+
+        rig.exec("stop q319");
+        assert!(rig.proc.is_live_empty());
+        assert_eq!(rig.dmx(1), 0, "f1 red must return to 0 after stop q319");
+        assert_eq!(rig.dmx(4), 0, "f2 red must return to 0 after stop q319");
+
+        // Timed stop smoothly fades child-origin static params to 0
+        rig.exec("go q319");
+        assert_eq!(rig.dmx(1), 255);
+        assert_eq!(rig.dmx(4), 255);
+
+        rig.exec("stop q319/1s");
+        rig.step_to(0.5);
+        // Virtual-dimmer RGB fixture fades both Dimmer (255 -> 127.5) and Red (255 -> 127.5),
+        // so rendered DMX is ~127.5 * (127.5 / 255) ~= 64.
+        assert!(
+            (rig.f1_param("Red") - 127.5).abs() <= 6.0,
+            "f1 Red param midpoint expected ~127.5, got {}",
+            rig.f1_param("Red")
+        );
+        assert!(
+            (rig.f1_param("Dimmer") - 127.5).abs() <= 6.0,
+            "f1 Dimmer param midpoint expected ~127.5, got {}",
+            rig.f1_param("Dimmer")
+        );
+        assert!(
+            (rig.dmx(1) as i32 - 64).abs() <= 6,
+            "f1 red DMX midpoint expected ~64, got {}",
+            rig.dmx(1)
+        );
+        assert!(
+            (rig.dmx(4) as i32 - 64).abs() <= 6,
+            "f2 red DMX midpoint expected ~64, got {}",
+            rig.dmx(4)
+        );
+
+        rig.step_to(1.05);
+        assert!(rig.proc.is_live_empty());
+        assert_eq!(rig.dmx(1), 0);
+        assert_eq!(rig.dmx(4), 0);
+    }
+
+    #[test]
+    fn test_b074_programmer_preserves_mixed_target_order() {
+        use crate::store::group_store::Group;
+
+        let mut rig = TestRig::new();
+        {
+            let mut gs = rig.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "1".into(),
+                Group {
+                    name: "G1".into(),
+                    fixtures: vec!["1".into()],
+                },
+            );
+            gs.groups.insert(
+                "2".into(),
+                Group {
+                    name: "G2".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+        }
+
+        rig.exec("f1,g1,f2,g2@50");
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["f1,g1,f2,g2@50"]);
+
+        // Updating value preserves exact left-to-right order in Programmer
+        rig.exec("f1,g1,f2,g2@100");
+        assert_eq!(rig.proc.programmer.raw_commands, vec!["f1,g1,f2,g2@100"]);
+    }
+
+    #[test]
+    fn test_b075_element_spread_and_overlapping_targets() {
+        use crate::store::group_store::Group;
+
+        let setup = || {
+            let rig = TestRig::new();
+            let mut gs = rig.proc.show.groups.write().unwrap();
+            // Unequal-size groups: g1=[1, 3], g2=[2]
+            gs.groups.insert(
+                "1".into(),
+                Group {
+                    name: "G1".into(),
+                    fixtures: vec!["1".into(), "3".into()],
+                },
+            );
+            gs.groups.insert(
+                "2".into(),
+                Group {
+                    name: "G2".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+            drop(gs);
+            rig
+        };
+
+        // 1. Multi-group target `g1,g2` -> 2 elements; fixtures 1 and 3 inside g1 move in exact lockstep!
+        let mut rig = setup();
+        rig.exec("g1,g2@fx(ramp_up,h=100%,t=1s,op=abs)");
+        rig.step_to(0.1);
+        let d1 = rig.f1_param("Dimmer");
+        let d2 = rig.f2_param("Dimmer");
+        let d3 = rig.f3_param("Dimmer");
+        assert!((d1 - d3).abs() < 1e-1, "f1 & f3 in g1 must move in lockstep: {} vs {}", d1, d3);
+        assert!(
+            ((d1 - 25.5).abs() < 2.0) && ((d2 - 153.0).abs() < 2.0),
+            "g1 (off=0.0 -> ~25.5) vs g2 (off=0.5 -> ~153), got d1={}, d2={}",
+            d1,
+            d2
+        );
+
+        // Live FxControl `ph=0%` collapses element offsets to unison
+        rig.exec("g1,g2@fx(ph=0%)");
+        rig.step_to(0.2);
+        assert!(
+            (rig.f1_param("Dimmer") - rig.f2_param("Dimmer")).abs() < 1e-1,
+            "ph=0% puts g1 and g2 in unison"
+        );
+
+        // 2. Overlapping selection `f1,g1,f2,g2` (where f1 is inside g1):
+        //    offsets = [0.0, 0.25, 0.50, 0.75], w = 50%, ramp_up, t = 1s
+        let mut rig_ov = setup();
+        rig_ov.exec("f1,g1,f2,g2@fx(ramp_up,h=100%,t=1s,w=50%,op=abs)");
+        // At t = 0.125s: element 0 (f1) is at u=0.125 -> 0.25*255 (~63.75), while g1's f3 is still 0.
+        rig_ov.step_to(0.125);
+        assert!(
+            (rig_ov.f1_param("Dimmer") - 63.75).abs() < 4.0,
+            "f1 at t=0.125 should lead via element 0, got {}",
+            rig_ov.f1_param("Dimmer")
+        );
+        assert!(
+            rig_ov.f3_param("Dimmer") < 1.0,
+            "f3 (g1 only) at t=0.125 must still be 0, got {}",
+            rig_ov.f3_param("Dimmer")
+        );
+        // At t = 0.25s: element 1 (g1) starts -> f1 RESTARTS at 0.0 with f3!
+        rig_ov.step_to(0.25);
+        assert!(
+            rig_ov.f1_param("Dimmer") < 10.0,
+            "f1 at t=0.25 must restart in lockstep with g1, got {}",
+            rig_ov.f1_param("Dimmer")
+        );
+        // At t = 0.50s: both f1 and f3 are halfway through g1's 50% pulse (~127.5).
+        rig_ov.step_to(0.50);
+        assert!(
+            (rig_ov.f1_param("Dimmer") - rig_ov.f3_param("Dimmer")).abs() < 1e-1,
+            "f1 & f3 must match at t=0.50: {} vs {}",
+            rig_ov.f1_param("Dimmer"),
+            rig_ov.f3_param("Dimmer")
+        );
+        assert!(
+            (rig_ov.f1_param("Dimmer") - 127.5).abs() < 4.0,
+            "g1 midpoint expected ~127.5, got {}",
+            rig_ov.f1_param("Dimmer")
+        );
+
+        // Live FxControl `ph=50%` updates overlapping f1's offsets to [0.0, 0.125].
+        // At t = 0.60: element 1 (g1, off=0.125) has u_1 = 0.475 < w=0.50 -> ~0.95 * 255 (~242).
+        rig_ov.exec("f1,g1,f2,g2@fx(ph=50%)");
+        rig_ov.step_to(0.60);
+        assert!(
+            (rig_ov.f1_param("Dimmer") - rig_ov.f3_param("Dimmer")).abs() < 1e-1,
+            "f1 & f3 must match after live ph=50%: {} vs {}",
+            rig_ov.f1_param("Dimmer"),
+            rig_ov.f3_param("Dimmer")
+        );
+        assert!(
+            rig_ov.f1_param("Dimmer") > 200.0,
+            "Expected active pulse near peak at t=0.60, got {}",
+            rig_ov.f1_param("Dimmer")
+        );
+
+        // 3. Single group `g1@fx(...)` still spreads across its individual fixtures (f1 vs f3 differ)
+        let mut rig_sg = setup();
+        rig_sg.exec("g1@fx(ramp_up,h=100%,t=1s,op=abs)");
+        rig_sg.step_to(0.1);
+        assert!(
+            (rig_sg.f1_param("Dimmer") - rig_sg.f3_param("Dimmer")).abs() > 50.0,
+            "Single group g1 must still spread across fixtures 1 and 3: {} vs {}",
+            rig_sg.f1_param("Dimmer"),
+            rig_sg.f3_param("Dimmer")
+        );
+    }
+
+    #[test]
+    fn test_b076_random_group_sync_element_spread_and_programmer_folding() {
+        use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
+        use crate::engine::fx::{
+            Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PeriodicParams,
+            PhaseSpread,
+        };
+        use crate::store::group_store::Group;
+
+        let make_rnd_spec = |h: f32, group_by: usize, phase: PhaseSpread| EffectSpec {
+            effect: EffectFn::Random {
+                height: ParamRef::Literal(h),
+                easing: Easing::Linear,
+                zero_return: false,
+                periodic: PeriodicParams {
+                    time: EffectDuration::seconds(1.0),
+                    width: ParamRef::Literal(100.0),
+                    phase,
+                    group_by,
+                    ..PeriodicParams::default()
+                },
+            },
+            op: MathOp::Replace,
+            sub_effects: vec![],
+            ease_param: None,
+        };
+
+        let seed_groups = |rig: &TestRig| {
+            let mut gs = rig.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "1".into(),
+                Group {
+                    name: "G1".into(),
+                    fixtures: vec!["1".into(), "3".into()],
+                },
+            );
+            gs.groups.insert(
+                "2".into(),
+                Group {
+                    name: "G2".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+        };
+
+        // 1. `by=2` on f1,f3,f2: f1 and f3 share block 0 (identical random value!)
+        let mut rig1 = TestRig::new();
+        let add_by2 = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "RndBy2",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["1".into(), "3".into(), "2".into()]),
+                    value: AtValue::Effect(make_rnd_spec(100.0, 2, PhaseSpread::Percent(100.0))),
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        rig1.proc.handle(vec![add_by2], rig1.now, rig1.beat, rig1.bpm);
+        rig1.step_to(0.25);
+        assert!(
+            (rig1.f1_param("Dimmer") - rig1.f3_param("Dimmer")).abs() < 1e-2,
+            "by=2 must sync f1 and f3: {} vs {}",
+            rig1.f1_param("Dimmer"),
+            rig1.f3_param("Dimmer")
+        );
+        assert!(
+            (rig1.f1_param("Dimmer") - rig1.f2_param("Dimmer")).abs() > 1e-1,
+            "Block 0 (f1,f3) and block 1 (f2) should roll independently"
+        );
+
+        // 2. `g1,g2` element spread: f1 and f3 (both in g1) share element 0 in lockstep
+        let mut rig2 = TestRig::new();
+        seed_groups(&rig2);
+        let add_grp = SystemCommand::AddCue {
+            workspace: "pgm".into(),
+            cue: CueOrId::Cue(Cue::new_untimed(
+                "RndGrp",
+                vec![Command::At {
+                    target: Target::Groups(vec![
+                        crate::engine::target::GroupSelector::simple("1"),
+                        crate::engine::target::GroupSelector::simple("2"),
+                    ]),
+                    value: AtValue::Effect(make_rnd_spec(100.0, 1, PhaseSpread::Percent(100.0))),
+                }],
+            )),
+            playback: None,
+            timing: TimingSpec::default(),
+        };
+        rig2.proc.handle(vec![add_grp], rig2.now, rig2.beat, rig2.bpm);
+        rig2.step_to(0.3);
+        assert!(
+            (rig2.f1_param("Dimmer") - rig2.f3_param("Dimmer")).abs() < 1e-2,
+            "g1 members f1 and f3 must share RNG slot in lockstep: {} vs {}",
+            rig2.f1_param("Dimmer"),
+            rig2.f3_param("Dimmer")
+        );
+
+        // 3. Cue ease-in eases Random's default `ease_param = "height"` from 0 -> 100%
+        let mut rig3 = TestRig::new();
+        rig3.add_cue(
+            "300",
+            Cue::new_untimed(
+                "RndEase",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["1".into()]),
+                    value: AtValue::Effect(make_rnd_spec(100.0, 1, PhaseSpread::Percent(0.0))),
+                }],
+            ),
+        );
+        rig3.exec("go q300/2s");
+        rig3.step_to(0.05);
+        let early = rig3.f1_param("Dimmer");
+        rig3.step_to(2.0);
+        let late = rig3.f1_param("Dimmer");
+        assert!(
+            early < 20.0 && late > early,
+            "Expected ease-in on Random height: early={}, late={}",
+            early,
+            late
+        );
+
+        // 4. Programmer folding on Random (`h=0.5x`, `w=50%`, `into=2`, `reverse`)
+        let mut rig4 = TestRig::new();
+        let target_f12 = Target::Fixtures(vec!["1".into(), "2".into()]);
+        rig4.proc.handle(
+            vec![SystemCommand::AddCue {
+                workspace: "pgm".into(),
+                cue: CueOrId::Cue(Cue::new_untimed(
+                    "RndPgm",
+                    vec![Command::At {
+                        target: target_f12.clone(),
+                        value: AtValue::Effect(make_rnd_spec(
+                            100.0,
+                            1,
+                            PhaseSpread::Percent(100.0),
+                        )),
+                    }],
+                )),
+                playback: None,
+                timing: TimingSpec::default(),
+            }],
+            rig4.now,
+            rig4.beat,
+            rig4.bpm,
+        );
+        rig4.step_to(0.1);
+        rig4.proc.handle(
+            vec![SystemCommand::AddCue {
+                workspace: "pgm".into(),
+                cue: CueOrId::Cue(Cue::new_untimed(
+                    "RndMut",
+                    vec![
+                        Command::FxControl {
+                            target: target_f12.clone(),
+                            control: FxControl::Mutate(vec![
+                                FxParamPatch::Height(FxPatchValue::Multiply(0.5)),
+                                FxParamPatch::Width(FxPatchValue::Absolute(50.0)),
+                                FxParamPatch::Split(2),
+                            ]),
+                        },
+                        Command::FxControl {
+                            target: target_f12,
+                            control: FxControl::Reverse,
+                        },
+                    ],
+                )),
+                playback: None,
+                timing: TimingSpec::default(),
+            }],
+            rig4.now,
+            rig4.beat,
+            rig4.bpm,
+        );
+        assert_eq!(rig4.proc.programmer.commands.len(), 1);
+        let raw = &rig4.proc.programmer.raw_commands[0];
+        assert!(raw.contains("h=50%"), "Expected h=50% in {}", raw);
+        assert!(raw.contains("w=50%"), "Expected w=50% in {}", raw);
+        assert!(raw.contains("into=2"), "Expected into=2 in {}", raw);
+        assert!(raw.contains("backward"), "Expected backward in {}", raw);
+    }
+
+    #[test]
+    fn test_b078_preset_chase_binding_intersection_spread_and_folding() {
+        use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
+        use crate::engine::events::EngineEvent;
+        use crate::engine::fx::{
+            Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PeriodicParams,
+            PhaseSpread,
+        };
+        use crate::engine::target::GroupSelector;
+        use crate::store::group_store::Group;
+
+        let make_chase_spec = |presets: &[&str], w: f32, easing: Easing, phase: PhaseSpread| {
+            EffectSpec {
+                effect: EffectFn::PresetChase {
+                    presets: presets.iter().map(|s| s.to_string()).collect(),
+                    mix: ParamRef::Literal(100.0),
+                    easing,
+                    periodic: PeriodicParams {
+                        time: EffectDuration::seconds(1.0),
+                        width: ParamRef::Literal(w),
+                        phase,
+                        ..PeriodicParams::default()
+                    },
+                },
+                op: MathOp::Replace,
+                sub_effects: vec![],
+                ease_param: None,
+            }
+        };
+
+        let add_at_fx = |rig: &mut TestRig, target: Target, spec: EffectSpec| {
+            rig.proc.handle(
+                vec![SystemCommand::AddCue {
+                    workspace: "pgm".into(),
+                    cue: CueOrId::Cue(Cue::new_untimed(
+                        "Chase",
+                        vec![Command::At {
+                            target,
+                            value: AtValue::Effect(spec),
+                        }],
+                    )),
+                    playback: None,
+                    timing: TimingSpec::default(),
+                }],
+                rig.now,
+                rig.beat,
+                rig.bpm,
+            );
+        };
+
+        // 1. 2-preset (Red <-> Green) multi-param binding on virtual-dimmer RGB fixture
+        let mut rig1 = TestRig::new();
+        rig1.exec("f1@full");
+        add_at_fx(
+            &mut rig1,
+            Target::Fixtures(vec!["1".into()]),
+            make_chase_spec(&["Red", "Green"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        rig1.step_to(0.0);
+        assert!((rig1.f1_param("Red") - 255.0).abs() < 1e-1);
+        assert!((rig1.f1_param("Green") - 0.0).abs() < 1e-1);
+        rig1.step_to(0.25);
+        assert!((rig1.f1_param("Red") - 127.5).abs() < 2.0);
+        assert!((rig1.f1_param("Green") - 127.5).abs() < 2.0);
+        rig1.step_to(0.50);
+        assert!((rig1.f1_param("Red") - 0.0).abs() < 2.0);
+        assert!((rig1.f1_param("Green") - 255.0).abs() < 2.0);
+
+        // 2. Cue ease-in / ease-out crossfades `mix` over underlying Blue cue (zero 1-frame blackout)
+        let mut rig2 = TestRig::new();
+        rig2.add_cue(
+            "10",
+            Cue::new_untimed(
+                "BaseBlue",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["1".into()]),
+                    value: AtValue::Preset("Blue".into()),
+                }],
+            ),
+        );
+        rig2.add_cue(
+            "11",
+            Cue::new_untimed(
+                "RGChase",
+                vec![Command::At {
+                    target: Target::Fixtures(vec!["1".into()]),
+                    value: AtValue::Effect(make_chase_spec(
+                        &["Red", "Green"],
+                        100.0,
+                        Easing::Linear,
+                        PhaseSpread::Percent(0.0),
+                    )),
+                }],
+            ),
+        );
+        rig2.exec("f1@full");
+        rig2.exec("go q10");
+        rig2.step_to(0.0);
+        assert!((rig2.f1_param("Blue") - 255.0).abs() < 1e-1);
+        rig2.exec("go q11/1s");
+        assert!(
+            (rig2.f1_param("Blue") - 255.0).abs() < 1e-1,
+            "At t=0 of ease-in mix=0%, Blue must stay 255 (no blackout flash)"
+        );
+        rig2.step_to(1.0);
+        assert!(rig2.f1_param("Blue") < 2.0, "At full mix, Blue driven to 0 by Red/Green chase");
+        rig2.exec("stop q11/1s");
+        rig2.step_to(2.0);
+        assert!(
+            (rig2.f1_param("Blue") - 255.0).abs() < 1e-1,
+            "After release ease-out, returns cleanly to underlying Blue=255"
+        );
+
+        // 3. Asymmetric presets emit mismatch warning & bind intersection; disjoint warns & skips
+        let mut rig3 = TestRig::new();
+        let mut rx3 = attach_events(&mut rig3.proc);
+        {
+            let mut ps = rig3.proc.show.presets.write().unwrap();
+            ps.insert(
+                "RedGreen",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([("Red".into(), 100.0), ("Green".into(), 50.0)]),
+                ),
+            );
+            ps.insert(
+                "RedOnly",
+                Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 0.0)])),
+            );
+            ps.insert(
+                "OnlyGobo",
+                Preset::untyped(HashMap::from([("Gobo".into(), 80.0)])),
+            );
+        }
+        rig3.exec("f1@full");
+        let _ = drain_events(&mut rx3);
+        add_at_fx(
+            &mut rig3,
+            Target::Fixtures(vec!["1".into()]),
+            make_chase_spec(&["RedGreen", "RedOnly"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        let warns: Vec<String> = drain_events(&mut rx3)
+            .into_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Warn(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            warns.iter().any(|w| w.contains("mismatched") && w.contains("Green")),
+            "Expected mismatched param warning for Green, got {:?}",
+            warns
+        );
+        rig3.step_to(0.25);
+        assert!((rig3.f1_param("Red") - 127.5).abs() < 2.0);
+        assert!((rig3.f1_param("Green") - 0.0).abs() < 1e-1, "Mismatched Green must not be bound");
+
+        // Disjoint presets on f1 -> warning & empty binding
+        let _ = drain_events(&mut rx3);
+        add_at_fx(
+            &mut rig3,
+            Target::Fixtures(vec!["2".into()]),
+            make_chase_spec(&["RedOnly", "OnlyGobo"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        let warns_disjoint: Vec<String> = drain_events(&mut rx3)
+            .into_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Warn(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            warns_disjoint.iter().any(|w| w.contains("no common parameters")),
+            "Expected empty-intersection warning, got {:?}",
+            warns_disjoint
+        );
+
+        // 4. Non-easeable param (Gobo on F3) snaps at eased >= 0.5
+        let mut rig4 = TestRig::new();
+        {
+            let mut ps = rig4.proc.show.presets.write().unwrap();
+            ps.insert("GoboA", Preset::untyped(HashMap::from([("Gobo".into(), 0.0)])));
+            ps.insert("GoboB", Preset::untyped(HashMap::from([("Gobo".into(), 100.0)])));
+        }
+        add_at_fx(
+            &mut rig4,
+            Target::Fixtures(vec!["3".into()]),
+            make_chase_spec(&["GoboA", "GoboB"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        rig4.step_to(0.24);
+        assert!((rig4.f3_param("Gobo") - 0.0).abs() < 1e-1);
+        rig4.step_to(0.26);
+        assert!((rig4.f3_param("Gobo") - 255.0).abs() < 1e-1);
+
+        // 5. Dot-parameter filter (`f1,f2.red`) narrows bound params to Red only
+        let mut rig5 = TestRig::new();
+        rig5.exec("f1@full");
+        add_at_fx(
+            &mut rig5,
+            Target::WithParameters(
+                Box::new(Target::Fixtures(vec!["1".into()])),
+                vec!["Red".into()],
+            ),
+            make_chase_spec(&["Red", "Green"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        rig5.step_to(0.5);
+        assert!((rig5.f1_param("Red") - 0.0).abs() < 2.0);
+        assert!((rig5.f1_param("Green") - 0.0).abs() < 1e-1, "Filtered out Green must stay 0");
+
+        // 6. Raw DMX channel rejected with warning
+        let mut rig6 = TestRig::new();
+        let mut rx6 = attach_events(&mut rig6.proc);
+        rig6.proc.handle(
+            vec![SystemCommand::AddCue {
+                workspace: "pgm".into(),
+                cue: CueOrId::Cue(Cue::new_untimed(
+                    "RawChase",
+                    vec![Command::Channel {
+                        channels: crate::engine::target::ChannelList(vec![1, 2]),
+                        value: ChannelValue::Effect(make_chase_spec(
+                            &["Red", "Green"],
+                            100.0,
+                            Easing::Linear,
+                            PhaseSpread::Percent(0.0),
+                        )),
+                    }],
+                )),
+                playback: None,
+                timing: TimingSpec::default(),
+            }],
+            rig6.now,
+            rig6.beat,
+            rig6.bpm,
+        );
+        let warns_raw: Vec<String> = drain_events(&mut rx6)
+            .into_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Warn(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            warns_raw.iter().any(|w| w.contains("raw DMX channels")),
+            "Expected raw-channel rejection warning, got {:?}",
+            warns_raw
+        );
+
+        // 7. Element-level spread (`g1,g2`) + overlapping target (`f1,g1,f2,g2`, f1 in g1)
+        let mut rig7 = TestRig::new();
+        {
+            let mut gs = rig7.proc.show.groups.write().unwrap();
+            gs.groups.insert(
+                "1".into(),
+                Group {
+                    name: "G1".into(),
+                    fixtures: vec!["1".into(), "3".into()],
+                },
+            );
+            gs.groups.insert(
+                "2".into(),
+                Group {
+                    name: "G2".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+        }
+        rig7.exec("f1,f2,f3@full");
+        add_at_fx(
+            &mut rig7,
+            Target::Mixed(vec![
+                Target::Fixtures(vec!["1".into()]),
+                Target::Groups(vec![GroupSelector::simple("1")]),
+                Target::Fixtures(vec!["2".into()]),
+                Target::Groups(vec![GroupSelector::simple("2")]),
+            ]),
+            make_chase_spec(&["Red", "Green"], 50.0, Easing::Linear, PhaseSpread::Percent(100.0)),
+        );
+        rig7.step_to(0.125);
+        assert!(
+            (rig7.f1_param("Green") - rig7.f3_param("Green")).abs() > 20.0,
+            "At t=0.125 f1 leads via element 0 while f3 (g1) hasn't started"
+        );
+        rig7.step_to(0.50);
+        assert!(
+            (rig7.f1_param("Red") - rig7.f3_param("Red")).abs() < 1e-1,
+            "At t=0.50 overlapping f1 must match g1 (f3)"
+        );
+
+        // 8. Live FxControl + Programmer folding on PresetChase (`mix=50%`, `w=50%`, `into=2`, `reverse`)
+        let mut rig8 = TestRig::new();
+        let target_f12 = Target::Fixtures(vec!["1".into(), "2".into()]);
+        add_at_fx(
+            &mut rig8,
+            target_f12.clone(),
+            make_chase_spec(&["Red", "Green"], 100.0, Easing::Linear, PhaseSpread::Percent(100.0)),
+        );
+        rig8.step_to(0.1);
+        rig8.proc.handle(
+            vec![SystemCommand::AddCue {
+                workspace: "pgm".into(),
+                cue: CueOrId::Cue(Cue::new_untimed(
+                    "ChaseMut",
+                    vec![
+                        Command::FxControl {
+                            target: target_f12.clone(),
+                            control: FxControl::Mutate(vec![
+                                FxParamPatch::Mix(FxPatchValue::Absolute(50.0)),
+                                FxParamPatch::Width(FxPatchValue::Absolute(50.0)),
+                                FxParamPatch::Split(2),
+                            ]),
+                        },
+                        Command::FxControl {
+                            target: target_f12,
+                            control: FxControl::Reverse,
+                        },
+                    ],
+                )),
+                playback: None,
+                timing: TimingSpec::default(),
+            }],
+            rig8.now,
+            rig8.beat,
+            rig8.bpm,
+        );
+        assert_eq!(rig8.proc.programmer.commands.len(), 1);
+        let raw = &rig8.proc.programmer.raw_commands[0];
+        assert!(raw.contains("chase"), "Expected chase in {}", raw);
+        assert!(raw.contains("mix=50%"), "Expected mix=50% in {}", raw);
+        assert!(raw.contains("w=50%"), "Expected w=50% in {}", raw);
+        assert!(raw.contains("into=2"), "Expected into=2 in {}", raw);
+        assert!(raw.contains("backward"), "Expected backward in {}", raw);
+
+        // 9. Fixture-level preset override wins over global preset; store edit reflected on re-trigger
+        let mut rig9 = TestRig::new();
+        {
+            let f1 = rig9.proc.fixtures.get("1").unwrap();
+            // Fixture presets aren't mutable behind Arc directly; check global edit re-trigger
+            let _ = f1;
+            rig9.proc.show.presets.write().unwrap().insert(
+                "CustomA",
+                Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 40.0)])),
+            );
+            rig9.proc.show.presets.write().unwrap().insert(
+                "CustomB",
+                Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 80.0)])),
+            );
+        }
+        rig9.exec("f1@full");
+        add_at_fx(
+            &mut rig9,
+            Target::Fixtures(vec!["1".into()]),
+            make_chase_spec(&["CustomA", "CustomB"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        rig9.step_to(0.0);
+        assert!((rig9.f1_param("Red") - 102.0).abs() < 2.0);
+        rig9.proc.show.presets.write().unwrap().insert(
+            "CustomA",
+            Preset::typed(PresetKind::Color, HashMap::from([("Red".into(), 100.0)])),
+        );
+        add_at_fx(
+            &mut rig9,
+            Target::Fixtures(vec!["1".into()]),
+            make_chase_spec(&["CustomA", "CustomB"], 100.0, Easing::Linear, PhaseSpread::Percent(0.0)),
+        );
+        rig9.step_to(0.0);
+        assert!((rig9.f1_param("Red") - 255.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn test_b083_resolve_channel_params_multi_universe() {
+        let mut rig = TestRig::new();
+        let raw_channels: Arc<Vec<Arc<FloatParam>>> = Arc::new(
+            (0..(4 * 512))
+                .map(|_| Arc::new(FloatParam::new_with_time(0.0, 0)))
+                .collect(),
+        );
+        rig.proc.raw_channels = raw_channels.clone();
+
+        // Universe 3 ch 217 = flat 1241 (index 1240); 2049 is out of range for 4 universes
+        let resolved = rig
+            .proc
+            .resolve_channel_params(&ChannelList(vec![1, 1241, 2048, 2049]));
+        assert_eq!(resolved.len(), 3);
+        assert!(Arc::ptr_eq(&resolved[0], &raw_channels[0]));
+        assert!(Arc::ptr_eq(&resolved[1], &raw_channels[1240]));
+        assert!(Arc::ptr_eq(&resolved[2], &raw_channels[2047]));
+    }
+
+    #[test]
+    fn test_b087_output_commands_runtime() {
+        use crate::engine::command::OutputCommand;
+        use crate::output::config::OutputsConfig;
+        use crate::output::manager::OutputManager;
+
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "svetd_b087_outputs_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &tmp_cfg,
+            r#"{
+                "universe_count": 4,
+                "outputs": [
+                    {
+                        "id": "loop",
+                        "type": "artnet",
+                        "enabled": true,
+                        "bind": "127.0.0.1",
+                        "port": 0,
+                        "target": "127.0.0.1:6454",
+                        "fps": 40,
+                        "routes": [
+                            { "universe": 1, "port_address": 0 }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg_path = tmp_cfg.to_string_lossy().to_string();
+        let cfg = OutputsConfig::load_from_file(&cfg_path).unwrap();
+        let dmx: crate::engine::bus::SharedDmx = Arc::new(RwLock::new(vec![[0u8; 512]; 4]));
+        let mgr = Arc::new(std::sync::Mutex::new(OutputManager::new(cfg_path, cfg)));
+        mgr.lock().unwrap().start_all(dmx);
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let snapshot = Arc::new(RwLock::new(EngineSnapshot::default()));
+        let mut rig = TestRig::new();
+        rig.proc.attach_event_bus(tx, snapshot);
+        rig.proc.attach_output_manager(mgr.clone());
+
+        let drain = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        };
+
+        // Status
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Status)], rig.now, rig.beat, rig.bpm);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("loop") && m.contains("active"))), "{:?}", evs);
+
+        // Disable
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Disable { id: "loop".into() })], rig.now, rig.beat, rig.bpm);
+        assert!(!mgr.lock().unwrap().status()[0].active);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("Disabled output 'loop'"))));
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+
+        // Restart while disabled -> Warn
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Restart { id: "loop".into() })], rig.now, rig.beat, rig.bpm);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Warn(m) if m.contains("disabled"))));
+
+        // Enable
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Enable { id: "loop".into() })], rig.now, rig.beat, rig.bpm);
+        assert!(mgr.lock().unwrap().status()[0].active);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("Enabled output 'loop'"))));
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+
+        // Restart while enabled
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Restart { id: "loop".into() })], rig.now, rig.beat, rig.bpm);
+        assert!(mgr.lock().unwrap().status()[0].active);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("Restarted output 'loop'"))));
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+
+        // Unknown ID -> Warn
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Disable { id: "nope".into() })], rig.now, rig.beat, rig.bpm);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Warn(m) if m.contains("Unknown output 'nope'"))));
+
+        // Reload with changed universe_count and 2 outputs
+        std::fs::write(
+            &tmp_cfg,
+            r#"{
+                "universe_count": 8,
+                "outputs": [
+                    {
+                        "id": "loop",
+                        "type": "artnet",
+                        "enabled": true,
+                        "bind": "127.0.0.1",
+                        "port": 0,
+                        "target": "127.0.0.1:6454",
+                        "fps": 40,
+                        "routes": [
+                            { "universe": 1, "port_address": 0 }
+                        ]
+                    },
+                    {
+                        "id": "backup",
+                        "type": "artnet",
+                        "enabled": false,
+                        "bind": "127.0.0.1",
+                        "port": 0,
+                        "target": "127.0.0.1:6454",
+                        "fps": 40,
+                        "routes": [
+                            { "universe": 2, "port_address": 1 }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        rig.proc.handle(vec![SystemCommand::Output(OutputCommand::Reload)], rig.now, rig.beat, rig.bpm);
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Info(m) if m.contains("2 output(s)"))), "{:?}", evs);
+        assert!(evs.iter().any(|e| matches!(e, EngineEvent::Warn(m) if m.contains("universe_count changed to 8"))), "{:?}", evs);
+        assert!(evs.contains(&EngineEvent::ShowReloaded));
+        assert_eq!(mgr.lock().unwrap().status().len(), 2);
+
+        mgr.lock().unwrap().stop_all();
+        let _ = std::fs::remove_file(&tmp_cfg);
     }
 }

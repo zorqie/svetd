@@ -49,7 +49,6 @@ fn parse_socket_input(
     })
 }
 
-const DMX_ROOM_U0: &str = "dmx:0";
 const SYNC_ROOM: &str = "sync";
 
 fn parse_dmx_room(room: &str) -> Option<u16> {
@@ -100,6 +99,58 @@ impl SubscriptionGate {
     }
 }
 
+struct DmxSubscriptionGates {
+    total: SubscriptionGate,
+    per_universe: Vec<AtomicUsize>,
+}
+
+impl DmxSubscriptionGates {
+    fn new(universe_count: usize) -> Self {
+        let n = universe_count.max(1);
+        Self {
+            total: SubscriptionGate::new(),
+            per_universe: (0..n).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn is_valid_universe(&self, u: u16) -> bool {
+        u >= 1 && (u as usize) <= self.per_universe.len()
+    }
+
+    fn total_count(&self) -> usize {
+        self.total.count()
+    }
+
+    fn universe_subscribers(&self, u: u16) -> usize {
+        if !self.is_valid_universe(u) {
+            return 0;
+        }
+        self.per_universe[(u - 1) as usize].load(Ordering::Acquire)
+    }
+
+    fn increment_universe(&self, u: u16) {
+        if self.is_valid_universe(u) {
+            self.per_universe[(u - 1) as usize].fetch_add(1, Ordering::AcqRel);
+            self.total.increment();
+        }
+    }
+
+    fn decrement_universe(&self, u: u16) {
+        if self.is_valid_universe(u) {
+            let _ = self.per_universe[(u - 1) as usize].fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |c| Some(c.saturating_sub(1)),
+            );
+            self.total.decrement();
+        }
+    }
+
+    async fn wait_for_subscribers(&self) {
+        self.total.wait_for_subscribers().await;
+    }
+}
+
 #[derive(Default)]
 struct SocketSubscriptions {
     rooms: Mutex<HashSet<String>>,
@@ -109,25 +160,25 @@ impl SocketSubscriptions {
     fn subscribe(
         &self,
         room: &str,
-        dmx_gate: &SubscriptionGate,
+        dmx_gates: &DmxSubscriptionGates,
         sync_gate: &SubscriptionGate,
-    ) -> Option<&'static str> {
-        if parse_dmx_room(room) == Some(0) {
-            let inserted = self
-                .rooms
-                .lock()
-                .unwrap()
-                .insert(DMX_ROOM_U0.to_string());
-            if inserted {
-                let _ = dmx_gate.increment();
+    ) -> Option<String> {
+        if let Some(u) = parse_dmx_room(room) {
+            if !dmx_gates.is_valid_universe(u) {
+                return None;
             }
-            Some(DMX_ROOM_U0)
+            let canonical = format!("dmx:{}", u);
+            let inserted = self.rooms.lock().unwrap().insert(canonical.clone());
+            if inserted {
+                dmx_gates.increment_universe(u);
+            }
+            Some(canonical)
         } else if room.trim().eq_ignore_ascii_case(SYNC_ROOM) {
             let inserted = self.rooms.lock().unwrap().insert(SYNC_ROOM.to_string());
             if inserted {
                 let _ = sync_gate.increment();
             }
-            Some(SYNC_ROOM)
+            Some(SYNC_ROOM.to_string())
         } else {
             None
         }
@@ -136,31 +187,54 @@ impl SocketSubscriptions {
     fn unsubscribe(
         &self,
         room: &str,
-        dmx_gate: &SubscriptionGate,
+        dmx_gates: &DmxSubscriptionGates,
         sync_gate: &SubscriptionGate,
-    ) -> Option<&'static str> {
-        if parse_dmx_room(room) == Some(0) && self.rooms.lock().unwrap().remove(DMX_ROOM_U0) {
-            let _ = dmx_gate.decrement();
-            Some(DMX_ROOM_U0)
+    ) -> Option<String> {
+        if let Some(u) = parse_dmx_room(room) {
+            if !dmx_gates.is_valid_universe(u) {
+                return None;
+            }
+            let canonical = format!("dmx:{}", u);
+            if self.rooms.lock().unwrap().remove(&canonical) {
+                dmx_gates.decrement_universe(u);
+                Some(canonical)
+            } else {
+                None
+            }
         } else if room.trim().eq_ignore_ascii_case(SYNC_ROOM)
             && self.rooms.lock().unwrap().remove(SYNC_ROOM)
         {
             let _ = sync_gate.decrement();
-            Some(SYNC_ROOM)
+            Some(SYNC_ROOM.to_string())
         } else {
             None
         }
     }
 
-    fn clear_on_disconnect(&self, dmx_gate: &SubscriptionGate, sync_gate: &SubscriptionGate) {
+    fn clear_on_disconnect(
+        &self,
+        dmx_gates: &DmxSubscriptionGates,
+        sync_gate: &SubscriptionGate,
+    ) {
         let mut guard = self.rooms.lock().unwrap();
-        if guard.remove(DMX_ROOM_U0) {
-            let _ = dmx_gate.decrement();
+        for room in guard.drain() {
+            if let Some(u) = parse_dmx_room(&room) {
+                dmx_gates.decrement_universe(u);
+            } else if room == SYNC_ROOM {
+                let _ = sync_gate.decrement();
+            }
         }
-        if guard.remove(SYNC_ROOM) {
-            let _ = sync_gate.decrement();
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
         }
-        guard.clear();
     }
 }
 
@@ -171,18 +245,25 @@ pub fn start_web_server(
     bus: EngineBus,
     parser_state: crate::input::parser::SharedParserState,
     midi_manager: crate::input::midi::SharedMidiManager,
-) {
+    output_manager: crate::output::manager::SharedOutputManager,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return;
+        }
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             let (layer, io) = SocketIo::new_layer();
 
+            let universe_count = bus.dmx.read().unwrap().len().max(1);
             let show_ns = show.clone();
             let fixtures_ns = fixtures.clone();
             let bus_ns = bus.clone();
             let midi_ns = midi_manager.clone();
-            let dmx_gate = Arc::new(SubscriptionGate::new());
-            let dmx_gate_ns = dmx_gate.clone();
+            let outputs_ns = output_manager.clone();
+            let dmx_gates = Arc::new(DmxSubscriptionGates::new(universe_count));
+            let dmx_gates_ns = dmx_gates.clone();
             let sync_gate = Arc::new(SubscriptionGate::new());
             let sync_gate_ns = sync_gate.clone();
 
@@ -191,11 +272,14 @@ pub fn start_web_server(
                     let current_fixtures = fixtures_ns.read().unwrap().clone();
                     let current_state = bus_ns.state.read().unwrap().clone();
                     let current_midi = midi_ns.lock().unwrap().status();
+                    let current_outputs = outputs_ns.lock().unwrap().status();
                     crate::input::display::init_payload(
                         &show_ns,
                         &current_fixtures,
                         current_state,
                         current_midi,
+                        current_outputs,
+                        universe_count,
                     )
                 };
 
@@ -204,18 +288,26 @@ pub fn start_web_server(
                 let subs = Arc::new(SocketSubscriptions::default());
 
                 let subs_sub = subs.clone();
-                let dmx_gate_sub = dmx_gate_ns.clone();
+                let dmx_gates_sub = dmx_gates_ns.clone();
                 let sync_gate_sub = sync_gate_ns.clone();
                 let dmx_sub = bus_ns.dmx.clone();
                 socket.on(
                     "subscribe",
                     async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
                         if let Some(canonical_room) =
-                            subs_sub.subscribe(&room, &dmx_gate_sub, &sync_gate_sub)
+                            subs_sub.subscribe(&room, &dmx_gates_sub, &sync_gate_sub)
                         {
-                            socket.join(canonical_room);
-                            if canonical_room == DMX_ROOM_U0 {
-                                let snapshot = Bytes::copy_from_slice(&dmx_sub.read().unwrap());
+                            socket.join(canonical_room.clone());
+                            if let Some(u) = parse_dmx_room(&canonical_room) {
+                                let snapshot = {
+                                    let guard = dmx_sub.read().unwrap();
+                                    Bytes::copy_from_slice(
+                                        guard
+                                            .get((u - 1) as usize)
+                                            .map(|frame| frame.as_slice())
+                                            .unwrap_or(&[]),
+                                    )
+                                };
                                 let _ = socket.emit("dmx", &snapshot);
                             }
                         } else {
@@ -225,13 +317,13 @@ pub fn start_web_server(
                 );
 
                 let subs_unsub = subs.clone();
-                let dmx_gate_unsub = dmx_gate_ns.clone();
+                let dmx_gates_unsub = dmx_gates_ns.clone();
                 let sync_gate_unsub = sync_gate_ns.clone();
                 socket.on(
                     "unsubscribe",
                     async move |socket: SocketRef, socketioxide::extract::Data(room): socketioxide::extract::Data<String>| {
                         if let Some(canonical_room) =
-                            subs_unsub.unsubscribe(&room, &dmx_gate_unsub, &sync_gate_unsub)
+                            subs_unsub.unsubscribe(&room, &dmx_gates_unsub, &sync_gate_unsub)
                         {
                             socket.leave(canonical_room);
                         }
@@ -239,10 +331,10 @@ pub fn start_web_server(
                 );
 
                 let subs_disc = subs.clone();
-                let dmx_gate_disc = dmx_gate_ns.clone();
+                let dmx_gates_disc = dmx_gates_ns.clone();
                 let sync_gate_disc = sync_gate_ns.clone();
                 socket.on_disconnect(async move |_socket: SocketRef| {
-                    subs_disc.clear_on_disconnect(&dmx_gate_disc, &sync_gate_disc);
+                    subs_disc.clear_on_disconnect(&dmx_gates_disc, &sync_gate_disc);
                 });
 
                 // Setup raw WebSocket input triggers
@@ -264,10 +356,17 @@ pub fn start_web_server(
             let fixtures_events = fixtures.clone();
             let state_events = bus.state.clone();
             let midi_events = midi_manager.clone();
+            let outputs_events = output_manager.clone();
             let mut event_rx = bus.events.subscribe();
-            tokio::spawn(async move {
+            let mut shutdown_events = shutdown.clone();
+            let events_task = tokio::spawn(async move {
                 loop {
-                    match event_rx.recv().await {
+                    let event_res = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_events) => break,
+                        res = event_rx.recv() => res,
+                    };
+                    match event_res {
                         Ok(event) => match event {
                             EngineEvent::CueState { id, state } => {
                                 let _ = io_events
@@ -294,11 +393,14 @@ pub fn start_web_server(
                                     let current_fixtures = fixtures_events.read().unwrap().clone();
                                     let current_state = state_events.read().unwrap().clone();
                                     let current_midi = midi_events.lock().unwrap().status();
+                                    let current_outputs = outputs_events.lock().unwrap().status();
                                     crate::input::display::init_payload(
                                         &show_events,
                                         &current_fixtures,
                                         current_state,
                                         current_midi,
+                                        current_outputs,
+                                        universe_count,
                                     )
                                 };
                                 let _ = io_events.emit("init", &init_msg).await;
@@ -318,36 +420,72 @@ pub fn start_web_server(
                 }
             });
 
-            // Broadcast DMX universe at ~30 Hz as a binary frame to "dmx:0", only when subscribed and changed
+            // Broadcast subscribed DMX universes at ~30 Hz as binary frames to "dmx:<u1>", only when changed
             let io_dmx = io.clone();
             let dmx_data_broadcast = bus.dmx.clone();
-            let dmx_gate_broadcast = dmx_gate.clone();
-            tokio::spawn(async move {
-                let mut last_sent = Bytes::new();
-                loop {
-                    if dmx_gate_broadcast.count() == 0 {
-                        last_sent = Bytes::new();
-                        dmx_gate_broadcast.wait_for_subscribers().await;
+            let dmx_gates_broadcast = dmx_gates.clone();
+            let mut shutdown_dmx = shutdown.clone();
+            let dmx_task = tokio::spawn(async move {
+                let mut last_sent: Vec<Option<Bytes>> = vec![None; universe_count];
+                'dmx: loop {
+                    if dmx_gates_broadcast.total_count() == 0 {
+                        for slot in &mut last_sent {
+                            *slot = None;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_dmx) => break 'dmx,
+                            _ = dmx_gates_broadcast.wait_for_subscribers() => {}
+                        }
                     }
 
                     let mut interval = tokio::time::interval(Duration::from_millis(33));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    interval.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_dmx) => break 'dmx,
+                        _ = interval.tick() => {}
+                    }
 
-                    while dmx_gate_broadcast.count() > 0 {
-                        interval.tick().await;
-                        if dmx_gate_broadcast.count() == 0 {
+                    while dmx_gates_broadcast.total_count() > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_dmx) => break 'dmx,
+                            _ = interval.tick() => {}
+                        }
+                        if dmx_gates_broadcast.total_count() == 0 {
                             break;
                         }
-                        let snapshot = {
+                        let to_emit: Vec<(u16, Bytes)> = {
                             let guard = dmx_data_broadcast.read().unwrap();
-                            if !last_sent.is_empty() && guard.as_slice() == last_sent.as_ref() {
-                                continue;
+                            let mut batch = Vec::new();
+                            for u_idx in 0..universe_count {
+                                let u = (u_idx + 1) as u16;
+                                if dmx_gates_broadcast.universe_subscribers(u) == 0 {
+                                    last_sent[u_idx] = None;
+                                    continue;
+                                }
+                                let Some(frame) = guard.get(u_idx) else {
+                                    continue;
+                                };
+                                let unchanged = last_sent[u_idx]
+                                    .as_ref()
+                                    .is_some_and(|prev| prev.as_ref() == frame.as_slice());
+                                if unchanged {
+                                    continue;
+                                }
+                                let snapshot = Bytes::copy_from_slice(frame.as_slice());
+                                last_sent[u_idx] = Some(snapshot.clone());
+                                batch.push((u, snapshot));
                             }
-                            Bytes::copy_from_slice(&guard)
+                            batch
                         };
-                        let _ = io_dmx.within(DMX_ROOM_U0).emit("dmx", &snapshot).await;
-                        last_sent = snapshot;
+                        for (u, snapshot) in to_emit {
+                            let _ = io_dmx
+                                .within(format!("dmx:{}", u))
+                                .emit("dmx", &snapshot)
+                                .await;
+                        }
                     }
                 }
             });
@@ -356,9 +494,15 @@ pub fn start_web_server(
             let io_sync = io.clone();
             let sync_gate_broadcast = sync_gate.clone();
             let mut sync_rx = bus.sync.subscribe();
-            tokio::spawn(async move {
+            let mut shutdown_sync = shutdown.clone();
+            let sync_task = tokio::spawn(async move {
                 loop {
-                    match sync_rx.recv().await {
+                    let sync_res = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_sync) => break,
+                        res = sync_rx.recv() => res,
+                    };
+                    match sync_res {
                         Ok(event) => {
                             if sync_gate_broadcast.count() == 0 {
                                 continue;
@@ -420,12 +564,42 @@ pub fn start_web_server(
 
             if let Ok(listener) = tokio::net::TcpListener::bind(&settings.bind_address).await {
                 log::info!("Web server listening on {}", settings.bind_address);
-                let _ = axum::serve(listener, app).await;
+                let mut shutdown_srv = shutdown.clone();
+                let mut shutdown_wait = shutdown.clone();
+                let mut serve_handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            wait_for_shutdown(&mut shutdown_srv).await;
+                        })
+                        .await;
+                });
+
+                tokio::select! {
+                    _ = &mut serve_handle => {}
+                    _ = wait_for_shutdown(&mut shutdown_wait) => {
+                        io.close().await;
+                        if tokio::time::timeout(Duration::from_secs(2), &mut serve_handle)
+                            .await
+                            .is_err()
+                        {
+                            serve_handle.abort();
+                        }
+                    }
+                }
             } else {
                 log::error!("Failed to bind web server to {}", settings.bind_address);
             }
+
+            // Give background tasks a brief window to finish cleanly, then abort if still running
+            let bg_join = async {
+                let _ = events_task.await;
+                let _ = dmx_task.await;
+                let _ = sync_task.await;
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(500), bg_join).await;
         });
-    });
+        rt.shutdown_timeout(Duration::from_secs(1));
+    })
 }
 
 #[cfg(test)]
@@ -556,77 +730,168 @@ mod tests {
         assert_eq!(parse_dmx_room("dmx:"), None);
         assert_eq!(parse_dmx_room("other"), None);
 
-        let dmx_gate = SubscriptionGate::new();
+        let dmx_gates = DmxSubscriptionGates::new(4);
         let sync_gate = SubscriptionGate::new();
-        assert_eq!(dmx_gate.count(), 0);
+        assert_eq!(dmx_gates.total_count(), 0);
         assert_eq!(sync_gate.count(), 0);
 
         let s1 = SocketSubscriptions::default();
         let s2 = SocketSubscriptions::default();
 
+        // Valid 1-based universes (1..=4); 0 and >4 rejected
+        assert_eq!(s1.subscribe("dmx:0", &dmx_gates, &sync_gate), None);
+        assert_eq!(s1.subscribe("dmx:5", &dmx_gates, &sync_gate), None);
+        assert_eq!(s1.subscribe("foo", &dmx_gates, &sync_gate), None);
+        assert_eq!(dmx_gates.total_count(), 0);
+
         // Subscribing twice on the same socket only increments once
-        assert_eq!(s1.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
-        assert_eq!(dmx_gate.count(), 1);
-        assert_eq!(sync_gate.count(), 0);
-        assert_eq!(s1.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
-        assert_eq!(dmx_gate.count(), 1);
+        assert_eq!(
+            s1.subscribe("dmx:1", &dmx_gates, &sync_gate),
+            Some("dmx:1".to_string())
+        );
+        assert_eq!(dmx_gates.total_count(), 1);
+        assert_eq!(dmx_gates.universe_subscribers(1), 1);
+        assert_eq!(
+            s1.subscribe(" dmx:1 ", &dmx_gates, &sync_gate),
+            Some("dmx:1".to_string())
+        );
+        assert_eq!(dmx_gates.total_count(), 1);
+        assert_eq!(dmx_gates.universe_subscribers(1), 1);
 
-        // "sync" room (case-insensitive / trimmed) tracks independently from "dmx:0"
-        assert_eq!(s1.subscribe(" SYNC ", &dmx_gate, &sync_gate), Some("sync"));
-        assert_eq!(sync_gate.count(), 1);
-        assert_eq!(s1.subscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
-        assert_eq!(sync_gate.count(), 1);
-        assert_eq!(dmx_gate.count(), 1);
+        // Second universe tracked independently
+        assert_eq!(
+            s1.subscribe("dmx:3", &dmx_gates, &sync_gate),
+            Some("dmx:3".to_string())
+        );
+        assert_eq!(dmx_gates.total_count(), 2);
+        assert_eq!(dmx_gates.universe_subscribers(3), 1);
 
-        // Unknown / unimplemented rooms are ignored
-        assert_eq!(s1.subscribe("dmx:1", &dmx_gate, &sync_gate), None);
-        assert_eq!(s1.subscribe("foo", &dmx_gate, &sync_gate), None);
-        assert_eq!(dmx_gate.count(), 1);
+        // "sync" room (case-insensitive / trimmed) tracks independently from DMX gates
+        assert_eq!(
+            s1.subscribe(" SYNC ", &dmx_gates, &sync_gate),
+            Some("sync".to_string())
+        );
+        assert_eq!(sync_gate.count(), 1);
+        assert_eq!(
+            s1.subscribe("sync", &dmx_gates, &sync_gate),
+            Some("sync".to_string())
+        );
         assert_eq!(sync_gate.count(), 1);
 
-        // Second socket increments both gates to 2
-        assert_eq!(s2.subscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
-        assert_eq!(s2.subscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
-        assert_eq!(dmx_gate.count(), 2);
+        // Second socket subscribes to dmx:1 and sync
+        assert_eq!(
+            s2.subscribe("dmx:1", &dmx_gates, &sync_gate),
+            Some("dmx:1".to_string())
+        );
+        assert_eq!(
+            s2.subscribe("sync", &dmx_gates, &sync_gate),
+            Some("sync".to_string())
+        );
+        assert_eq!(dmx_gates.universe_subscribers(1), 2);
+        assert_eq!(dmx_gates.universe_subscribers(3), 1);
+        assert_eq!(dmx_gates.total_count(), 3);
         assert_eq!(sync_gate.count(), 2);
 
-        // Unsubscribing s1 decrements to 1; duplicate unsubscribe is a no-op
-        assert_eq!(s1.unsubscribe("dmx:0", &dmx_gate, &sync_gate), Some("dmx:0"));
-        assert_eq!(dmx_gate.count(), 1);
-        assert_eq!(s1.unsubscribe("dmx:0", &dmx_gate, &sync_gate), None);
-        assert_eq!(dmx_gate.count(), 1);
-        assert_eq!(s1.unsubscribe("sync", &dmx_gate, &sync_gate), Some("sync"));
+        // Unsubscribing s1 decrements only its rooms; duplicate unsubscribe is a no-op
+        assert_eq!(
+            s1.unsubscribe("dmx:1", &dmx_gates, &sync_gate),
+            Some("dmx:1".to_string())
+        );
+        assert_eq!(dmx_gates.universe_subscribers(1), 1);
+        assert_eq!(s1.unsubscribe("dmx:1", &dmx_gates, &sync_gate), None);
+        assert_eq!(
+            s1.unsubscribe("dmx:3", &dmx_gates, &sync_gate),
+            Some("dmx:3".to_string())
+        );
+        assert_eq!(dmx_gates.universe_subscribers(3), 0);
+        assert_eq!(
+            s1.unsubscribe("sync", &dmx_gates, &sync_gate),
+            Some("sync".to_string())
+        );
         assert_eq!(sync_gate.count(), 1);
-        assert_eq!(s1.unsubscribe("sync", &dmx_gate, &sync_gate), None);
-        assert_eq!(sync_gate.count(), 1);
+        assert_eq!(s1.unsubscribe("sync", &dmx_gates, &sync_gate), None);
 
-        // Disconnecting s2 drains both rooms and decrements both gates to 0
-        s2.clear_on_disconnect(&dmx_gate, &sync_gate);
-        assert_eq!(dmx_gate.count(), 0);
+        // Disconnecting s2 drains both rooms and decrements gates to 0
+        s2.clear_on_disconnect(&dmx_gates, &sync_gate);
+        assert_eq!(dmx_gates.total_count(), 0);
+        assert_eq!(dmx_gates.universe_subscribers(1), 0);
         assert_eq!(sync_gate.count(), 0);
         // Repeated disconnect cleanup never underflows
-        s2.clear_on_disconnect(&dmx_gate, &sync_gate);
-        assert_eq!(dmx_gate.count(), 0);
+        s2.clear_on_disconnect(&dmx_gates, &sync_gate);
+        assert_eq!(dmx_gates.total_count(), 0);
         assert_eq!(sync_gate.count(), 0);
 
         // Async wake on 0 -> 1 transition
-        let gate_arc = Arc::new(SubscriptionGate::new());
-        let gate_wait = gate_arc.clone();
+        let gates_arc = Arc::new(DmxSubscriptionGates::new(4));
+        let gates_wait = gates_arc.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         rt.block_on(async move {
             let waiter = tokio::spawn(async move {
-                gate_wait.wait_for_subscribers().await;
+                gates_wait.wait_for_subscribers().await;
             });
             tokio::task::yield_now().await;
-            assert_eq!(gate_arc.increment(), 1);
+            gates_arc.increment_universe(2);
+            assert_eq!(gates_arc.total_count(), 1);
+            assert_eq!(gates_arc.universe_subscribers(2), 1);
             tokio::time::timeout(Duration::from_millis(200), waiter)
                 .await
                 .expect("wait_for_subscribers should wake promptly on 0 -> 1")
                 .unwrap();
-            assert_eq!(gate_arc.decrement(), 0);
+            gates_arc.decrement_universe(2);
+            assert_eq!(gates_arc.total_count(), 0);
         });
+    }
+
+    #[test]
+    fn test_b082_web_server_shuts_down_cleanly() {
+        let (bus, _receivers) = EngineBus::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let show = Arc::new(Show::default());
+        let fixtures: SharedFixtures = Arc::new(std::sync::RwLock::new(Arc::new(
+            std::collections::HashMap::new(),
+        )));
+        let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState::default()));
+        let missing_cfg = std::env::temp_dir()
+            .join(format!("svetd_b082_web_midi_{}.json", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let midi_manager = Arc::new(Mutex::new(crate::input::midi::MidiManager::new(
+            crate::settings::MidiSettings {
+                config: missing_cfg,
+                surfaces_dir: "config/surfaces".into(),
+            },
+            bus.inputs.clone(),
+        )));
+        let settings = crate::settings::WebSettings {
+            bind_address: "127.0.0.1:0".into(),
+        };
+
+        let output_manager = Arc::new(Mutex::new(crate::output::manager::OutputManager::new(
+            "config/outputs.json".into(),
+            crate::output::config::OutputsConfig::default(),
+        )));
+        let handle = start_web_server(
+            settings,
+            show,
+            fixtures,
+            bus,
+            parser_state,
+            midi_manager,
+            output_manager,
+            shutdown_rx,
+        );
+        std::thread::sleep(Duration::from_millis(50));
+
+        let t0 = std::time::Instant::now();
+        shutdown_tx.send(true).unwrap();
+        handle.join().expect("Web server thread should exit cleanly");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "Web server shutdown took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

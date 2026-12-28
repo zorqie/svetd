@@ -1,43 +1,63 @@
 {
   "lists": {
-    "1": {
-      "name": "Test 1",
-      "release_on_advance": true,
+    "6": {
+      "name": "Ruch",
+      "priority": 50,
+      "release_on_advance": false,
       "loop": true,
       "cues": [
         {
-          "in": "1s",
-          "length": "4b",
-          "out": "1s",
-          "cue": "3"
+          "length": "0.5b",
+          "out": "0.5b",
+          "cue": "315"
         },
         {
-          "in": "1s",
-          "length": "4b",
-          "out": "1s",
-          "cue": "4"
+          "length": "0.5b",
+          "cue": "317"
+        },
+        {
+          "length": "0.5b",
+          "out": "0.5b",
+          "cue": "316"
+        },
+        {
+          "length": "0.5b",
+          "cue": "317"
+        },
+        {
+          "length": "0.5b",
+          "out": "0.5b",
+          "cue": "315"
+        },
+        {
+          "length": "1b",
+          "cue": "317"
         }
       ]
     },
-    "2": {
-      "name": "Simple red-green",
+    "1": {
+      "name": "Test 1",
+      "priority": 50,
       "release_on_advance": true,
-      "override_times": true,
       "loop": true,
       "cues": [
         {
-          "length": "1b",
+          "in": "1s",
+          "length": "4b",
+          "out": "1s",
           "cue": "3"
         },
         {
-          "in":"1b",
-          "length": "1b",
+          "in": "1s",
+          "length": "4b",
+          "out": "1s",
           "cue": "4"
         }
       ]
     },
     "3": {
       "name": "Step test",
+      "priority": 50,
       "release_on_advance": true,
       "loop": true,
       "cues": [
@@ -47,74 +67,95 @@
           "cue": "301"
         },
         {
-          "in": "1b", 
-          "out": "1b",
+          "in": "1b",
           "length": "4b",
+          "out": "1b",
           "cue": "302"
         }
       ]
     },
-    "4": {
-      "name": "Test pause",
+    "2": {
+      "name": "Simple red-green",
+      "priority": 50,
       "release_on_advance": true,
-      "override_times": true,
       "loop": true,
+      "override_times": true,
       "cues": [
         {
+          "length": "1b",
+          "cue": "3"
+        },
+        {
           "in": "1b",
-          "cue": "301"
-        },
-        {
-          "in": "1b", 
-          "out": "1b",
-          "cue": "302"
-        },
-        {
-          "in": "1b", 
-          "out": "1b",
-          "cue": "303"
+          "length": "1b",
+          "cue": "4"
         }
       ]
     },
     "5": {
       "name": "Test colors",
+      "priority": 50,
       "release_on_advance": true,
-      "override_times": true,
       "loop": true,
+      "override_times": true,
       "cues": [
         {
           "in": "1b",
+          "out": "2b",
           "cue": "21"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "22"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "23"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "24"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "25"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "26"
         },
         {
-          "in": "1b", 
+          "in": "1b",
           "out": "1b",
           "cue": "27"
+        }
+      ]
+    },
+    "4": {
+      "name": "Test pause",
+      "priority": 50,
+      "release_on_advance": true,
+      "loop": true,
+      "override_times": true,
+      "cues": [
+        {
+          "in": "1b",
+          "cue": "301"
+        },
+        {
+          "in": "1b",
+          "out": "1b",
+          "cue": "302"
+        },
+        {
+          "in": "1b",
+          "out": "1b",
+          "cue": "303"
         }
       ]
     }

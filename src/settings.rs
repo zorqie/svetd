@@ -9,7 +9,7 @@ pub struct Settings {
     pub store: StoreSettings,
     #[serde(default)]
     pub default: DefaultSettings,
-    pub artnet: ArtnetSettings,
+    pub outputs: OutputSettings,
     pub midi: MidiSettings,
 }
 
@@ -83,9 +83,8 @@ impl Default for DefaultSettings {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct ArtnetSettings {
-    pub target_ip: String,
-    pub universe: u16,
+pub struct OutputSettings {
+    pub config: String,
 }
 
 impl Settings {
@@ -117,8 +116,7 @@ impl Settings {
             .set_default("default.time_unit", "seconds")?
             .set_default("default.programmer_priority", 255)?
             .set_default("default.blind_priority", 255)?
-            .set_default("artnet.target_ip", "2.0.0.1")?
-            .set_default("artnet.universe", 0)?
+            .set_default("outputs.config", "config/outputs.json")?
             .set_default("midi.config", "config/midi.json")?
             .set_default("midi.surfaces_dir", "config/surfaces")?
             .build()?;
@@ -143,6 +141,7 @@ mod tests {
         assert_eq!(settings.default.time_unit, TimeUnit::Seconds);
         assert_eq!(settings.default.programmer_priority, 255);
         assert_eq!(settings.default.blind_priority, 255);
+        assert_eq!(settings.outputs.config, "config/outputs.json");
         assert_eq!(settings.midi.config, "config/midi.json");
         assert_eq!(settings.midi.surfaces_dir, "config/surfaces");
         assert_eq!(DefaultSettings::default().programmer_priority, 255);
@@ -180,9 +179,7 @@ mod tests {
             .unwrap()
             .set_default("store.bindings", "config/show/bindings.json")
             .unwrap()
-            .set_default("artnet.target_ip", "2.0.0.1")
-            .unwrap()
-            .set_default("artnet.universe", 0)
+            .set_default("outputs.config", "config/outputs.json")
             .unwrap()
             .set_default("midi.config", "config/midi.json")
             .unwrap()
@@ -226,8 +223,7 @@ mod tests {
             .set_default("store.bindings", "config/show/bindings.json")?
                 .set_default("default.easing", "Linear")?
                 .set_default("default.time_unit", unit)?
-                .set_default("artnet.target_ip", "2.0.0.1")?
-                .set_default("artnet.universe", 0)?
+                .set_default("outputs.config", "config/outputs.json")?
                 .set_default("midi.config", "config/midi.json")?
             .set_default("midi.surfaces_dir", "config/surfaces")?
                 .build()?

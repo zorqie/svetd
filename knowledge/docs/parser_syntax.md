@@ -4,12 +4,13 @@ This reference documents the current CLI and cue command grammar implemented in 
 
 - `mod.rs` — `ParserState`, `parse_command_line`, and verb-first dispatch
 - `commands.rs` — non-`@` system, playback, workspace, and reload verbs
+- `path.rs` — leading-slash transient control and persisted store property edits (`/...=value`)
 - `at.rs` — `<target>@<value>` commands, bare target selection, and raw normalization
 - `target.rs` — fixtures, matrix cells/groups, groups, raw channels, and CLI validation (`G30`)
 - `fx.rs` — inline `fx(...)` specifications and normalization
 - `timing.rs` — duration literals, top-level slash splitting, and activation/release timing slots
 
-When a line is parsed, leading verbs (`swap`, `clear`, `save`, `load`, `go`, `next`, `prev`, `pause`, `stop`, `add q...`, `sub`) are dispatched first. Everything else falls through to `@` command / target selection parsing. Leading/trailing whitespace is trimmed and empty lines are ignored.
+When a line is parsed, leading `/` path commands are dispatched first, then leading verbs (`swap`, `clear`, `save`, `load`, `midi`, `output`, `go`, `next`, `prev`, `pause`, `stop`, `add q...`, `sub`). Everything else falls through to `@` command / target selection parsing. Leading/trailing whitespace is trimmed and empty lines are ignored.
 
 ---
 
@@ -41,6 +42,7 @@ All 7 numeric stores (`fixtures`, `groups`, `cues`, `cuelists`, `executors`, `ef
   - `f4.rgb` / `f4.beams` → Cell group (kept unexpanded so effects can spread sequentially across cells)
   - `f4.p3.red` / `f4.p1..16.red` / `f4.rgb.blue` → Cell(s) filtered to a parameter
 - **Groups (`g` prefix):** Matches by group ID (`g1`) or group name (`gTop`, `g'Left-Right'`, case-insensitive; `_` matches spaces).
+  - **Group ranges:** Inclusive numeric ranges and stepped ranges with optional offset (`g1..4`, `g1..8*2+1`). Strict CLI mode filters partial ranges to existing groups (erroring if empty); stored cues expand leniently.
   - **Virtual `gAll`:** Always available and resolves to all patched fixtures (sorted in numeric ID order via `cmp_numeric_id`, e.g. `gAll@red`, `gAll.pan@50`, `sub gAll`). If `groups.json` defines a group named `"All"` (or ID `gAll`/`all`), that stored group takes precedence over virtual `gAll`.
   - **Stepping & offset (`*N`, `*N+K`):** Applied dynamically to the group's resolved fixture list (e.g. `g1*2` = `[1, 3, 5, ...]`, `g1*2+1` = `[2, 4, 6, ...]`, `gAll*3`).
   - **Symbolic exclusions (repeated `-`):** Subtract global fixtures, ranges, cells, or groups dynamically at activation time (**step is applied before exclude**):
@@ -50,17 +52,21 @@ All 7 numeric stores (`fixtures`, `groups`, `cues`, `cuelists`, `executors`, `ef
     - `g1*2-f3` → apply `*2` step first, then exclude fixture 3
     - `g1-f2.red` → dot-parameters must appear at the end and apply to the whole group term
     - `g'Left-Right'*2-f'Par 1'-g'Sub-Group'.red` → quoted names preserve `-` and `*` inside quotes
-- **Raw DMX Channels (no prefix):** Direct 1-based DMX addresses (`1..=512`).
-  - `1` → Channel 1
-  - `1..12` → Inclusive range 1..=12
-  - `1,3,5,7..12` → Combined list and range
-  - `1..100*3` / `1..10*2+1` → Stepped range with optional offset
-  - Raw channels do **not** support `.param` filters or presets.
+- **Raw DMX Channels (no prefix):** Direct 1-based DMX addresses across configured universes (default `4` universes → `1..=2048`, set via `config/outputs.json`'s `universe_count`).
+  - **Flat channels:** `1` → channel 1 (`1..=512` = universe 1; `371` ≡ `1u371`), `1..12`, `513..2048`, `1,3,5,7..12`, `1..100*3`, `1..10*2+1`
+  - **Universe-qualified channels (`<universe>u<channel>`, case-insensitive `u`/`U`):**
+    - `3u217` → Universe 3, channel 217 (flat `1241`)
+    - `3u1..16` / `3u1..3u16` → Shorthand (RHS inherits universe `3`) or explicit same-universe range
+    - `3u1..32*2+1` → Stepped universe range with offset
+    - `1u500..2u10` / `1u500..2u10*2` → Cross-universe range (optionally stepped)
+  - Canonical `format_cli()` keeps universe 1 plain (`1..16`) and formats universes 2+ as `<u1>u<ch>` (`2u1..16`), splitting consecutive runs at 512-channel boundaries (`510..512,2u1..2`).
+  - Raw channels do **not** support `.param` filters, presets, or `PresetChase`.
 
 ### Mixing Targets & Parameter Filters
 
-- **Mixing fixtures and groups** produces a single `At` command:
-  - `gTop,f2@Blue` → One `At` targeting fixture `2` + group `1`
+- **Mixing fixtures and groups** produces a single `At` command and preserves exact left-to-right token order (`P16`):
+  - `gTop,f2@Blue` → One `At` targeting group `1`, then fixture `2`
+  - `f1,g1,f2,g2@50` → Preserves `[f1, g1, f2, g2]` order for effect element spread, `save g`, and `/g/<id>/fixtures=...`
 - **Mixing raw channels with fixtures/groups** splits into separate `Channel` and `At` commands sharing the same timing:
   - `1,f2@50/2s` → `Channel([1], 50)/2s` + `At([2], 50)/2s`
 - **Parameter filters (`.` notation):** Filter a fixture, cell, or group target to specific logical parameters (capitalized automatically):
@@ -83,7 +89,7 @@ f1              -> selects fixture 1 (no command emitted)
 
 ### Strict CLI Validation vs. Lenient Stored Cues (`G30`)
 
-- **CLI input (`parse_command_line`):** Rejects malformed/out-of-range channels (`0`, `513`, `10..2`, `123abc`), unknown groups (`g999`, `grwega89`), unpatched single fixtures (`f999`), empty-match ranges (`f50..60`), invalid cell ranges/typos (`f4.p99`, `f4.p1..99`), unknown dot-parameters (`f1.bogus`, `gTop.bogus`), and `.param` on raw channels (`1.green`). Partial fixture ranges (e.g. `f1..4` when only `1`, `2`, `4` are patched) filter to patched fixtures. Rejected CLI targets do not overwrite `last_target`.
+- **CLI input (`parse_command_line`):** Rejects malformed/out-of-range channels (`0`, `2049`, `0u1`, `5u1`, `2u513`, `10..2`, `123abc`), unknown groups (`g999`, `grwega89`), unpatched single fixtures (`f999`), empty-match ranges (`f50..60`), invalid cell ranges/typos (`f4.p99`, `f4.p1..99`), unknown dot-parameters (`f1.bogus`, `gTop.bogus`), and `.param` on raw channels (`1.green`). Partial fixture ranges (e.g. `f1..4` when only `1`, `2`, `4` are patched) filter to patched fixtures. Rejected CLI targets do not overwrite `last_target`.
 - **Right-hand unknown presets:** Remain accepted on valid targets (e.g. `f1@gy897`) and are flagged missing in the web UI.
 - **Stored cue files (`parse_command`):** Loaded leniently so cues created on a different rig still load without rewriting their raw `commands` strings.
 
@@ -125,7 +131,7 @@ Format:
 | Unitless | `2`, `0`, `1:4` (when default is `beats`) | Uses `settings.default.time_unit` (`seconds` or `beats`). Stored commands are normalized with explicit `s`/`b` so later setting changes do not alter saved cues. |
 
 - An explicit `0` (`1@100/0`) is distinct from an omitted slot (`None`).
-- Slashes inside parentheses (e.g. `fx(cycle, 100/2s, sine, 1:2b)`) are ignored when splitting command timing slots.
+- Slashes inside parentheses (e.g. `fx(rnd, 100%/2s, sine, 1:2b)`) or quotes (e.g. `fx(chase, '50/50 Mix', 'Cool, White', 2s)/1s/2s`) are ignored when splitting command timing slots.
 
 ### Activation Timing Slots
 
@@ -157,77 +163,26 @@ Used by `stop`, `clear`, and `sub`:
 
 ## 4. Inline Effects `fx(...)` (`fx.rs`)
 
-### `Wave` Effects (Default — `G28`)
+Full effect documentation — shared `PeriodicParams`, `Wave` shapes, unified `rnd`/`rnd0`, `PresetChase` (`chase`), element-level phase spread (`E1`), overlapping targets, and live `FxControl` — lives in **[effects.md](effects.md)**.
 
-Format:
-
-```text
-<target>@fx([wave,] <shape>, <args...>)[/<activation-timing>]
-```
-
-- **Shape-first positional shorthand:** `wave` is optional; omitting it defaults to `Wave` with `op=add`:
-  ```text
-  f1..16@fx(sine, 100, 4b)
-  f1..16@fx(bell, 255, 2b, w=50%)
-  ```
-- **Shapes (`[-1, +1]` over `t ∈ [0, 1]`):** `sine`, `bell` (`(1 - cos(2πt))/2` ∈ `[0, 1]`), `triangle` (`tri`), `ramp_up` (`linear`), `ramp_down`, `square` (`step`).
-- **Positional arguments:**
-  - `shape` (required if `wave` is given, else defaults to `sine`)
-  - 1st value → `height` (always `%`; negative allowed, e.g. `-50%`)
-  - 2nd bare value or explicit `s`/`b`/`:` token → `time` (default `1b`; uses `settings.default.time_unit` when unitless)
-  - Bare flags/keywords: `mirror`, `once`, `loop`, direction (`forward`, `backward`, `bounce`, `random`, `alternate`), method (`add`, `sub`/`subtract`, `mul`/`multiply`, `abs`/`absolute`/`replace`)
-- **Named arguments (`key=value`):**
-  - `shape` — waveform name: `sine`, `bell`, `triangle` (`tri`), `ramp_up` (`linear`), `ramp_down`, `square` (`step`)
-  - `h` / `height` — amplitude in `%` (negative allowed; default `100%`). On `Fixture`/`Channel`: `add`/`sub`/`abs` scale by `(h / 100) * 255`; `mul` scales by `h / 100` (e.g. `h=83%` → `0.83`). On `Effect` sub-effects: `add`/`sub`/`abs` use `h` directly; `mul` uses `h / 100`.
-  - `t` / `time` (`duration` / `speed` / `rate`) — cycle period (`s`, `b`, ratios `1:4b`, or unitless)
-  - `w` / `width` — duty cycle `%` (default `100%`; `> 100%` allowed, e.g. `bell` at `w=200%` produces a smooth S-curve followed by a hard jump)
-  - `ph` / `phase` (`spread` / `phase_spread`) — spatial phase spread across targets (`%`, negative flips travel direction, or `random`; default `100%`)
-  - `op` / `method` — `add` (default), `sub` (`subtract`), `mul` (`multiply`), `abs` (`absolute`/`replace`)
-  - `into` / `split` — divide blocks into `S ≥ 1` sections (default `1`)
-  - `mirror` (`true`/`false`/`on`/`off` or bare flag) — mirror alternate sections spatially when `split >= 2` (ignored when `split == 1`)
-  - `by` / `groupby` (`group_by` / `group`) — group adjacent targets into blocks of `G ≥ 1` moving in sync (default `1`)
-  - `dir` / `direction` — time progression: `forward` (default), `backward`, `bounce` (alternates forward/backward each period), `random` (picks forward/backward on each activation), `alternate` (flips forward/backward on each activation)
-  - `offset` — beat-grid offset in beats/ratios (positive delays from the global Ableton Link beat clock; default `0b`)
-  - `once` / `loop=N` / `loop=0` / `loop=inf` / `loop` — finite cycle count (`once` = `loop=1`; omitted / `0` / `inf` / `loop` = infinite until released). Finite waves start at local `t = 0` and retire after the last staggered fixture finishes (`bounce, once` completes a full round-trip).
-  - `ease_param` / `ease` — parameter faded by Cue/Step/CueList envelopes: `height` (default), `width`, or `time`
-- **Inline parameter ramps & nesting:**
-  - `h=100%/2s`, `w=50%/2b`, or nested `fx(...)` sub-effects work via `ParamRef`.
-- **Example (full named):**
-  ```text
-  f1..16@fx(bell,h=-50%,t=1:4b,w=200%,ph=-100%,op=mul,into=2,mirror,by=2,bounce,offset=1:2b,once)
-  ```
-
-### Live Effect Control (`FxControl`)
-
-Mutate matching running `EffectGroup`(s) in place without restarting phase:
+Quick overview:
 
 ```text
-f1..16@fx(pause)                      -> freeze effect advancement
-f1..16@fx(resume)                     -> unfreeze (alias: unpause) with zero phase jump
-f1..16@fx(reverse)                    -> flip forward <-> backward with zero phase jump
-f1..16@fx(forward|backward|bounce|random|alternate)
-f1..16@fx(t=2x, h=0.5x)               -> relative multipliers (also supports w=, ph=, h=-1x)
-f1..16@fx(w=75%, into=2, mirror)      -> live absolute overrides & layout recomputation
+<target>@fx([wave,] <shape>, <args...>)[/<activation-timing>]   -> Wave (default: sine, h=100%, t=1b, op=add)
+<target>@fx(rnd|rnd0, <args...>)[/<activation-timing>]          -> Random / Random-to-0 (default: h=100%, t=1b, linear, op=add)
+<target>@fx(chase, <p1>, <p2>..., <args...>)[/<timing>]         -> PresetChase ring (default: mix=100%, t=1b, linear, op=abs)
+<target>@fx<id|name>[/<activation-timing>]                      -> Saved effect from config/show/effects.json
+<target>@fx(<control>)                                          -> Live FxControl (pause, resume, reverse, t=2x, h=0.5x, mix=50%, ...)
 ```
 
-- **Exact target-set matching:** The command target must exactly match the running `EffectGroup`'s target set; partial subsets (e.g. `f1..8` of an `f1..16` wave) fail and emit a warning.
-- **Programmer folding:** If Programmer already holds a matching `Wave` on the exact target, mutations fold directly into that Programmer entry and update live output immediately. Otherwise, the `FxControl` stays in Programmer as its own command (saveable into a Cue) and executes live.
+Examples:
 
-### `Random` (`rnd` / `rnd0`)
-
-- `rnd` (random) and `rnd0` (random returning to 0) **sync to the global Ableton Link beat clock** for beat-timed durations (BPM changes never jump `period_idx`) and accept `offset=<beats|ratio>` (e.g. `f1@fx(rnd,0,100,2b,offset=1:2b)`).
-- **Positional arguments (`rnd` / `rnd0`):**
-  - 1 numeric arg → `max` (unless `max=` is given as a named arg, in which case it sets `min`). Default `min = 0`, `max = 100`.
-  - 2 numeric args → `min`, `max`.
-  - Duration (explicit `s`/`b`/`:` token, or unitless after wave/method or 2 numeric args). Default `1b`.
-  - Wave keywords: `linear` (default), `sine`, `step`.
-  - Method/op keywords: `abs`/`absolute`/`replace` (default), `add`, `sub`/`subtract`, `mul`/`multiply`.
-- **Envelope timing:** Append standard activation timing slots after the closing `)`:
-  ```text
-  f1@fx(bell,100,1b)/2s
-  f1@fx(tri,100%,1s,op=abs)/1s/2s/3s/4s
-  f1@fx(tri,100%,1s,w=100%,op=abs,ease_param=width)/2s
-  ```
+```text
+f1..16@fx(sine, 100, 4b)
+f1..10@fx(rnd0, 50%, 1b, sine)
+f1..8@fx(chase, 'Warm White', 'Cool, White', 4b, sine)/1s/2s
+f1..16@fx(t=2x, h=0.5x)
+```
 
 ---
 
@@ -256,8 +211,13 @@ sub <target>[/<release-timing>][?]         -> remove matching target from pgm (o
 swap                                       -> swap pgm and blind workspaces
 clear [pgm|live|blind|all][/<release-timing>] -> clear workspace (default: pgm; `clear all` clears pgm, blind, and live)
 save <name>                                -> save programmer as a new cue (auto-assigned next numeric ID)
+save q=<name>                              -> symmetric alias for `save <name>` (validates name)
 save q<id>=<name>                          -> save programmer with explicit integer or decimal cue ID (unquoted, e.g. `save q10.5=Halfway`)
+save g=<name>                              -> save active programmer fixtures/cells as a new group (auto-assigned next integer ID)
+save g<id>=<name>                          -> save active programmer fixtures/cells with explicit integer group ID (unquoted; refuses overwrite)
 ```
+
+- `save g` captures active fixtures/cells in Programmer only (**no** `last_target` fallback), following `add qN` included cues recursively (with a cycle guard), flattening groups/steps/exclusions into deduplicated concrete IDs, preserving matrix cell/cell-group tokens, ignoring raw DMX channels (warns if none remain), refusing overwrite of existing IDs, and persisting to `config/show/groups.json`. Web UI refresh is deferred for `save g`.
 
 > Note: `clear live` leaves `pgm` output active; use `clear all` to empty Live completely (including Programmer output).
 
@@ -284,3 +244,53 @@ midi connect <id|all>                  -> connect (or reconnect) a configured de
 midi disconnect <id|all>               -> disconnect a configured device or all devices
 midi surface <id> <surface>            -> hot-swap a device's Tier 1 surface (`config/surfaces/<surface>.json`), preserving the active-control mask
 ```
+
+### Output Rig (`output`)
+
+```text
+output status                          -> list configured outputs, routes, active state, and any bind/send error
+output reload                          -> reload `config/outputs.json` and restart enabled outputs (warns if `universe_count` changed; daemon restart required to resize universes)
+output enable <id>                     -> enable and start an output device
+output disable <id>                    -> stop and disable an output device
+output restart <id>                    -> stop and restart an enabled output device (e.g. after plugging in an Art-Net NIC)
+```
+
+### Daemon Lifecycle (CLI only)
+
+```text
+quit | exit                            -> trigger graceful shutdown (interactive CLI only; rejected in stored cues and web `/console`)
+```
+
+---
+
+## 6. Leading-Slash Path Commands (`/...=value`, `path.rs`)
+
+Lines starting with `/` split on the **first** `=`, so spaces, `/`, and `=` are allowed unquoted on the right-hand side (e.g. `/q/316/name=Intro / Verse`, `/x/1/on_cmd=go q1/2s`, `/q/1/commands/1=f1@fx(h=50%)`). An empty RHS clears `Option<T>` fields to `None` (or deletes a preset param, refusing to leave 0 params).
+
+Leading-slash commands are rejected inside stored cue `commands` and executor `on_cmd`/`off_cmd`.
+
+### Transient Paths (allowed anytime, no disk write)
+
+Forwarded through the input bus with `InputTriggerSource::Cli`, emitting `SyncEvent` to keep web/OSC clients in sync (executors emit `/Exec/<id>` on `SyncTarget` while CLI accepts `/x/`, `/exec/`, and `/executors/`).
+
+| Path (with aliases) | Value Format | Target |
+|---|---|---|
+| `/pb/<id>/level=<val>` (alias `/playbacks/`) | `0.0..=1.0` or `0%..100%` (e.g. `50%` → `0.5`) | `SyncTarget` `/PB/<id>/Level` |
+| `/pb/<id>/{flash\|go\|stop\|pause\|next\|prev}=<val>` | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/PB/<id>/<Action>` |
+| `/x/<id>=<val>` (aliases `/exec/`, `/executors/`) | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/Exec/<id>` |
+| `/global/<name>=<val>` | finite `f32` | `SyncTarget` `/Global/<name>` |
+
+### Persisted Store Paths (requires empty output via `clear all`)
+
+Strictly validated by a typed router (`src/engine/store_mut.rs`), persisted to `config/show/<store>.json`, re-hydrated into runtime state, and broadcast as a fresh `"init"` payload via `EngineEvent::ShowReloaded`. Array indices are **1-based**.
+
+| Store (sigil / full aliases) | ID Key | Supported Fields | Notes |
+|---|---|---|---|
+| `/q` \| `/cues` | `<id>` (incl. decimal `10.5`) | `name`, `priority`, `in`\|`ease_in`, `hold`, `out`\|`ease_out`, `override_times`, `commands/<1-based-idx>` | `commands/<idx>` validated leniently (rejects `/...` commands) |
+| `/s` \| `/cuelists` | `<id>` (int) | `name`, `priority`, `release_on_advance`, `loop`, `in`\|`ease_in`, `out`\|`ease_out`, `override_times`, `cues`\|`steps/<1-based-idx>/<cue\|in\|ease_in\|length\|hold\|out\|ease_out\|override_times>` | 1-based step index; editing timing fields auto-promotes `Simple` → `Detailed` |
+| `/g` \| `/groups` | `<id>` (int) | `name`, `fixtures` | `fixtures` parsed as target expression & flattened to concrete fixture/cell IDs |
+| `/pb` \| `/playbacks` | `<id>` (int) | `name`, `cue_list`\|`cuelist`, `priority`, `min`, `max`, `at_min`, `above_min`, `at_max`, `below_max` | Re-hydrates runtime `Playback` config |
+| `/x` \| `/exec` \| `/executors` | `<id>` (int) | `name`, `type`\|`exec_type`, `on_cmd`, `off_cmd`, `in`\|`ease_in`, `out`\|`ease_out`, `priority` | `on_cmd`/`off_cmd` validated (rejects `/...` commands) |
+| `/fx` \| `/effects` | `<id>` (int) | `name`, `raw` | `raw` validated as `EffectSpec`; updates `spec` & `saved_effects` |
+| `/p` \| `/presets` | `<name>` | `kind`, `params/<param>` | Case-insensitive lookup; empty RHS removes param (refuses removing last param) |
+| `/f` \| `/patch`, `/layouts`, `/bindings` | — | *(read-only in v1)* | Rejected with a clear error message |

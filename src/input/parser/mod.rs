@@ -1,6 +1,7 @@
 mod at;
 mod commands;
 mod fx;
+mod path;
 mod target;
 mod timing;
 #[cfg(test)]
@@ -21,7 +22,6 @@ use crate::store::group_store::GroupStore;
 pub use at::parse_command;
 pub use target::FixtureCellMeta;
 
-#[derive(Default)]
 pub struct ParserState {
     pub last_target: Option<Target>,
     pub saved_effects: HashMap<String, EffectSpec>,
@@ -32,6 +32,24 @@ pub struct ParserState {
     pub default_time_unit: crate::settings::TimeUnit,
     pub fixture_cells: HashMap<String, FixtureCellMeta>,
     pub fixtures: Option<Arc<HashMap<String, Arc<Fixture>>>>,
+    pub universe_count: u16,
+}
+
+impl Default for ParserState {
+    fn default() -> Self {
+        Self {
+            last_target: None,
+            saved_effects: HashMap::new(),
+            cue_store: None,
+            group_store: None,
+            cuelist_store: None,
+            effect_store: None,
+            default_time_unit: crate::settings::TimeUnit::default(),
+            fixture_cells: HashMap::new(),
+            fixtures: None,
+            universe_count: crate::engine::bus::DEFAULT_UNIVERSE_COUNT as u16,
+        }
+    }
 }
 
 impl ParserState {
@@ -147,6 +165,51 @@ fn split_verb(line: &str) -> (&str, &str) {
     }
 }
 
+pub(crate) fn parse_target_with_state(expr: &str, state: &ParserState) -> Result<Target, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("Target expression cannot be empty".to_string());
+    }
+    let fixtures = state.fixtures.clone();
+    let group_store = state.group_store.clone();
+    let mut resolver = move |prefix: &str, name: &str| -> String {
+        match prefix {
+            "f" => fixtures
+                .as_ref()
+                .and_then(|fxs| {
+                    if fxs.contains_key(name) {
+                        return Some(name.to_string());
+                    }
+                    fxs.iter()
+                        .find(|(_, fix)| crate::store::id::matches_entity_name(&fix.name, name))
+                        .map(|(id, _)| id.clone())
+                })
+                .unwrap_or_else(|| name.to_string()),
+            "g" => group_store
+                .as_ref()
+                .and_then(|store_arc| store_arc.read().ok())
+                .and_then(|store| store.resolve_id_by_name(name))
+                .unwrap_or_else(|| {
+                    if name.eq_ignore_ascii_case("all") {
+                        "gAll".to_string()
+                    } else {
+                        name.to_string()
+                    }
+                }),
+            _ => name.to_string(),
+        }
+    };
+    target::parse_target(
+        trimmed,
+        &mut resolver,
+        None,
+        &state.fixture_cells,
+        state.fixtures.as_deref(),
+        state.group_store.as_ref(),
+        state.universe_count.max(1),
+    )
+}
+
 pub(crate) fn parse_command_line_with_state(
     line: &str,
     state: &mut ParserState,
@@ -204,6 +267,9 @@ pub(crate) fn parse_command_line_with_state(
     if line.is_empty() {
         return Ok(None);
     }
+    if line.starts_with('/') {
+        return Ok(Some(vec![path::parse_path_command(line)?]));
+    }
 
     let (verb, rest) = split_verb(line);
     let verb_lower = verb.to_ascii_lowercase();
@@ -219,6 +285,9 @@ pub(crate) fn parse_command_line_with_state(
         }
         "midi" if rest.is_empty() || rest.starts_with(' ') => {
             Ok(Some(vec![commands::parse_midi(rest)?]))
+        }
+        "output" if rest.is_empty() || rest.starts_with(' ') => {
+            Ok(Some(vec![commands::parse_output(rest)?]))
         }
         "go" if rest.is_empty() || rest.starts_with([' ', '/']) => {
             Ok(Some(vec![commands::parse_go(rest, &mut resolver, default_unit)?]))

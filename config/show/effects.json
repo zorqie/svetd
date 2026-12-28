@@ -1,38 +1,16 @@
 {
   "effects": {
-    "3": {
-      "name": "Cycle slow",
-      "raw": "fx(bell,h=80%,t=8b,op=abs)"
-    },
     "1": {
       "name": "Random",
-      "raw": "fx(rnd,0,250,1:2b,sine,absolute)",
-      "params": {
-        "Random": {
-          "min_val": 0.0,
-          "max_val": 255.0,
-          "duration": {
-            "Tempo": 0.5
-          },
-          "easing": "Sine",
-          "method": "Absolute"
-        }
-      }
+      "raw": "fx(rnd,h=98%,t=1:2b,sine,op=abs)"
     },
     "2": {
       "name": "Random Down",
-      "raw": "fx(rnd0,0,100,4b,linear,add)",
-      "params": {
-        "Random0": {
-          "min_val": 0.0,
-          "max_val": 255.0,
-          "duration": {
-            "Tempo": 4.0
-          },
-          "easing": "Linear",
-          "method": "Add"
-        }
-      }
+      "raw": "fx(rnd0,h=100%,t=4b,linear)"
+    },
+    "3": {
+      "name": "Cycle slow",
+      "raw": "fx(bell,h=80%,t=8b,op=abs)"
     }
   }
 }

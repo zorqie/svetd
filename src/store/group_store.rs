@@ -34,6 +34,10 @@ impl GroupStore {
         }
     }
 
+    pub fn next_id(&self) -> String {
+        crate::store::id::next_numeric_id(self.groups.keys().map(String::as_str))
+    }
+
     pub fn resolve_id_by_name(&self, query: &str) -> Option<String> {
         if self.groups.contains_key(query) {
             return Some(query.to_string());

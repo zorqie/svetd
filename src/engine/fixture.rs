@@ -98,6 +98,16 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(name: &str, address: u16, profile: Arc<OflProfile>, mode_index: usize) -> Self {
+        Self::new_in_universe(name, 1, address, profile, mode_index)
+    }
+
+    pub fn new_in_universe(
+        name: &str,
+        universe: u16,
+        address: u16,
+        profile: Arc<OflProfile>,
+        mode_index: usize,
+    ) -> Self {
         let mut parameters = HashMap::new();
         let mut param_order = Vec::new();
         let mut cells: HashMap<String, Cell> = HashMap::new();
@@ -221,7 +231,7 @@ impl Fixture {
         Self {
             name: name.to_string(),
             address,
-            universe: 1,
+            universe,
             profile,
             has_physical_dimmer,
             parameters,
@@ -297,7 +307,10 @@ impl Fixture {
     }
 
     pub fn render(&self, dmx_buffer: &mut [u8], times_buffer: &mut [u64]) {
-        let base_addr = self.address.saturating_sub(1) as usize;
+        if self.address == 0 {
+            return;
+        }
+        let base_addr = (self.address - 1) as usize;
         for ch in &self.compiled_channels {
             let mut val = ch.param.load();
             let mut time = ch.param.last_updated();

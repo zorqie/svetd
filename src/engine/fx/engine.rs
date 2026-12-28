@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use super::instance::{
-    eval_wave_sample, peek_raw_cycle_for_duration, EffectFn, EffectInstance, EffectState,
+    eval_preset_chase_sample, eval_random_sample, eval_wave_sample, peek_raw_cycle_for_duration,
+    scale_periodic_height, select_active_element, EffectFn, EffectInstance, EffectState,
     TickContext,
 };
 use super::registry::ParamRegistry;
@@ -25,9 +26,15 @@ pub struct EffectGroupId(pub u32);
 pub struct EffectGroup {
     pub id: EffectGroupId,
     pub origin: Origin,
-    pub target_order: Vec<ParamId>,
+    pub elements: Vec<Vec<ParamId>>,
     pub effect_ids: Vec<EffectId>,
     pub paused: bool,
+}
+
+impl EffectGroup {
+    pub fn unique_params(&self) -> HashSet<ParamId> {
+        self.elements.iter().flat_map(|el| el.iter().copied()).collect()
+    }
 }
 
 /// Outcome of applying a live `FxControl` against active `EffectGroup`s.
@@ -241,49 +248,38 @@ impl EffectEngine {
             _ => self.registry.load_computed(param_id),
         };
 
-        // Initialize random state if needed
+        // Initialize periodic direction / random seed if needed
         let mut state = EffectState::new_at(now, start_beat, start_val);
-        match &effect {
-            EffectFn::Random {
-                min,
-                max,
-                zero_return,
-                ..
-            } => {
-                let min_val = min.resolve(&self.registry);
-                let max_val = max.resolve(&self.registry);
-                let mut rs = RandomState::new(start_val, min_val, max_val);
-                if *zero_return {
-                    rs.prev_val = rs.next_val;
-                    rs.next_val = 0.0;
-                }
-                state.random_state = Some(rs);
-            }
-            EffectFn::Wave { direction, .. } => {
-                state.resolved_direction = match direction {
-                    WaveDirection::Backward => WaveDirection::Backward,
-                    WaveDirection::Bounce => WaveDirection::Bounce,
-                    WaveDirection::Random => {
-                        self.wave_rng_state ^= self.wave_rng_state << 13;
-                        self.wave_rng_state ^= self.wave_rng_state >> 7;
-                        self.wave_rng_state ^= self.wave_rng_state << 17;
-                        if self.wave_rng_state & 1 == 0 {
-                            WaveDirection::Forward
-                        } else {
-                            WaveDirection::Backward
-                        }
+        if let Some(periodic) = effect.periodic() {
+            state.resolved_direction = match periodic.direction {
+                WaveDirection::Backward => WaveDirection::Backward,
+                WaveDirection::Bounce => WaveDirection::Bounce,
+                WaveDirection::Random => {
+                    self.wave_rng_state ^= self.wave_rng_state << 13;
+                    self.wave_rng_state ^= self.wave_rng_state >> 7;
+                    self.wave_rng_state ^= self.wave_rng_state << 17;
+                    if self.wave_rng_state & 1 == 0 {
+                        WaveDirection::Forward
+                    } else {
+                        WaveDirection::Backward
                     }
-                    WaveDirection::Forward | WaveDirection::Alternate => WaveDirection::Forward,
-                };
+                }
+                WaveDirection::Forward | WaveDirection::Alternate => WaveDirection::Forward,
+            };
+            if matches!(&effect, EffectFn::Random { .. }) {
+                self.wave_rng_state ^= self.wave_rng_state << 13;
+                self.wave_rng_state ^= self.wave_rng_state >> 7;
+                self.wave_rng_state ^= self.wave_rng_state << 17;
+                state.random_seed = self.wave_rng_state.max(1);
             }
-            _ => {}
         }
 
         let instance = EffectInstance {
             id: effect_id,
             effect,
             operation,
-            phase_offset,
+            phase_offsets: vec![phase_offset],
+            rng_slots: vec![0],
             origin,
             priority,
             seq,
@@ -312,7 +308,7 @@ impl EffectEngine {
     pub fn register_effect_group(
         &mut self,
         origin: Origin,
-        target_order: Vec<ParamId>,
+        elements: Vec<Vec<ParamId>>,
         effect_ids: Vec<EffectId>,
     ) -> EffectGroupId {
         let id = EffectGroupId(self.next_group_id);
@@ -322,7 +318,7 @@ impl EffectEngine {
             EffectGroup {
                 id,
                 origin,
-                target_order,
+                elements,
                 effect_ids,
                 paused: false,
             },
@@ -345,58 +341,116 @@ impl EffectEngine {
     }
 
     fn reanchor_wave_bias(&self, inst: &mut EffectInstance, current_beat: f32) {
-        let EffectFn::Wave {
-            time,
-            offset,
-            loops,
-            ..
-        } = &inst.effect
-        else {
+        let Some(periodic) = inst.effect.periodic() else {
             return;
         };
-        if loops.filter(|&n| n > 0).is_some() {
+        if periodic.loops.filter(|&n| n > 0).is_some() {
             return;
         }
-        let (period_idx, raw_t) =
-            peek_raw_cycle_for_duration(time, *offset, &inst.state, current_beat, &self.registry);
+        let (raw_period, raw_t) = peek_raw_cycle_for_duration(
+            &periodic.time,
+            periodic.offset,
+            &inst.state,
+            current_beat,
+            &self.registry,
+        );
         let base_pt = match inst.state.resolved_direction {
-            WaveDirection::Backward => 1.0 - raw_t,
+            WaveDirection::Backward => 1.0 - (raw_t as f64),
             WaveDirection::Bounce => {
-                if period_idx.rem_euclid(2) == 0 {
-                    raw_t
+                if raw_period.rem_euclid(2) == 0 {
+                    raw_t as f64
                 } else {
-                    1.0 - raw_t
+                    1.0 - (raw_t as f64)
                 }
             }
-            _ => raw_t,
+            _ => raw_t as f64,
         };
-        inst.state.wave_phase_bias = (inst.state.wave_last_pt - base_pt).rem_euclid(1.0);
+        let new_bias = ((inst.state.wave_last_pt as f64) - base_pt).rem_euclid(1.0);
+        inst.state.wave_phase_bias = new_bias;
+
+        let raw_cont_with_bias = match inst.state.resolved_direction {
+            WaveDirection::Backward => -((raw_period as f64) + (raw_t as f64)) + new_bias,
+            WaveDirection::Bounce => {
+                let pair_base = raw_period.div_euclid(2).wrapping_mul(2);
+                (pair_base as f64) + base_pt + new_bias
+            }
+            _ => (raw_period as f64) + (raw_t as f64) + new_bias,
+        };
+        let raw_base_period = (raw_cont_with_bias - (inst.state.wave_last_pt as f64)).round() as i64;
+        inst.state.random_period_bias = inst.state.wave_last_period.wrapping_sub(raw_base_period);
     }
 
     fn refresh_wave_last_val(&self, inst: &mut EffectInstance, param_id: ParamId) {
-        let EffectFn::Wave {
-            shape,
-            height,
-            width,
-            ..
-        } = &inst.effect
-        else {
-            return;
-        };
         let category = self
             .registry
             .get_entry(param_id)
             .map(|e| &e.category)
             .unwrap_or(&super::registry::ParamCategory::Fixture);
-        let h_pct = height.resolve(&self.registry);
-        let w = (width.resolve(&self.registry) / 100.0).max(1e-4);
-        let scaled_height = match (inst.operation, category) {
-            (MathOp::Multiply, _) => h_pct / 100.0,
-            (_, super::registry::ParamCategory::Effect) => h_pct,
-            _ => (h_pct / 100.0) * WAVE_PARAM_FULL_SCALE,
-        };
-        let u_k = (inst.state.wave_last_pt - inst.phase_offset).rem_euclid(1.0);
-        inst.state.wave_last_val = scaled_height * eval_wave_sample(*shape, u_k, w);
+        let moving_backward = inst.state.resolved_direction == WaveDirection::Backward;
+        match &inst.effect {
+            EffectFn::Wave {
+                shape,
+                height,
+                periodic,
+            } => {
+                let h_pct = height.resolve(&self.registry);
+                let w = (periodic.width.resolve(&self.registry) / 100.0).max(1e-4);
+                let scaled_height = scale_periodic_height(h_pct, inst.operation, category);
+                let (_, u_k) = select_active_element(
+                    inst.state.wave_last_pt,
+                    moving_backward,
+                    &inst.phase_offsets,
+                );
+                inst.state.wave_last_val = scaled_height * eval_wave_sample(*shape, u_k, w);
+            }
+            EffectFn::Random {
+                height,
+                easing,
+                zero_return,
+                periodic,
+            } => {
+                let h_pct = height.resolve(&self.registry);
+                let w = (periodic.width.resolve(&self.registry) / 100.0).max(1e-4);
+                let scaled_height = scale_periodic_height(h_pct, inst.operation, category);
+                let (best_idx, u_k) = select_active_element(
+                    inst.state.wave_last_pt,
+                    moving_backward,
+                    &inst.phase_offsets,
+                );
+                let off = inst.phase_offsets.get(best_idx).copied().unwrap_or(0.0);
+                let slot = inst.rng_slots.get(best_idx).copied().unwrap_or(0);
+                let elem_period = inst.state.wave_last_period
+                    + ((inst.state.wave_last_pt as f64) - (off as f64)).floor() as i64;
+                inst.state.wave_last_val = scaled_height
+                    * eval_random_sample(
+                        inst.state.random_seed,
+                        slot,
+                        elem_period,
+                        u_k,
+                        w,
+                        *easing,
+                        *zero_return,
+                    );
+            }
+            EffectFn::PresetChase {
+                easing, periodic, ..
+            } => {
+                let w = (periodic.width.resolve(&self.registry) / 100.0).max(1e-4);
+                let (_, u_k) = select_active_element(
+                    inst.state.wave_last_pt,
+                    moving_backward,
+                    &inst.phase_offsets,
+                );
+                inst.state.wave_last_val = eval_preset_chase_sample(
+                    &inst.state.chase_values,
+                    u_k,
+                    w,
+                    *easing,
+                    inst.state.chase_easeable,
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Apply a live `FxControl` to all active `EffectGroup`s whose target set exactly matches `target_pids`.
@@ -419,7 +473,7 @@ impl EffectEngine {
         let mut matching_ids = Vec::new();
         let mut saw_partial = false;
         for (gid, grp) in &self.effect_groups {
-            let grp_set: HashSet<ParamId> = grp.target_order.iter().copied().collect();
+            let grp_set = grp.unique_params();
             if grp_set == target_set {
                 matching_ids.push(*gid);
             } else if !grp_set.is_disjoint(&target_set) {
@@ -460,23 +514,29 @@ impl EffectEngine {
                     if let Some(g) = self.effect_groups.get_mut(gid) {
                         g.paused = false;
                     }
-                    let mut biases: Vec<(EffectId, f32)> = Vec::new();
+                    let mut biases: Vec<(EffectId, f64, i64)> = Vec::new();
                     for slot in &self.slots {
                         for e in slot {
                             if member_set.contains(&e.instance.id) {
                                 let mut tmp = e.instance.clone();
                                 self.reanchor_wave_bias(&mut tmp, current_beat);
-                                biases.push((e.instance.id, tmp.state.wave_phase_bias));
+                                biases.push((
+                                    e.instance.id,
+                                    tmp.state.wave_phase_bias,
+                                    tmp.state.random_period_bias,
+                                ));
                             }
                         }
                     }
-                    let bias_map: HashMap<EffectId, f32> = biases.into_iter().collect();
+                    let bias_map: HashMap<EffectId, (f64, i64)> =
+                        biases.into_iter().map(|(id, b, pb)| (id, (b, pb))).collect();
                     for slot in &mut self.slots {
                         for e in slot {
-                            if let Some(&b) = bias_map.get(&e.instance.id) {
+                            if let Some(&(b, pb)) = bias_map.get(&e.instance.id) {
                                 e.instance.state.paused = false;
                                 e.instance.state.last_eval_time = Some(now);
                                 e.instance.state.wave_phase_bias = b;
+                                e.instance.state.random_period_bias = pb;
                             }
                         }
                     }
@@ -497,7 +557,7 @@ impl EffectEngine {
                         _ => None,
                     };
 
-                    let mut updates: Vec<(EffectId, WaveDirection, f32)> = Vec::new();
+                    let mut updates: Vec<(EffectId, WaveDirection, f64, i64)> = Vec::new();
                     for slot in &self.slots {
                         for e in slot {
                             if member_set.contains(&e.instance.id) {
@@ -520,19 +580,27 @@ impl EffectEngine {
                                 };
                                 tmp.state.resolved_direction = new_dir;
                                 self.reanchor_wave_bias(&mut tmp, current_beat);
-                                updates.push((e.instance.id, new_dir, tmp.state.wave_phase_bias));
+                                updates.push((
+                                    e.instance.id,
+                                    new_dir,
+                                    tmp.state.wave_phase_bias,
+                                    tmp.state.random_period_bias,
+                                ));
                             }
                         }
                     }
-                    let upd_map: HashMap<EffectId, (WaveDirection, f32)> =
-                        updates.into_iter().map(|(id, d, b)| (id, (d, b))).collect();
+                    let upd_map: HashMap<EffectId, (WaveDirection, f64, i64)> = updates
+                        .into_iter()
+                        .map(|(id, d, b, pb)| (id, (d, b, pb)))
+                        .collect();
                     for slot in &mut self.slots {
                         for e in slot {
-                            if let Some(&(new_dir, bias)) = upd_map.get(&e.instance.id) {
+                            if let Some(&(new_dir, bias, pb)) = upd_map.get(&e.instance.id) {
                                 e.instance.state.resolved_direction = new_dir;
                                 e.instance.state.wave_phase_bias = bias;
-                                if let EffectFn::Wave { direction, .. } = &mut e.instance.effect {
-                                    *direction = match control {
+                                e.instance.state.random_period_bias = pb;
+                                if let Some(periodic) = e.instance.effect.periodic_mut() {
+                                    periodic.direction = match control {
                                         FxControl::SetDirection(d) => *d,
                                         _ => new_dir,
                                     };
@@ -554,37 +622,54 @@ impl EffectEngine {
                             if !member_set.contains(&e.instance.id) {
                                 continue;
                             }
-                            let EffectFn::Wave {
-                                shape,
-                                height,
-                                time,
-                                width,
-                                phase,
-                                split,
-                                mirror,
-                                group_by,
-                                direction,
-                                offset,
-                                loops,
-                            } = &mut e.instance.effect
-                            else {
-                                continue;
-                            };
+                            let (mut shape_opt, mut easing_opt, amp, is_chase, periodic) =
+                                match &mut e.instance.effect {
+                                    EffectFn::Wave {
+                                        shape,
+                                        height,
+                                        periodic,
+                                    } => (Some(shape), None, height, false, periodic),
+                                    EffectFn::Random {
+                                        height,
+                                        easing,
+                                        periodic,
+                                        ..
+                                    } => (None, Some(easing), height, false, periodic),
+                                    EffectFn::PresetChase {
+                                        mix,
+                                        easing,
+                                        periodic,
+                                        ..
+                                    } => (None, Some(easing), mix, true, periodic),
+                                    _ => continue,
+                                };
                             for patch in patches {
                                 match patch {
-                                    FxParamPatch::Shape(s) => *shape = *s,
+                                    FxParamPatch::Shape(s) => {
+                                        if let Some(shape) = shape_opt.as_mut() {
+                                            **shape = *s;
+                                        } else if let Some(easing) = easing_opt.as_mut() {
+                                            **easing = match s {
+                                                WaveShape::Sine | WaveShape::Bell => Easing::Sine,
+                                                WaveShape::Square => Easing::Step,
+                                                WaveShape::RampUp
+                                                | WaveShape::RampDown
+                                                | WaveShape::Triangle => Easing::Linear,
+                                            };
+                                        }
+                                    }
                                     FxParamPatch::Height(FxPatchValue::Absolute(v)) => {
-                                        match *height {
+                                        match *amp {
                                             ParamRef::Param(pid) => {
                                                 if let Some(p) = self.registry.get_param(pid) {
                                                     p.store_without_timestamp(*v);
                                                 }
                                             }
-                                            _ => *height = ParamRef::Literal(*v),
+                                            _ => *amp = ParamRef::Literal(*v),
                                         }
                                     }
                                     FxParamPatch::Height(FxPatchValue::Multiply(m)) => {
-                                        match height {
+                                        match amp {
                                             ParamRef::Literal(v) => *v *= *m,
                                             ParamRef::Param(pid) => {
                                                 if scaled_fx_params.insert(*pid) {
@@ -597,12 +682,37 @@ impl EffectEngine {
                                             ParamRef::SubEffect(_) => {}
                                         }
                                     }
+                                    FxParamPatch::Mix(FxPatchValue::Absolute(v)) if is_chase => {
+                                        match *amp {
+                                            ParamRef::Param(pid) => {
+                                                if let Some(p) = self.registry.get_param(pid) {
+                                                    p.store_without_timestamp(*v);
+                                                }
+                                            }
+                                            _ => *amp = ParamRef::Literal(*v),
+                                        }
+                                    }
+                                    FxParamPatch::Mix(FxPatchValue::Multiply(m)) if is_chase => {
+                                        match amp {
+                                            ParamRef::Literal(v) => *v *= *m,
+                                            ParamRef::Param(pid) => {
+                                                if scaled_fx_params.insert(*pid) {
+                                                    if let Some(p) = self.registry.get_param(*pid) {
+                                                        let cur = p.load_base();
+                                                        p.store_without_timestamp(cur * *m);
+                                                    }
+                                                }
+                                            }
+                                            ParamRef::SubEffect(_) => {}
+                                        }
+                                    }
+                                    FxParamPatch::Mix(_) => {}
                                     FxParamPatch::Time(FxPatchValue::Absolute(d)) => {
-                                        *time = d.clone();
+                                        periodic.time = d.clone();
                                         reanchor_needed = true;
                                     }
                                     FxParamPatch::Time(FxPatchValue::Multiply(m)) => {
-                                        match time {
+                                        match &mut periodic.time {
                                             EffectDuration::Seconds(ParamRef::Literal(v))
                                             | EffectDuration::Beats(ParamRef::Literal(v)) => {
                                                 *v = (*v * *m).max(1e-4);
@@ -623,17 +733,17 @@ impl EffectEngine {
                                         reanchor_needed = true;
                                     }
                                     FxParamPatch::Width(FxPatchValue::Absolute(v)) => {
-                                        match *width {
+                                        match periodic.width {
                                             ParamRef::Param(pid) => {
                                                 if let Some(p) = self.registry.get_param(pid) {
                                                     p.store_without_timestamp(*v);
                                                 }
                                             }
-                                            _ => *width = ParamRef::Literal(*v),
+                                            _ => periodic.width = ParamRef::Literal(*v),
                                         }
                                     }
                                     FxParamPatch::Width(FxPatchValue::Multiply(m)) => {
-                                        match width {
+                                        match &mut periodic.width {
                                             ParamRef::Literal(v) => *v *= *m,
                                             ParamRef::Param(pid) => {
                                                 if scaled_fx_params.insert(*pid) {
@@ -647,11 +757,11 @@ impl EffectEngine {
                                         }
                                     }
                                     FxParamPatch::Phase(FxPatchValue::Absolute(p)) => {
-                                        *phase = *p;
+                                        periodic.phase = *p;
                                         layout_changed = true;
                                     }
                                     FxParamPatch::Phase(FxPatchValue::Multiply(m)) => {
-                                        if let PhaseSpread::Percent(p) = phase {
+                                        if let PhaseSpread::Percent(p) = &mut periodic.phase {
                                             *p *= *m;
                                             layout_changed = true;
                                         }
@@ -661,19 +771,19 @@ impl EffectEngine {
                                         op_changed = true;
                                     }
                                     FxParamPatch::Split(n) => {
-                                        *split = (*n).max(1);
+                                        periodic.split = (*n).max(1);
                                         layout_changed = true;
                                     }
                                     FxParamPatch::Mirror(b) => {
-                                        *mirror = *b;
+                                        periodic.mirror = *b;
                                         layout_changed = true;
                                     }
                                     FxParamPatch::GroupBy(n) => {
-                                        *group_by = (*n).max(1);
+                                        periodic.group_by = (*n).max(1);
                                         layout_changed = true;
                                     }
                                     FxParamPatch::Direction(dir) => {
-                                        *direction = *dir;
+                                        periodic.direction = *dir;
                                         e.instance.state.resolved_direction = match *dir {
                                             WaveDirection::Backward => WaveDirection::Backward,
                                             WaveDirection::Bounce => WaveDirection::Bounce,
@@ -693,14 +803,19 @@ impl EffectEngine {
                                         reanchor_needed = true;
                                     }
                                     FxParamPatch::Offset(off) => {
-                                        *offset = *off;
+                                        periodic.offset = *off;
                                         reanchor_needed = true;
                                     }
-                                    FxParamPatch::Loops(l) => *loops = *l,
+                                    FxParamPatch::Loops(l) => periodic.loops = *l,
                                 }
                             }
                             if new_layout_params.is_none() {
-                                new_layout_params = Some((*group_by, *split, *mirror, *phase));
+                                new_layout_params = Some((
+                                    periodic.group_by,
+                                    periodic.split,
+                                    periodic.mirror,
+                                    periodic.phase,
+                                ));
                             }
                             affected_params.insert(e.param_id);
                         }
@@ -712,7 +827,7 @@ impl EffectEngine {
                             self.wave_rng_state ^= self.wave_rng_state >> 7;
                             self.wave_rng_state ^= self.wave_rng_state << 17;
                             let offs = compute_wave_offsets(
-                                group.effect_ids.len(),
+                                group.elements.len(),
                                 gb,
                                 sp,
                                 mir,
@@ -723,14 +838,28 @@ impl EffectEngine {
                             let max_off = offs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                             let min_off = if min_off.is_finite() { min_off } else { 0.0 };
                             let max_off = if max_off.is_finite() { max_off } else { 0.0 };
-                            let off_map: HashMap<EffectId, f32> =
-                                group.effect_ids.iter().copied().zip(offs).collect();
+                            let gb_safe = gb.max(1);
+                            let mut pid_layout: HashMap<ParamId, (Vec<f32>, Vec<usize>)> =
+                                HashMap::new();
+                            for (elem_idx, el_pids) in group.elements.iter().enumerate() {
+                                let off = offs[elem_idx];
+                                let slot_idx = elem_idx / gb_safe;
+                                for &pid in el_pids {
+                                    let entry = pid_layout.entry(pid).or_default();
+                                    entry.0.push(off);
+                                    entry.1.push(slot_idx);
+                                }
+                            }
                             for slot in &mut self.slots {
                                 for e in slot {
-                                    if let Some(&off) = off_map.get(&e.instance.id) {
-                                        e.instance.phase_offset = off;
-                                        e.instance.state.wave_min_offset = min_off;
-                                        e.instance.state.wave_max_offset = max_off;
+                                    if member_set.contains(&e.instance.id) {
+                                        if let Some((p_offs, p_slots)) = pid_layout.get(&e.param_id)
+                                        {
+                                            e.instance.phase_offsets = p_offs.clone();
+                                            e.instance.rng_slots = p_slots.clone();
+                                            e.instance.state.wave_min_offset = min_off;
+                                            e.instance.state.wave_max_offset = max_off;
+                                        }
                                     }
                                 }
                             }
@@ -738,21 +867,27 @@ impl EffectEngine {
                     }
 
                     if reanchor_needed {
-                        let mut biases: Vec<(EffectId, f32)> = Vec::new();
+                        let mut biases: Vec<(EffectId, f64, i64)> = Vec::new();
                         for slot in &self.slots {
                             for e in slot {
                                 if member_set.contains(&e.instance.id) {
                                     let mut tmp = e.instance.clone();
                                     self.reanchor_wave_bias(&mut tmp, current_beat);
-                                    biases.push((e.instance.id, tmp.state.wave_phase_bias));
+                                    biases.push((
+                                        e.instance.id,
+                                        tmp.state.wave_phase_bias,
+                                        tmp.state.random_period_bias,
+                                    ));
                                 }
                             }
                         }
-                        let bias_map: HashMap<EffectId, f32> = biases.into_iter().collect();
+                        let bias_map: HashMap<EffectId, (f64, i64)> =
+                            biases.into_iter().map(|(id, b, pb)| (id, (b, pb))).collect();
                         for slot in &mut self.slots {
                             for e in slot {
-                                if let Some(&b) = bias_map.get(&e.instance.id) {
+                                if let Some(&(b, pb)) = bias_map.get(&e.instance.id) {
                                     e.instance.state.wave_phase_bias = b;
+                                    e.instance.state.random_period_bias = pb;
                                 }
                             }
                         }
@@ -778,7 +913,7 @@ impl EffectEngine {
                     }
 
                     if op_changed {
-                        for &pid in &group.target_order {
+                        for pid in group.unique_params() {
                             self.update_suppression(pid, None, bpm);
                         }
                     }
@@ -793,19 +928,46 @@ impl EffectEngine {
         FxControlResult::Applied(matching_ids.len())
     }
 
-    /// Stamp group-resolved direction and offset bounds onto a bound `Wave` instance.
-    pub fn set_wave_state(
+    /// Stamp group-resolved element offsets, RNG slots, direction, and offset bounds onto a bound instance.
+    pub fn set_element_layout(
         &mut self,
         eid: EffectId,
+        phase_offsets: Vec<f32>,
+        rng_slots: Vec<usize>,
         resolved_dir: WaveDirection,
         min_offset: f32,
         max_offset: f32,
     ) {
         for slot in &mut self.slots {
             if let Some(entry) = slot.iter_mut().find(|e| e.instance.id == eid) {
+                entry.instance.phase_offsets = phase_offsets;
+                entry.instance.rng_slots = rng_slots;
                 entry.instance.state.resolved_direction = resolved_dir;
                 entry.instance.state.wave_min_offset = min_offset;
                 entry.instance.state.wave_max_offset = max_offset;
+                return;
+            }
+        }
+    }
+
+    /// Stamp a deterministic group seed onto a bound `EffectFn::Random` instance.
+    pub fn set_random_seed(&mut self, eid: EffectId, seed: u64) {
+        let s = seed.max(1);
+        for slot in &mut self.slots {
+            if let Some(entry) = slot.iter_mut().find(|e| e.instance.id == eid) {
+                entry.instance.state.random_seed = s;
+                return;
+            }
+        }
+    }
+
+    /// Stamp resolved preset parameter values (0..255 scale) and easeability onto a bound `PresetChase` instance.
+    pub fn set_chase_values(&mut self, eid: EffectId, values: Vec<f32>, easeable: bool) {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot.iter_mut().find(|e| e.instance.id == eid) {
+                entry.instance.state.wave_last_val = values.first().copied().unwrap_or(0.0);
+                entry.instance.state.chase_values = values;
+                entry.instance.state.chase_easeable = easeable;
                 return;
             }
         }
@@ -871,7 +1033,7 @@ impl EffectEngine {
             {
                 return entry
                     .instance
-                    .peek_value(&self.registry, &self.history, 120.0);
+                    .peek_value(0.0, &self.registry, &self.history, 120.0);
             }
         }
         self.registry.load(param_id)
@@ -901,7 +1063,7 @@ impl EffectEngine {
                         let out =
                             entry
                                 .instance
-                                .peek_value(&self.registry, &self.history, tempo_bpm);
+                                .peek_value(val, &self.registry, &self.history, tempo_bpm);
                         val = entry.instance.operation.apply(val, out);
                         has_fx = true;
                     }
@@ -1275,33 +1437,25 @@ impl EffectEngine {
     fn collect_param_refs(&self, effect: &EffectFn, out: &mut Vec<ParamId>) {
         match effect {
             EffectFn::Wave {
-                height,
-                width,
-                time,
+                height: amp,
+                periodic,
                 ..
-            } => {
-                if let ParamRef::Param(id) = height {
-                    out.push(*id);
-                }
-                if let ParamRef::Param(id) = width {
-                    out.push(*id);
-                }
-                match time {
-                    EffectDuration::Seconds(ParamRef::Param(id))
-                    | EffectDuration::Beats(ParamRef::Param(id)) => out.push(*id),
-                    _ => {}
-                }
             }
-            EffectFn::Random {
-                min, max, duration, ..
+            | EffectFn::Random {
+                height: amp,
+                periodic,
+                ..
+            }
+            | EffectFn::PresetChase {
+                mix: amp, periodic, ..
             } => {
-                if let ParamRef::Param(id) = min {
+                if let ParamRef::Param(id) = amp {
                     out.push(*id);
                 }
-                if let ParamRef::Param(id) = max {
+                if let ParamRef::Param(id) = &periodic.width {
                     out.push(*id);
                 }
-                match duration {
+                match &periodic.time {
                     EffectDuration::Seconds(ParamRef::Param(id))
                     | EffectDuration::Beats(ParamRef::Param(id)) => out.push(*id),
                     _ => {}
@@ -1654,12 +1808,14 @@ mod tests {
         let id3 = ee.registry.register("F3.Dimmer".into(), p3.clone(), super::super::registry::ParamCategory::Fixture);
 
         let make_rnd = |offset: f32| EffectFn::Random {
-            min: ParamRef::Literal(10.0),
-            max: ParamRef::Literal(200.0),
-            duration: EffectDuration::beats(2.0),
+            height: ParamRef::Literal(100.0),
             easing: Easing::Step,
             zero_return: false,
-            beat_offset: offset,
+            periodic: PeriodicParams {
+                time: EffectDuration::beats(2.0),
+                offset,
+                ..PeriodicParams::default()
+            },
         };
 
         let last_period_of = |ee: &EffectEngine, pid: ParamId| -> i64 {
@@ -1670,10 +1826,7 @@ mod tests {
                 .unwrap()
                 .instance
                 .state
-                .random_state
-                .as_ref()
-                .unwrap()
-                .last_period
+                .wave_last_period
         };
 
         // Start p1 at beat 40.0, p3 (offset +0.5b) at beat 40.0 -> at 40.1 p1=20, p3=19
@@ -1712,12 +1865,13 @@ mod tests {
         ee.add_effect_at(
             pid,
             EffectFn::Random {
-                min: ParamRef::Literal(0.0),
-                max: ParamRef::Literal(255.0),
-                duration: EffectDuration::beats(2.0),
+                height: ParamRef::Literal(100.0),
                 easing: Easing::Linear,
                 zero_return: false,
-                beat_offset: 0.0,
+                periodic: PeriodicParams {
+                    time: EffectDuration::beats(2.0),
+                    ..PeriodicParams::default()
+                },
             },
             MathOp::Replace,
             0.0,
@@ -1735,10 +1889,7 @@ mod tests {
                 .unwrap()
                 .instance
                 .state
-                .random_state
-                .as_ref()
-                .unwrap()
-                .last_period
+                .wave_last_period
         };
 
         ee.tick_at(t0 + Duration::from_millis(250), 40.5, 120.0);
@@ -1765,12 +1916,13 @@ mod tests {
         ee.add_effect_at(
             dyn_pid,
             EffectFn::Random {
-                min: ParamRef::Literal(0.0),
-                max: ParamRef::Literal(255.0),
-                duration: EffectDuration::Beats(ParamRef::Param(dur_pid)),
+                height: ParamRef::Literal(100.0),
                 easing: Easing::Linear,
                 zero_return: false,
-                beat_offset: 0.0,
+                periodic: PeriodicParams {
+                    time: EffectDuration::Beats(ParamRef::Param(dur_pid)),
+                    ..PeriodicParams::default()
+                },
             },
             MathOp::Replace,
             0.0,
@@ -1830,15 +1982,17 @@ mod tests {
         let wave = |shape: WaveShape, h: f32, w: f32| EffectFn::Wave {
             shape,
             height: ParamRef::Literal(h),
-            time: EffectDuration::seconds(1.0),
-            width: ParamRef::Literal(w),
-            phase: PhaseSpread::Percent(0.0),
-            split: 1,
-            mirror: false,
-            group_by: 1,
-            direction: WaveDirection::Forward,
-            offset: 0.0,
-            loops: None,
+            periodic: PeriodicParams {
+                time: EffectDuration::seconds(1.0),
+                width: ParamRef::Literal(w),
+                phase: PhaseSpread::Percent(0.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: WaveDirection::Forward,
+                offset: 0.0,
+                loops: None,
+            },
         };
 
         ee.add_effect_at(id_s, wave(WaveShape::Bell, 100.0, 200.0), MathOp::Add, 0.0, Origin::Cue("q1".into()), 0.0, false, t0);
@@ -1909,15 +2063,17 @@ mod tests {
         let w = |dir: WaveDirection, offset: f32| EffectFn::Wave {
             shape: WaveShape::RampUp,
             height: ParamRef::Literal(100.0),
-            time: EffectDuration::beats(1.0),
-            width: ParamRef::Literal(100.0),
-            phase: PhaseSpread::Percent(0.0),
-            split: 1,
-            mirror: false,
-            group_by: 1,
-            direction: dir,
-            offset,
-            loops: None,
+            periodic: PeriodicParams {
+                time: EffectDuration::beats(1.0),
+                width: ParamRef::Literal(100.0),
+                phase: PhaseSpread::Percent(0.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: dir,
+                offset,
+                loops: None,
+            },
         };
 
         ee.add_effect_at(idf, w(WaveDirection::Forward, 0.0), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
@@ -1953,15 +2109,17 @@ mod tests {
                 EffectFn::Wave {
                     shape: WaveShape::Bell,
                     height: ParamRef::Literal(100.0),
-                    time: EffectDuration::seconds(1.0),
-                    width: ParamRef::Literal(100.0),
-                    phase: PhaseSpread::Percent(100.0),
-                    split: 1,
-                    mirror: false,
-                    group_by: 1,
-                    direction: WaveDirection::Forward,
-                    offset: 0.0,
-                    loops: Some(1),
+                    periodic: PeriodicParams {
+                        time: EffectDuration::seconds(1.0),
+                        width: ParamRef::Literal(100.0),
+                        phase: PhaseSpread::Percent(100.0),
+                        split: 1,
+                        mirror: false,
+                        group_by: 1,
+                        direction: WaveDirection::Forward,
+                        offset: 0.0,
+                        loops: Some(1),
+                    },
                 },
                 MathOp::Add,
                 offs[i],
@@ -1970,7 +2128,7 @@ mod tests {
                 false,
                 t0,
             );
-            ee.set_wave_state(eid, WaveDirection::Forward, 0.0, 0.75);
+            ee.set_element_layout(eid, vec![offs[i]], vec![i], WaveDirection::Forward, 0.0, 0.75);
             params.push(p);
         }
 
@@ -1997,15 +2155,17 @@ mod tests {
             EffectFn::Wave {
                 shape: WaveShape::Bell,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::seconds(1.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(100.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Bounce,
-                offset: 0.0,
-                loops: Some(1),
+                periodic: PeriodicParams {
+                    time: EffectDuration::seconds(1.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(100.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Bounce,
+                    offset: 0.0,
+                    loops: Some(1),
+                },
             },
             MathOp::Add,
             0.0,
@@ -2014,7 +2174,7 @@ mod tests {
             false,
             t0 + Duration::from_millis(1800),
         );
-        ee.set_wave_state(eid, WaveDirection::Bounce, 0.0, 0.5);
+        ee.set_element_layout(eid, vec![0.0], vec![0], WaveDirection::Bounce, 0.0, 0.5);
 
         // Still active during return pass (t_local = 2.5s -> local = 0.5 -> peak 255!)
         ee.tick_at(t0 + Duration::from_millis(4300), 48.6, 120.0);
@@ -2033,15 +2193,17 @@ mod tests {
             EffectFn::Wave {
                 shape: WaveShape::Bell,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::seconds(1.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(0.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Forward,
-                offset: 0.0,
-                loops: Some(2),
+                periodic: PeriodicParams {
+                    time: EffectDuration::seconds(1.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(0.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Forward,
+                    offset: 0.0,
+                    loops: Some(2),
+                },
             },
             MathOp::Add,
             0.0,
@@ -2069,15 +2231,17 @@ mod tests {
             EffectFn::Wave {
                 shape: WaveShape::RampUp,
                 height: ParamRef::Literal(100.0),
-                time: EffectDuration::beats(2.0),
-                width: ParamRef::Literal(100.0),
-                phase: PhaseSpread::Percent(0.0),
-                split: 1,
-                mirror: false,
-                group_by: 1,
-                direction: WaveDirection::Forward,
-                offset: 0.0,
-                loops: None,
+                periodic: PeriodicParams {
+                    time: EffectDuration::beats(2.0),
+                    width: ParamRef::Literal(100.0),
+                    phase: PhaseSpread::Percent(0.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: WaveDirection::Forward,
+                    offset: 0.0,
+                    loops: None,
+                },
             },
             MathOp::Add,
             0.0,
@@ -2086,7 +2250,7 @@ mod tests {
             false,
             t0,
         );
-        ee.register_effect_group(Origin::Cue("q1".into()), vec![pid], vec![eid]);
+        ee.register_effect_group(Origin::Cue("q1".into()), vec![vec![pid]], vec![eid]);
 
         // At beat 40.6 (0.3 of 2b cycle) -> RampUp = 0.3 * 255 = 76.5
         ee.tick_at(t0 + Duration::from_millis(300), 40.6, 120.0);
@@ -2140,15 +2304,17 @@ mod tests {
                 EffectFn::Wave {
                     shape: WaveShape::Square,
                     height: ParamRef::Param(h_pid),
-                    time: EffectDuration::beats(2.0),
-                    width: ParamRef::Literal(100.0),
-                    phase: PhaseSpread::Percent(100.0),
-                    split: 1,
-                    mirror: false,
-                    group_by: 1,
-                    direction: WaveDirection::Forward,
-                    offset: 0.0,
-                    loops: None,
+                    periodic: PeriodicParams {
+                        time: EffectDuration::beats(2.0),
+                        width: ParamRef::Literal(100.0),
+                        phase: PhaseSpread::Percent(100.0),
+                        split: 1,
+                        mirror: false,
+                        group_by: 1,
+                        direction: WaveDirection::Forward,
+                        offset: 0.0,
+                        loops: None,
+                    },
                 },
                 MathOp::Add,
                 i as f32 * 0.25,
@@ -2161,7 +2327,11 @@ mod tests {
             eids.push(eid);
             params.push(p);
         }
-        ee.register_effect_group(Origin::Cue("q1".into()), pids.clone(), eids.clone());
+        ee.register_effect_group(
+            Origin::Cue("q1".into()),
+            pids.iter().map(|&pid| vec![pid]).collect(),
+            eids.clone(),
+        );
         ee.tick_at(t0 + Duration::from_millis(100), 40.2, 120.0);
         assert!((params[0].load() - 255.0).abs() < 1e-1);
 
@@ -2208,7 +2378,7 @@ mod tests {
                     .find(|e| e.instance.id == *eid)
                     .unwrap()
                     .instance
-                    .phase_offset
+                    .phase_offsets[0]
             })
             .collect();
         assert_eq!(offs, vec![0.0, 0.5, 0.5, 0.0]);
@@ -2222,5 +2392,363 @@ mod tests {
             120.0,
         );
         assert!((ee.registry.load(h_pid) + 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_b076_unified_random_and_rnd0_engine() {
+        // 1. Easing::apply_periodic vs Easing::apply_one_way
+        assert!((Easing::Linear.apply_periodic(0.25) - 0.25).abs() < 1e-5);
+        assert!((Easing::Sine.apply_periodic(0.0) - 0.0).abs() < 1e-5);
+        assert!((Easing::Sine.apply_periodic(0.5) - 0.5).abs() < 1e-5);
+        assert!((Easing::Sine.apply_periodic(1.0) - 1.0).abs() < 1e-5);
+        assert!((Easing::Step.apply_periodic(0.49) - 0.0).abs() < 1e-5);
+        assert!((Easing::Step.apply_periodic(0.50) - 1.0).abs() < 1e-5);
+        assert!((Easing::Step.apply_one_way(0.1) - 1.0).abs() < 1e-5);
+
+        // 2. hash_rand determinism, bounds, distinctness across slots & negative periods
+        let seed = 0x1234_5678_9ABC_DEF0;
+        let a = hash_rand(seed, 0, 10);
+        assert_eq!(a, hash_rand(seed, 0, 10));
+        assert!((0.0..=1.0).contains(&a));
+        let b = hash_rand(seed, 1, 10);
+        let c = hash_rand(seed, 0, 11);
+        let d = hash_rand(seed, 0, -5);
+        assert!((0.0..=1.0).contains(&b) && (0.0..=1.0).contains(&c) && (0.0..=1.0).contains(&d));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+
+        // 3. % height scaling (positive, negative, op=Mul, Effect category)
+        let t0 = Instant::now();
+        let mut ee = EffectEngine::new_at(t0);
+        let p_pos = Arc::new(FloatParam::new(0.0));
+        let p_neg = Arc::new(FloatParam::new(255.0));
+        let p_mul = Arc::new(FloatParam::new(200.0));
+        let p_fx = Arc::new(FloatParam::new(0.0));
+        let id_pos = ee.registry.register("F1.Dimmer".into(), p_pos.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_neg = ee.registry.register("F2.Dimmer".into(), p_neg.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_mul = ee.registry.register("F3.Dimmer".into(), p_mul.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_fx = ee.registry.register("_fx.sub".into(), p_fx.clone(), super::super::registry::ParamCategory::Effect);
+
+        let make_rnd = |h: f32, w: f32, easing: Easing, zero_return: bool, dir: WaveDirection, loops: Option<u32>| EffectFn::Random {
+            height: ParamRef::Literal(h),
+            easing,
+            zero_return,
+            periodic: PeriodicParams {
+                time: EffectDuration::beats(2.0),
+                width: ParamRef::Literal(w),
+                phase: PhaseSpread::Percent(0.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: dir,
+                offset: 0.0,
+                loops,
+            },
+        };
+
+        let e_pos = ee.add_effect_at(id_pos, make_rnd(100.0, 50.0, Easing::Linear, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        let e_neg = ee.add_effect_at(id_neg, make_rnd(-100.0, 50.0, Easing::Linear, true, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        let e_mul = ee.add_effect_at(id_mul, make_rnd(80.0, 50.0, Easing::Linear, false, WaveDirection::Forward, None), MathOp::Multiply, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        let e_fx = ee.add_effect_at(id_fx, make_rnd(50.0, 50.0, Easing::Linear, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        for eid in [e_pos, e_neg, e_mul, e_fx] {
+            ee.set_random_seed(eid, seed);
+        }
+
+        // At beat 41.2 -> period 20, u = 0.6 >= w=0.5 -> holds v2 (for rnd) and 0 (for rnd0)
+        let v2_p20 = hash_rand(seed, 0, 20);
+        ee.tick_at(t0 + Duration::from_millis(600), 41.2, 120.0);
+        assert!((p_pos.load() - v2_p20 * 255.0).abs() < 1e-1);
+        assert!((p_neg.load() - 255.0).abs() < 1e-1, "rnd0 holds 0 after width -> base 255");
+        assert!((p_mul.load() - 200.0 * 0.8 * v2_p20).abs() < 1e-1);
+        assert!((p_fx.load() - 50.0 * v2_p20).abs() < 1e-2);
+
+        // At beat 40.0 -> period 20, u = 0.0 -> rnd0 starts at base + (-255 * v1)
+        ee.tick_at(t0 + Duration::from_millis(650), 40.0, 120.0);
+        assert!((p_neg.load() - (255.0 - 255.0 * v2_p20)).abs() < 1e-1);
+
+        // 4. Easing::Step snaps at 0.5 on both rnd and rnd0
+        let p_sr = Arc::new(FloatParam::new(0.0));
+        let p_s0 = Arc::new(FloatParam::new(0.0));
+        let id_sr = ee.registry.register("F4.Dimmer".into(), p_sr.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_s0 = ee.registry.register("F5.Dimmer".into(), p_s0.clone(), super::super::registry::ParamCategory::Fixture);
+        let e_sr = ee.add_effect_at(id_sr, make_rnd(100.0, 100.0, Easing::Step, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q2".into()), 40.0, false, t0);
+        let e_s0 = ee.add_effect_at(id_s0, make_rnd(100.0, 100.0, Easing::Step, true, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q2".into()), 40.0, false, t0);
+        ee.set_random_seed(e_sr, seed);
+        ee.set_random_seed(e_s0, seed);
+        let v1_p20 = hash_rand(seed, 0, 19);
+        ee.tick_at(t0 + Duration::from_millis(700), 40.98, 120.0); // u = 0.49
+        assert!((p_sr.load() - v1_p20 * 255.0).abs() < 1e-1);
+        assert!((p_s0.load() - v2_p20 * 255.0).abs() < 1e-1);
+        ee.tick_at(t0 + Duration::from_millis(720), 41.02, 120.0); // u = 0.51
+        assert!((p_sr.load() - v2_p20 * 255.0).abs() < 1e-1);
+        assert!((p_s0.load() - 0.0).abs() < 1e-1);
+
+        // 5. Easing::Sine S-curve progression
+        let p_sin = Arc::new(FloatParam::new(0.0));
+        let id_sin = ee.registry.register("F6.Dimmer".into(), p_sin.clone(), super::super::registry::ParamCategory::Fixture);
+        let e_sin = ee.add_effect_at(id_sin, make_rnd(100.0, 100.0, Easing::Sine, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q3".into()), 40.0, false, t0);
+        ee.set_random_seed(e_sin, seed);
+        ee.tick_at(t0 + Duration::from_millis(750), 40.5, 120.0); // u = 0.25
+        let expected_sin = (v1_p20 + (v2_p20 - v1_p20) * Easing::Sine.apply_periodic(0.25)) * 255.0;
+        assert!((p_sin.load() - expected_sin).abs() < 1e-1);
+
+        // 6. Pause -> beat jumps several periods -> Resume (zero jump) & Reverse (zero jump)
+        let mut ee2 = EffectEngine::new_at(t0);
+        let p_ctrl = Arc::new(FloatParam::new(0.0));
+        let id_ctrl = ee2.registry.register("F1.Dimmer".into(), p_ctrl.clone(), super::super::registry::ParamCategory::Fixture);
+        let e_ctrl = ee2.add_effect_at(id_ctrl, make_rnd(100.0, 100.0, Easing::Linear, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee2.set_random_seed(e_ctrl, seed);
+        ee2.register_effect_group(Origin::Cue("q1".into()), vec![vec![id_ctrl]], vec![e_ctrl]);
+
+        ee2.tick_at(t0 + Duration::from_millis(300), 40.6, 120.0); // u = 0.3
+        let at_pause = p_ctrl.load();
+        assert_eq!(ee2.apply_fx_control(&[id_ctrl], &FxControl::Pause, t0 + Duration::from_millis(300), 40.6, 120.0), FxControlResult::Applied(1));
+        ee2.tick_at(t0 + Duration::from_millis(3000), 48.6, 120.0);
+        assert!((p_ctrl.load() - at_pause).abs() < 1e-3);
+        assert_eq!(ee2.apply_fx_control(&[id_ctrl], &FxControl::Resume, t0 + Duration::from_millis(3000), 48.6, 120.0), FxControlResult::Applied(1));
+        ee2.tick_at(t0 + Duration::from_millis(3000), 48.6, 120.0);
+        assert!((p_ctrl.load() - at_pause).abs() < 1e-1, "Resume must not jump: {} vs {}", p_ctrl.load(), at_pause);
+
+        // Reverse at beat 48.8 -> zero jump and continues smoothly backward
+        ee2.tick_at(t0 + Duration::from_millis(3100), 48.8, 120.0);
+        let before_rev = p_ctrl.load();
+        assert_eq!(ee2.apply_fx_control(&[id_ctrl], &FxControl::Reverse, t0 + Duration::from_millis(3100), 48.8, 120.0), FxControlResult::Applied(1));
+        ee2.tick_at(t0 + Duration::from_millis(3100), 48.8, 120.0);
+        assert!((p_ctrl.load() - before_rev).abs() < 1e-1, "Reverse must not jump: {} vs {}", p_ctrl.load(), before_rev);
+        ee2.tick_at(t0 + Duration::from_millis(3200), 49.0, 120.0);
+        assert!((p_ctrl.load() - at_pause).abs() < 1e-1, "Reversing 0.1 cycle returns to paused value: {} vs {}", p_ctrl.load(), at_pause);
+
+        // 7. Bounce turnaround without jump
+        let mut ee_b = EffectEngine::new_at(t0);
+        let p_bo = Arc::new(FloatParam::new(0.0));
+        let id_bo = ee_b.registry.register("F1.Dimmer".into(), p_bo.clone(), super::super::registry::ParamCategory::Fixture);
+        let e_bo = ee_b.add_effect_at(id_bo, make_rnd(100.0, 100.0, Easing::Linear, false, WaveDirection::Bounce, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee_b.set_random_seed(e_bo, seed);
+        ee_b.tick_at(t0 + Duration::from_millis(950), 41.9, 120.0); // even period 20, raw_t = 0.95
+        let pre_turn = p_bo.load();
+        ee_b.tick_at(t0 + Duration::from_millis(1050), 42.1, 120.0); // odd period 21, raw_t = 0.05 -> p_t = 0.95 in period 20
+        assert!((p_bo.load() - pre_turn).abs() < 1e-1, "Bounce turnaround must be continuous: {} vs {}", pre_turn, p_bo.load());
+
+        // 8. Finite `once` & `loop=2` retirement
+        let mut ee_f = EffectEngine::new_at(t0);
+        let p_o = Arc::new(FloatParam::new(0.0));
+        let id_o = ee_f.registry.register("F1.Dimmer".into(), p_o.clone(), super::super::registry::ParamCategory::Fixture);
+        let mut once_rnd = make_rnd(100.0, 100.0, Easing::Linear, true, WaveDirection::Forward, Some(1));
+        if let Some(per) = once_rnd.periodic_mut() {
+            per.time = EffectDuration::seconds(1.0);
+        }
+        let e_o = ee_f.add_effect_at(id_o, once_rnd, MathOp::Add, 0.0, Origin::Cue("q1".into()), 0.0, false, t0);
+        ee_f.set_random_seed(e_o, seed);
+        ee_f.tick_at(t0 + Duration::from_millis(500), 1.0, 120.0);
+        assert!(ee_f.has_active_effects());
+        ee_f.tick_at(t0 + Duration::from_millis(1100), 2.2, 120.0);
+        assert!(!ee_f.has_active_effects());
+
+        let mut loop2_rnd = make_rnd(100.0, 100.0, Easing::Linear, false, WaveDirection::Forward, Some(2));
+        if let Some(per) = loop2_rnd.periodic_mut() {
+            per.time = EffectDuration::seconds(1.0);
+        }
+        let e_l2 = ee_f.add_effect_at(id_o, loop2_rnd, MathOp::Add, 0.0, Origin::Cue("q2".into()), 2.2, false, t0 + Duration::from_millis(1100));
+        ee_f.set_random_seed(e_l2, seed);
+        ee_f.tick_at(t0 + Duration::from_millis(2600), 5.2, 120.0);
+        assert!(ee_f.has_active_effects());
+        ee_f.tick_at(t0 + Duration::from_millis(3200), 6.4, 120.0);
+        assert!(!ee_f.has_active_effects());
+
+        // 9. Live FxControl::Mutate (h=0.5x, w=50%, t=2x, ph=50%, by=2, into=2, mirror) on Random EffectGroup
+        let mut ee_m = EffectEngine::new_at(t0);
+        let mut pids = Vec::new();
+        let mut eids = Vec::new();
+        let mut params = Vec::new();
+        for i in 0..4 {
+            let p = Arc::new(FloatParam::new(0.0));
+            let id = ee_m.registry.register(format!("F{}.Dimmer", i + 1), p.clone(), super::super::registry::ParamCategory::Fixture);
+            let eid = ee_m.add_effect_at(id, make_rnd(100.0, 100.0, Easing::Linear, false, WaveDirection::Forward, None), MathOp::Add, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+            ee_m.set_random_seed(eid, seed);
+            pids.push(id);
+            eids.push(eid);
+            params.push(p);
+        }
+        ee_m.register_effect_group(Origin::Cue("q1".into()), pids.iter().map(|&pid| vec![pid]).collect(), eids.clone());
+        ee_m.tick_at(t0 + Duration::from_millis(200), 40.4, 120.0);
+        assert_eq!(
+            ee_m.apply_fx_control(
+                &pids,
+                &FxControl::Mutate(vec![
+                    FxParamPatch::Height(FxPatchValue::Multiply(0.5)),
+                    FxParamPatch::Width(FxPatchValue::Absolute(50.0)),
+                    FxParamPatch::Time(FxPatchValue::Multiply(2.0)),
+                    FxParamPatch::Phase(FxPatchValue::Absolute(PhaseSpread::Percent(50.0))),
+                    FxParamPatch::GroupBy(2),
+                    FxParamPatch::Split(2),
+                    FxParamPatch::Mirror(true),
+                ]),
+                t0 + Duration::from_millis(200),
+                40.4,
+                120.0,
+            ),
+            FxControlResult::Applied(1)
+        );
+        // by=2 syncs F1==F2 and F3==F4 (all share slot 0 within split=2 single-block sections!)
+        assert!((params[0].load() - params[1].load()).abs() < 1e-2);
+        assert!((params[2].load() - params[3].load()).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_b078_preset_chase_engine() {
+        let t0 = Instant::now();
+        let make_chase = |presets: &[&str],
+                          mix: f32,
+                          w: f32,
+                          easing: Easing,
+                          dir: WaveDirection,
+                          loops: Option<u32>| {
+            EffectFn::PresetChase {
+                presets: presets.iter().map(|s| s.to_string()).collect(),
+                mix: ParamRef::Literal(mix),
+                easing,
+                periodic: PeriodicParams {
+                    time: EffectDuration::beats(2.0),
+                    width: ParamRef::Literal(w),
+                    phase: PhaseSpread::Percent(0.0),
+                    split: 1,
+                    mirror: false,
+                    group_by: 1,
+                    direction: dir,
+                    offset: 0.0,
+                    loops,
+                },
+            }
+        };
+
+        // 1. 2-preset (Red <-> Green: 0 -> 255 -> 0) and 3-preset (0 -> 127.5 -> 255)
+        let mut ee = EffectEngine::new_at(t0);
+        let p2 = Arc::new(FloatParam::new(0.0));
+        let p3 = Arc::new(FloatParam::new(0.0));
+        let p_w = Arc::new(FloatParam::new(0.0));
+        let p_st = Arc::new(FloatParam::new(0.0));
+        let p_sin = Arc::new(FloatParam::new(0.0));
+        let p_ne = Arc::new(FloatParam::new(10.0));
+        let id2 = ee.registry.register("F1.Red".into(), p2.clone(), super::super::registry::ParamCategory::Fixture);
+        let id3 = ee.registry.register("F2.Red".into(), p3.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_w = ee.registry.register("F3.Red".into(), p_w.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_st = ee.registry.register("F4.Red".into(), p_st.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_sin = ee.registry.register("F5.Red".into(), p_sin.clone(), super::super::registry::ParamCategory::Fixture);
+        let id_ne = ee.registry.register("F6.Gobo".into(), p_ne.clone(), super::super::registry::ParamCategory::Fixture);
+
+        let e2 = ee.add_effect_at(id2, make_chase(&["A", "B"], 100.0, 100.0, Easing::Linear, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(e2, vec![0.0, 255.0], true);
+        let e3 = ee.add_effect_at(id3, make_chase(&["A", "B", "C"], 100.0, 100.0, Easing::Linear, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(e3, vec![0.0, 127.5, 255.0], true);
+        let ew = ee.add_effect_at(id_w, make_chase(&["A", "B"], 100.0, 50.0, Easing::Linear, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(ew, vec![0.0, 200.0], true);
+        let est = ee.add_effect_at(id_st, make_chase(&["A", "B"], 100.0, 100.0, Easing::Step, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(est, vec![0.0, 200.0], true);
+        let esin = ee.add_effect_at(id_sin, make_chase(&["A", "B"], 100.0, 100.0, Easing::Sine, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(esin, vec![0.0, 200.0], true);
+        let ene = ee.add_effect_at(id_ne, make_chase(&["A", "B"], 100.0, 100.0, Easing::Linear, WaveDirection::Forward, None), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee.set_chase_values(ene, vec![20.0, 180.0], false);
+
+        // u = 0.0
+        ee.tick_at(t0, 40.0, 120.0);
+        assert!((p2.load() - 0.0).abs() < 1e-1);
+        assert!((p3.load() - 0.0).abs() < 1e-1);
+        assert!((p_ne.load() - 20.0).abs() < 1e-1);
+
+        // u = 0.25 (halfway through segment 0 of 2-preset; 75% into segment 0 of 3-preset)
+        ee.tick_at(t0 + Duration::from_millis(250), 40.5, 120.0);
+        assert!((p2.load() - 127.5).abs() < 1e-1);
+        assert!((p3.load() - 95.625).abs() < 1e-1);
+        assert!((p_w.load() - 200.0).abs() < 1e-1, "width=50% finishes ramp at seg_u=0.5 and holds");
+        assert!((p_st.load() - 200.0).abs() < 1e-1, "step snaps at seg_u=0.5");
+        assert!((p_sin.load() - 100.0).abs() < 1e-1, "sine midpoint");
+        assert!((p_ne.load() - 180.0).abs() < 1e-1, "non-easeable snaps at eased >= 0.5");
+
+        // u = 0.75 (halfway back from 255 -> 0 on 2-preset; inside segment 2 of 3-preset)
+        ee.tick_at(t0 + Duration::from_millis(750), 41.5, 120.0);
+        assert!((p2.load() - 127.5).abs() < 1e-1);
+        assert!((p3.load() - 191.25).abs() < 1e-1);
+
+        // u = 0.24 (just before step/non-easeable snap at 0.25)
+        ee.tick_at(t0 + Duration::from_millis(1240), 42.48, 120.0);
+        assert!((p_st.load() - 0.0).abs() < 1e-1);
+        assert!((p_ne.load() - 20.0).abs() < 1e-1);
+
+        // 2. Mix crossfade & peek_value zero-flash before first tick + non-easeable mix snap
+        let mut ee_mix = EffectEngine::new_at(t0);
+        let (mix_pid, mix_param) = ee_mix.alloc_fx_param("mix", 0.0);
+        let pm = Arc::new(FloatParam::new(100.0)); // underlying base=100
+        let pn = Arc::new(FloatParam::new(50.0)); // non-easeable base=50
+        let idm = ee_mix.registry.register("F1.Red".into(), pm.clone(), super::super::registry::ParamCategory::Fixture);
+        let idn = ee_mix.registry.register("F1.Gobo".into(), pn.clone(), super::super::registry::ParamCategory::Fixture);
+        let mut chase_m = make_chase(&["A", "B"], 0.0, 100.0, Easing::Linear, WaveDirection::Forward, None);
+        if let EffectFn::PresetChase { mix, .. } = &mut chase_m {
+            *mix = ParamRef::Param(mix_pid);
+        }
+        let em = ee_mix.add_effect_at(idm, chase_m.clone(), MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee_mix.set_chase_values(em, vec![200.0, 0.0], true);
+        let en = ee_mix.add_effect_at(idn, chase_m, MathOp::Replace, 0.0, Origin::Cue("q1".into()), 40.0, false, t0);
+        ee_mix.set_chase_values(en, vec![180.0, 20.0], false);
+        ee_mix.recompute_param_fx(idm, 120.0);
+        ee_mix.recompute_param_fx(idn, 120.0);
+        assert!((pm.load() - 100.0).abs() < 1e-1, "mix=0% must peek input (zero flash)");
+        assert!((pn.load() - 50.0).abs() < 1e-1, "non-easeable mix=0% keeps input");
+        mix_param.store_without_timestamp(50.0);
+        ee_mix.tick_at(t0, 40.0, 120.0);
+        assert!((pm.load() - 150.0).abs() < 1e-1, "mix=50% blends 100 -> 200 to 150");
+        assert!((pn.load() - 180.0).abs() < 1e-1, "non-easeable mix>=50% snaps to chase");
+
+        // 3. Pause -> resume (zero jump), reverse (zero jump), Bounce, and finite `once` neutral input
+        ee_mix.register_effect_group(Origin::Cue("q1".into()), vec![vec![idm, idn]], vec![em, en]);
+        ee_mix.tick_at(t0 + Duration::from_millis(200), 40.4, 120.0); // u = 0.2
+        let at_pause = pm.load();
+        ee_mix.apply_fx_control(&[idm, idn], &FxControl::Pause, t0 + Duration::from_millis(200), 40.4, 120.0);
+        ee_mix.tick_at(t0 + Duration::from_millis(1200), 42.4, 120.0);
+        assert!((pm.load() - at_pause).abs() < 1e-2);
+        ee_mix.apply_fx_control(&[idm, idn], &FxControl::Resume, t0 + Duration::from_millis(1200), 42.4, 120.0);
+        ee_mix.tick_at(t0 + Duration::from_millis(1200), 42.4, 120.0);
+        assert!((pm.load() - at_pause).abs() < 1e-1);
+        ee_mix.apply_fx_control(&[idm, idn], &FxControl::Reverse, t0 + Duration::from_millis(1200), 42.4, 120.0);
+        ee_mix.tick_at(t0 + Duration::from_millis(1200), 42.4, 120.0);
+        assert!((pm.load() - at_pause).abs() < 1e-1);
+        ee_mix.tick_at(t0 + Duration::from_millis(1300), 42.6, 120.0);
+        assert!(pm.load() > at_pause, "Reversing Red(200)->Green(0) moves back toward 200");
+
+        // Live FxControl::Mutate (Mix, Width, Shape, Split, Mirror, GroupBy, Time, Phase)
+        ee_mix.apply_fx_control(
+            &[idm, idn],
+            &FxControl::Mutate(vec![
+                FxParamPatch::Mix(FxPatchValue::Absolute(100.0)),
+                FxParamPatch::Width(FxPatchValue::Absolute(50.0)),
+                FxParamPatch::Shape(WaveShape::Square),
+                FxParamPatch::Split(2),
+                FxParamPatch::Mirror(true),
+                FxParamPatch::GroupBy(1),
+                FxParamPatch::Time(FxPatchValue::Multiply(2.0)),
+                FxParamPatch::Phase(FxPatchValue::Absolute(PhaseSpread::Percent(50.0))),
+            ]),
+            t0 + Duration::from_millis(1300),
+            42.6,
+            120.0,
+        );
+        assert!((ee_mix.registry.load(mix_pid) - 100.0).abs() < 1e-3);
+
+        // Bounce + finite `once`: inactive element holds input (77.0), not 0.0
+        let mut ee_fin = EffectEngine::new_at(t0);
+        let pf = Arc::new(FloatParam::new(77.0));
+        let idf = ee_fin.registry.register("F1.Red".into(), pf.clone(), super::super::registry::ParamCategory::Fixture);
+        let mut fin_chase = make_chase(&["A", "B"], 100.0, 100.0, Easing::Linear, WaveDirection::Forward, Some(1));
+        if let Some(per) = fin_chase.periodic_mut() {
+            per.time = EffectDuration::seconds(1.0);
+        }
+        let ef = ee_fin.add_effect_at(idf, fin_chase, MathOp::Replace, 0.5, Origin::Cue("q2".into()), 0.0, false, t0);
+        ee_fin.set_element_layout(ef, vec![0.5], vec![0], WaveDirection::Forward, 0.0, 0.5);
+        ee_fin.set_chase_values(ef, vec![255.0, 0.0], true);
+        ee_fin.tick_at(t0 + Duration::from_millis(200), 0.4, 120.0);
+        assert!((pf.load() - 77.0).abs() < 1e-1, "Before entering finite chase, hold input=77");
+        ee_fin.tick_at(t0 + Duration::from_millis(1600), 3.2, 120.0);
+        assert!(!ee_fin.has_active_effects());
+        assert!((pf.load() - 77.0).abs() < 1e-1);
     }
 }

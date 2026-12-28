@@ -1,46 +1,66 @@
 {
   "cues": {
-    "302": {
-      "name": "List test step 2",
-      "priority": 50,
-      "commands": [
-        "f2,f4,f6,f8,f10,f12,f14,f16@red",
-        "@full"
-      ]
-    },
-    "88": {
-      "name": "Blinder",
-      "priority": 80,
-      "hold": "0.1s",
-      "out": "0.2s",
-      "commands": [
-        "f1..32@white",
-        "@full",
-        "F301@full",
-        "f301.White@full"
-      ]
-    },
-    "1": {
-      "name": "Initial Test Cue",
-      "priority": 50,
-      "commands": [
-        "31..35,40,42..54@80/3",
-        "gTop@fx(tri,h=100%,t=4b,op=abs)"
-      ]
-    },
-    "11": {
-      "name": "Red1",
-      "priority": 50,
-      "commands": [
-        "1..48*6@50"
-      ]
-    },
     "305": {
       "name": "Redding",
       "priority": 50,
       "commands": [
         "f1..16@fx(bell,h=100%,t=1s,w=10%,op=abs)",
         "@red"
+      ]
+    },
+    "21": {
+      "name": "All Red",
+      "priority": 50,
+      "commands": [
+        "f1..32@red"
+      ]
+    },
+    "317": {
+      "name": "r0",
+      "priority": 50,
+      "commands": [
+        "f301@0/0.3s"
+      ]
+    },
+    "311": {
+      "name": "blured",
+      "priority": 50,
+      "commands": [
+        "F301@255",
+        "F301.Red@fx(sine,h=50%,t=1b)",
+        "F301.Blue@fx(sine,h=100%,t=2b,backward)"
+      ]
+    },
+    "319": {
+      "name": "More red-white",
+      "priority": 50,
+      "commands": [
+        "f1..16@fx(w=50%)",
+        "97..112@fx(bell,h=255%,t=2b,w=25%)",
+        "add q312",
+        "add q305",
+        "add q314"
+      ]
+    },
+    "304": {
+      "name": "candy",
+      "priority": 50,
+      "out": "0.4s",
+      "commands": [
+        "1,10,19,28,37,46,55,64,73,82,91@255",
+        "2,11,20,29,38,47,56,65,74,83,92@127",
+        "5,14,23,32,41,50,59,68,77,86,95@255",
+        "6,15,24,33,42,51,60,69,78,87,96@127",
+        "7,16,25,34,43,52,61,70,79,88@255",
+        "9,18,27,36,45,54,63,72,81,90@255"
+      ]
+    },
+    "4": {
+      "name": "simple green",
+      "priority": 50,
+      "commands": [
+        "2..48*3@255",
+        "1..48*3@0/1s"
       ]
     },
     "25": {
@@ -50,11 +70,11 @@
         "f1..32@orange"
       ]
     },
-    "306": {
-      "name": "q400",
+    "24": {
+      "name": "All White",
       "priority": 50,
       "commands": [
-        "grwega89@gy897"
+        "f1..32@white"
       ]
     },
     "5": {
@@ -65,22 +85,14 @@
         "2..48*6@50"
       ]
     },
-    "309": {
-      "name": "bounce",
+    "303": {
+      "name": "Three-O-three",
       "priority": 50,
+      "in": "1s",
       "commands": [
-        "F301@full",
-        "F301.Red@fx(ramp_down,h=100%,t=1b,w=40%,into=2,mirror,bounce)"
-      ]
-    },
-    "99": {
-      "name": "Test Cue",
-      "priority": 50,
-      "commands": [
-        "1..48*3@50",
-        "2..48*6@50",
-        "add q4",
-        "add q4"
+        "f1..32@fx(tri,h=100%,t=0.5s,op=abs)",
+        "@green",
+        "f1..32.red@fx(tri,h=100%,t=1s,op=abs)"
       ]
     },
     "102": {
@@ -100,49 +112,7 @@
         "@red",
         "@fx(tri,h=40%,t=1s,op=abs)",
         "f1..10@fx(tri,h=40%,t=1s,op=abs)",
-        "f1..10@fx(rnd,100,1s)"
-      ]
-    },
-    "304": {
-      "name": "candy",
-      "priority": 50,
-      "commands": [
-        "1,10,19,28,37,46,55,64,73,82,91@255",
-        "2,11,20,29,38,47,56,65,74,83,92@127",
-        "5,14,23,32,41,50,59,68,77,86,95@255",
-        "6,15,24,33,42,51,60,69,78,87,96@127",
-        "7,16,25,34,43,52,61,70,79,88@255",
-        "9,18,27,36,45,54,63,72,81,90@255"
-      ]
-    },
-    "307": {
-      "name": "wave",
-      "priority": 50,
-      "commands": [
-        "F301@255",
-        "F301.RGB.Red@fx(bell,h=100%,t=1s)",
-        "F301.RGB.Blue@fx(sine,h=50%,t=1s,op=abs,into=4)"
-      ]
-    },
-    "22": {
-      "name": "All Green",
-      "priority": 50,
-      "commands": [
-        "f1..32@green"
-      ]
-    },
-    "313": {
-      "name": "mov84 blu",
-      "priority": 50,
-      "commands": [
-        "F201@255",
-        "F201@narrow",
-        "F201@blue",
-        "F201.Tilt@fx(sine,h=20%,t=4b)",
-        "F201.Pan@fx(sine,h=20%,t=8b)",
-        "F201.Blue@fx(bell,h=100%,t=2b,op=abs)",
-        "F201.Red@fx(bell,h=50%,t=4b,op=abs)",
-        "F201.Shutter@0"
+        "f1..10@fx(rnd,h=100%,t=1s,op=abs)"
       ]
     },
     "308": {
@@ -156,11 +126,46 @@
         "F301.Beams@fx(ramp_down,h=100%,t=1b,w=50%,ph=-100%,op=abs,bounce)"
       ]
     },
-    "301": {
-      "name": "List test step 1",
+    "309": {
+      "name": "bounce",
       "priority": 50,
       "commands": [
-        "f1,f3,f5,f7,f9,f11,f13,f15@fx(tri,h=100%,t=0.5b,op=abs)"
+        "F301@full",
+        "F301.Red@fx(ramp_down,h=100%,t=1b,w=40%,into=2,mirror,bounce)"
+      ]
+    },
+    "22": {
+      "name": "All Green",
+      "priority": 50,
+      "commands": [
+        "f1..32@green"
+      ]
+    },
+    "316": {
+      "name": "r2",
+      "priority": 50,
+      "commands": [
+        "f301@255",
+        "f301.W1,f301.W3,f301.W5,f301.W7,f301.W9,f301.W11,f301.W13@255",
+        "f301.W2,f301.W4,f301.W6,f301.W8,f301.W10,f301.W12@0"
+      ]
+    },
+    "302": {
+      "name": "List test step 2",
+      "priority": 50,
+      "commands": [
+        "f2,f4,f6,f8,f10,f12,f14,f16@red",
+        "@full"
+      ]
+    },
+    "99": {
+      "name": "Test Cue",
+      "priority": 50,
+      "commands": [
+        "1..48*3@50",
+        "2..48*6@50",
+        "add q4",
+        "add q4"
       ]
     },
     "77": {
@@ -170,13 +175,11 @@
         "f1..32@locate"
       ]
     },
-    "101": {
-      "name": "test2",
+    "26": {
+      "name": "All Cyan",
       "priority": 50,
       "commands": [
-        "add q11",
-        "add q12",
-        "sub q11"
+        "gAll@cyan/2s"
       ]
     },
     "312": {
@@ -186,43 +189,54 @@
         "F301.Red@20"
       ]
     },
-    "2": {
-      "name": "manual test",
+    "315": {
+      "name": "r1",
       "priority": 50,
       "commands": [
-        "1,4,7,10,13,16,19,22@255/3s",
-        "26,29,32,35,38,41,44,47@255/5s"
+        "f301@255",
+        "f301.W2,f301.W4,f301.W6,f301.W8,f301.W10,f301.W12@255",
+        "f301.W1,f301.W3,f301.W5,f301.W7,f301.W9,f301.W11,f301.W13@0"
       ]
     },
-    "100": {
-      "name": "Top Red",
+    "301": {
+      "name": "List test step 1",
       "priority": 50,
       "commands": [
-        "gTop@50",
-        "gTop@Red"
+        "f1,f3,f5,f7,f9,f11,f13,f15@fx(tri,h=100%,t=0.5b,op=abs)"
       ]
     },
-    "3": {
-      "name": "simple red",
+    "307": {
+      "name": "wave",
       "priority": 50,
-      "out": "0.3s",
       "commands": [
-        "gAll.red@255",
-        "gAll@100/3s"
+        "F301@255",
+        "F301.RGB.Red@fx(bell,h=100%,t=1s)",
+        "F301.RGB.Blue@fx(sine,h=50%,t=1s,op=abs,into=4)"
       ]
     },
-    "21": {
-      "name": "All Red",
+    "314": {
+      "name": "Red/White",
       "priority": 50,
       "commands": [
-        "f1..32@red"
+        "f5,f1,f7,f3,f2,f6,f4,f8@0",
+        "f301.White@fx(sine,h=100%,t=4b)",
+        "f301@255",
+        "f301.P5.Red@255",
+        "f301.P7.Red@255",
+        "f301.P9.Red@255",
+        "f301.P10.Green@1",
+        "f301.P11.Red@255",
+        "f301.P3.Red@255",
+        "f301.P1.Red@255",
+        "f301.P13.Red@255",
+        "f301.P15.Red@255"
       ]
     },
-    "27": {
-      "name": "All Magenta",
+    "306": {
+      "name": "q400",
       "priority": 50,
       "commands": [
-        "f1..32@magenta"
+        "grwega89@gy897"
       ]
     },
     "12": {
@@ -232,26 +246,27 @@
         "4..48*6@50"
       ]
     },
-    "4": {
-      "name": "simple green",
+    "1": {
+      "name": "Initial Test Cue",
       "priority": 50,
       "commands": [
-        "2..48*3@255",
-        "1..48*3@0/1s"
+        "31..35,40,42..54@80/3",
+        "gTop@fx(tri,h=100%,t=4b,op=abs)"
       ]
     },
-    "23": {
-      "name": "All Blue",
+    "318": {
+      "name": "First 4",
       "priority": 50,
       "commands": [
-        "gAll@blue"
+        "f1,f2,f9,f10@1"
       ]
     },
-    "26": {
-      "name": "All Cyan",
+    "100": {
+      "name": "Top Red",
       "priority": 50,
       "commands": [
-        "gAll@cyan/2s"
+        "gTop@50",
+        "gTop@Red"
       ]
     },
     "310": {
@@ -292,29 +307,76 @@
         "F301.P16.Blue@255"
       ]
     },
-    "24": {
-      "name": "All White",
+    "101": {
+      "name": "test2",
       "priority": 50,
       "commands": [
-        "f1..32@white"
+        "add q11",
+        "add q12"
       ]
     },
-    "311": {
-      "name": "blured",
+    "3": {
+      "name": "simple red",
       "priority": 50,
+      "out": "0.3s",
       "commands": [
-        "F301@255",
-        "F301.Red@fx(sine,h=50%,t=1b)",
-        "F301.Blue@fx(sine,h=100%,t=2b,backward)"
+        "gAll.red@255",
+        "gAll@100/3s"
       ]
     },
-    "303": {
-      "name": "Three-O-three",
+    "23": {
+      "name": "All Blue",
       "priority": 50,
       "commands": [
-        "f1..32@fx(tri,h=100%,t=0.5s,op=abs)",
-        "@green",
-        "f1..32.red@fx(tri,h=100%,t=1s,op=abs)"
+        "gAll@blue"
+      ]
+    },
+    "11": {
+      "name": "Red1",
+      "priority": 50,
+      "commands": [
+        "1..48*6@50"
+      ]
+    },
+    "313": {
+      "name": "mov84 blu",
+      "priority": 50,
+      "commands": [
+        "F201@255",
+        "F201@narrow",
+        "F201@blue",
+        "F201.Tilt@fx(sine,h=20%,t=4b)",
+        "F201.Pan@fx(sine,h=20%,t=8b)",
+        "F201.Blue@fx(bell,h=100%,t=2b,op=abs)",
+        "F201.Red@fx(bell,h=50%,t=4b,op=abs)",
+        "F201.Shutter@0"
+      ]
+    },
+    "27": {
+      "name": "All Magenta",
+      "priority": 50,
+      "commands": [
+        "f1..32@magenta"
+      ]
+    },
+    "2": {
+      "name": "manual test",
+      "priority": 50,
+      "commands": [
+        "1,4,7,10,13,16,19,22@255/3s",
+        "26,29,32,35,38,41,44,47@255/5s"
+      ]
+    },
+    "88": {
+      "name": "Blinder",
+      "priority": 80,
+      "hold": "0.1s",
+      "out": "0.4s",
+      "commands": [
+        "f1..32@white",
+        "@full",
+        "F301@full",
+        "f301.White@full"
       ]
     }
   }

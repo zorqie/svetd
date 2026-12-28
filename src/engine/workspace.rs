@@ -558,7 +558,7 @@ impl ParameterState {
             let (o, s) = self.current_winner();
             (o.clone(), s.clone())
         };
-        let pre_win_released = origins.contains(&pre_win_orig);
+        let pre_win_released = pre_win_orig != Origin::Default && matches(&pre_win_orig);
 
         for orig in &matching {
             self.active_sources.remove(orig);
@@ -1161,25 +1161,31 @@ fn build_target(elems: Vec<TargetElem>, params: Option<Vec<String>>) -> Option<T
     if elems.is_empty() {
         return None;
     }
-    let mut fixtures = Vec::new();
-    let mut groups = Vec::new();
-    let mut parameters = Vec::new();
+    let mut buckets: Vec<Target> = Vec::new();
     for elem in elems {
         match elem {
-            TargetElem::Fixture(s) => fixtures.push(s),
-            TargetElem::Group(s) => groups.push(s),
-            TargetElem::Parameter(s) => parameters.push(s),
+            TargetElem::Fixture(s) => {
+                if let Some(Target::Fixtures(fxs)) = buckets.last_mut() {
+                    fxs.push(s);
+                } else {
+                    buckets.push(Target::Fixtures(vec![s]));
+                }
+            }
+            TargetElem::Group(s) => {
+                if let Some(Target::Groups(gs)) = buckets.last_mut() {
+                    gs.push(s);
+                } else {
+                    buckets.push(Target::Groups(vec![s]));
+                }
+            }
+            TargetElem::Parameter(s) => {
+                if let Some(Target::Parameters(ps)) = buckets.last_mut() {
+                    ps.push(s);
+                } else {
+                    buckets.push(Target::Parameters(vec![s]));
+                }
+            }
         }
-    }
-    let mut buckets = Vec::new();
-    if !fixtures.is_empty() {
-        buckets.push(Target::Fixtures(fixtures));
-    }
-    if !groups.is_empty() {
-        buckets.push(Target::Groups(groups));
-    }
-    if !parameters.is_empty() {
-        buckets.push(Target::Parameters(parameters));
     }
     let base = match buckets.len() {
         0 => return None,

@@ -62,6 +62,10 @@ impl Timer {
         self.beat_progression
     }
 
+    pub fn shutdown(&mut self) {
+        self.link.enable(false);
+    }
+
     pub fn beats_per_minute(&self) -> f32 {
         self.beats_per_minute
     }
@@ -306,5 +310,11 @@ impl Timer {
             4.0,
         );
         self.link.commit_app_session_state(&session_state);
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.link.enable(false);
     }
 }

@@ -1,165 +1,192 @@
-use std::{
-    net::UdpSocket,
-    sync::{Arc, LazyLock, RwLock},
-    thread,
-    time::Duration,
-};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use log::{debug, warn};
+use artnet_protocol::{ArtCommand, Output, PaddedData, PortAddress};
+use log::{debug, error, info, warn};
 
-static ARTNET_PORT: u16 = 6454;
-pub static ARTNET_SOCKET: LazyLock<Arc<UdpSocket>> = LazyLock::new(|| {
-    Arc::new(UdpSocket::bind(("2.0.0.12", ARTNET_PORT)).expect("Could not bind on artnet port"))
-});
+use crate::engine::bus::SharedDmx;
+use super::config::{ArtNetConfig, DEFAULT_ARTNET_PORT};
+use super::OutputRuntimeState;
 
-// const ROWS : usize = 1;
-// const COLS : usize = 32;
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(50);
 
-// fn f(x: usize, _y: usize, t: usize) -> u8 {
-//     (((1+x*2) + t  % (ROWS * COLS))) as u8
-// }
-
-pub struct ArtNetSender {
-    send_addr: String,
-    universe: i32,
+struct ResolvedRoute {
+    universe: u16,
+    port_address: PortAddress,
 }
 
-impl ArtNetSender {
-    pub fn new(send_addr: &str, universe: i32) -> Self {
-        Self {
-            send_addr: send_addr.to_string(),
-            universe,
-        }
+fn resolve_target_addr(target: &str) -> String {
+    if target.parse::<SocketAddr>().is_ok() {
+        target.to_string()
+    } else {
+        format!("{}:{}", target, DEFAULT_ARTNET_PORT)
     }
+}
 
-    // TODO use self.socket!!!
-    pub fn start(&self, data: Arc<RwLock<Vec<u8>>>) {
-        match ARTNET_SOCKET.set_broadcast(true) {
-            Ok(_) => debug!("Activated sending to broadcast"),
-            Err(e) => debug!("Could not activate sending to broadcast: {e}"),
+fn sleep_interruptible(dur: Duration, shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
+    let deadline = Instant::now() + dur;
+    loop {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return false;
         }
-        match ARTNET_SOCKET.set_nonblocking(true) {
-            Ok(_) => debug!("Activated non-blocking mode"),
-            Err(e) => debug!("Could not activate non-blocking mode: {e}"),
-        };
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep((deadline - now).min(SHUTDOWN_POLL_SLICE));
+    }
+}
 
-        let addr = format!("{}:{}", self.send_addr, ARTNET_PORT);
-        let universe = self.universe;
-        thread::spawn(move || {
-            let mut count = 0;
-
-            loop {
-                count += 1;
-
-                let Ok(port_address) = artnet_protocol::PortAddress::try_from(universe) else {
-                    warn!("Could not convert universe {} to port address", universe);
-                    continue;
-                };
-                {
-                    let readable_data = data.read().unwrap(); // Acquire a read lock
-                    let output = artnet_protocol::Output {
-                        data: artnet_protocol::PaddedData::from(readable_data.to_vec()),
-                        port_address,
-                        ..Default::default()
-                    };
-
-                    let Ok(data) = artnet_protocol::ArtCommand::Output(output).write_to_buffer()
-                    else {
-                        warn!(
-                            "Could not create artnet output command for universe {}",
-                            universe
-                        );
-                        continue;
-                    };
-
-                    match ARTNET_SOCKET.send_to(&data, &addr) {
-                        Err(err) if count == 10 => {
-                            warn!("Could not send data after {count} tries, giving up - {err:?}");
-                            break;
-                        }
-                        Err(err) => {
-                            warn!("Could not send data on try {count} - {err:?}");
-                            thread::sleep(Duration::from_nanos(1));
-                        }
-                        Ok(count) if count == 100 => {
-                            debug!("Sent to {addr}: {:?}", &data);
-                            // break;
-                        }
-                        _ => {}
-                    };
-                    // Lock is automatically released when readable_data goes out of scope
-                }
-                thread::sleep(Duration::from_millis(24)); //24ms approx= 40Hz
+pub fn spawn_artnet_output(
+    cfg: ArtNetConfig,
+    dmx: SharedDmx,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    state: Arc<OutputRuntimeState>,
+) -> Option<thread::JoinHandle<()>> {
+    let mut valid_routes = Vec::with_capacity(cfg.routes.len());
+    for route in &cfg.routes {
+        if route.universe == 0 {
+            warn!(
+                "Art-Net output '{}': skipping invalid universe 0 (universes are 1-based)",
+                cfg.id
+            );
+            continue;
+        }
+        match PortAddress::try_from(route.port_address) {
+            Ok(port_address) => valid_routes.push(ResolvedRoute {
+                universe: route.universe,
+                port_address,
+            }),
+            Err(_) => {
+                warn!(
+                    "Art-Net output '{}': skipping invalid port_address {} for universe {}",
+                    cfg.id, route.port_address, route.universe
+                );
             }
-        });
-    }
-}
-
-/*
-pub fn art_send() {
-    let mut data = vec![0u8; 512];
-    let addr ="2.0.0.1:6454";
-    let universe = 0;
-
-    thread::spawn(move || {
-        let mut count = 0;
-        match ARTNET_SOCKET.set_broadcast(true) {
-            Ok(_) => debug!("Activated sending to broadcast"),
-            Err(e) => debug!("Could not activate sending to broadcast: {e}"),
         }
-        match ARTNET_SOCKET.set_nonblocking(true) {
-            Ok(_) => debug!("Activated non-blocking mode"),
-            Err(e) => debug!("Could not activate non-blocking mode: {e}"),
-        };
+    }
+
+    let bind_addr = format!("{}:{}", cfg.bind, cfg.port);
+    let socket = match UdpSocket::bind(&bind_addr) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("Failed to bind Art-Net socket on '{}': {}", bind_addr, e);
+            error!("Art-Net output '{}': {}", cfg.id, msg);
+            state.set_error(msg);
+            state.set_active(false);
+            return None;
+        }
+    };
+
+    if let Err(e) = socket.set_broadcast(true) {
+        debug!("Art-Net output '{}': could not enable broadcast: {}", cfg.id, e);
+    }
+    if let Err(e) = socket.set_nonblocking(true) {
+        debug!("Art-Net output '{}': could not enable non-blocking mode: {}", cfg.id, e);
+    }
+
+    let target_addr = resolve_target_addr(&cfg.target);
+    let fps = cfg.fps.clamp(1, 44);
+    let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
+    let id = cfg.id.clone();
+
+    state.set_active(true);
+    state.clear_error();
+    info!(
+        "Started Art-Net output '{}' ({} -> {}, {} fps, {} routes)",
+        id,
+        socket
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| bind_addr.clone()),
+        target_addr,
+        fps,
+        valid_routes.len()
+    );
+
+    Some(thread::spawn(move || {
+        let mut snapshots = vec![[0u8; 512]; valid_routes.len()];
+        let mut sequences = vec![1u8; valid_routes.len()];
+        let mut consecutive_errors: u64 = 0;
+        let mut last_warn_at: Option<Instant> = None;
 
         loop {
-            for x in 0..COLS {
-                for y in 0..ROWS {
-                    let v = if let Some(p) = PARAMS.get(&format!("PB{}", 1+x%8)) {
-                        p.load_u8()
-                    } else {
-                        0u8
-                    };
-                    data[(y * COLS + x) * 3] = v;
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                break;
+            }
+
+            // Snapshot routed universes and release the lock before encoding, sending, logging, or sleeping.
+            {
+                let readable = dmx.read().unwrap();
+                for (idx, route) in valid_routes.iter().enumerate() {
+                    let u_idx = (route.universe - 1) as usize;
+                    snapshots[idx] = readable.get(u_idx).copied().unwrap_or([0u8; 512]);
                 }
             }
-            // data[96 + count % 16] = data[96 + count % 16].wrapping_add((count * 16) as u8);
-            count += 1;
 
+            for (idx, route) in valid_routes.iter().enumerate() {
+                let output = Output {
+                    sequence: sequences[idx],
+                    port_address: route.port_address,
+                    data: PaddedData::from(snapshots[idx].to_vec()),
+                    ..Default::default()
+                };
+                sequences[idx] = if sequences[idx] == 255 {
+                    1
+                } else {
+                    sequences[idx] + 1
+                };
 
-            let Ok(port_address) = artnet_protocol::PortAddress::try_from(universe) else {
-                warn!("Could not convert universe {universe} to port address");
-                continue;
-            };
+                let pkt = match ArtCommand::Output(output).write_to_buffer() {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        warn!(
+                            "Art-Net output '{}': failed to encode universe {}: {:?}",
+                            id, route.universe, e
+                        );
+                        continue;
+                    }
+                };
 
-            let output = artnet_protocol::Output {
-                data: artnet_protocol::PaddedData::from(data.to_vec()),
-                port_address,
-                ..Default::default()
-            };
-
-            let Ok(data) = artnet_protocol::ArtCommand::Output(output).write_to_buffer() else {
-                warn!("Could not create artnet output command for universe {universe}");
-                continue;
-            };
-
-            match ARTNET_SOCKET.send_to(&data, addr) {
-                Err(err) if count == 10 => {
-                    warn!("Could not send data after {count} tries, giving up - {err:?}");
-                    break;
+                match socket.send_to(&pkt, &target_addr) {
+                    Ok(_) => {
+                        if consecutive_errors > 0 {
+                            info!(
+                                "Art-Net output '{}': recovered after {} consecutive send error(s)",
+                                id, consecutive_errors
+                            );
+                            consecutive_errors = 0;
+                            last_warn_at = None;
+                            state.clear_error();
+                        }
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        let should_log = last_warn_at
+                            .map(|t| t.elapsed() >= ERROR_LOG_INTERVAL)
+                            .unwrap_or(true);
+                        if should_log {
+                            let msg = format!(
+                                "Send error to '{}' (consecutive: {}): {}",
+                                target_addr, consecutive_errors, err
+                            );
+                            warn!("Art-Net output '{}': {}", id, msg);
+                            state.set_error(msg);
+                            last_warn_at = Some(Instant::now());
+                        }
+                    }
                 }
-                Err(err) => {
-                    warn!("Could not send data on try {count} - {err:?}");
-                    thread::sleep(Duration::from_nanos(1));
-                }
-                Ok(count) => {
-                    trace!("Sent {count} bytes to {addr}");
-                    // break;
-                }
-            };
-            thread::sleep(Duration::from_millis(24));
+            }
+
+            if !sleep_interruptible(frame_interval, &shutdown) {
+                break;
+            }
         }
-    });
-}
 
-*/
+        state.set_active(false);
+        info!("Stopped Art-Net output '{}'", id);
+    }))
+}

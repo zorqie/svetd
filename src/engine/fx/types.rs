@@ -95,6 +95,53 @@ impl Default for PhaseSpread {
     }
 }
 
+/// Shared periodic scheduling, phase spread, layout, and looping parameters
+/// embedded in `Wave`, `Random`, and (in B078) `PresetChase`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodicParams {
+    pub time: EffectDuration,
+    #[serde(default = "default_wave_width_ref")]
+    pub width: ParamRef,
+    #[serde(default)]
+    pub phase: PhaseSpread,
+    #[serde(default = "default_one_usize")]
+    pub split: usize,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default = "default_one_usize")]
+    pub group_by: usize,
+    #[serde(default)]
+    pub direction: WaveDirection,
+    #[serde(default)]
+    pub offset: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<u32>,
+}
+
+fn default_wave_width_ref() -> ParamRef {
+    ParamRef::Literal(100.0)
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
+impl Default for PeriodicParams {
+    fn default() -> Self {
+        Self {
+            time: EffectDuration::beats(1.0),
+            width: ParamRef::Literal(100.0),
+            phase: PhaseSpread::Percent(100.0),
+            split: 1,
+            mirror: false,
+            group_by: 1,
+            direction: WaveDirection::Forward,
+            offset: 0.0,
+            loops: None,
+        }
+    }
+}
+
 /// Time progression direction of a `Wave`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -197,47 +244,35 @@ impl Easing {
             Easing::Step => 1.0,
         }
     }
-}
 
-/// Deterministic xorshift64-based random state for Random/Random0 effects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RandomState {
-    pub prev_val: f32,
-    pub next_val: f32,
-    pub last_period: i64,
-    pub rng_state: u64,
-}
-
-impl RandomState {
-    pub fn new(start_val: f32, min_val: f32, max_val: f32) -> Self {
-        let mut rng_state = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        if rng_state == 0 {
-            rng_state = 1;
-        }
-        rng_state ^= rng_state << 13;
-        rng_state ^= rng_state >> 7;
-        rng_state ^= rng_state << 17;
-        let frac = (rng_state as u32 as f32) / (std::u32::MAX as f32);
-        let next_val = min_val + frac * (max_val - min_val);
-
-        Self {
-            prev_val: start_val,
-            next_val,
-            last_period: 0,
-            rng_state,
+    /// Map a periodic progress `[0..=1]` to an eased progress `[0..=1]`.
+    /// For `Step`, snaps at `0.5` so `rnd` and `rnd0` behave identically when `width = 100%`.
+    pub fn apply_periodic(&self, progress: f32) -> f32 {
+        let p = progress.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => p,
+            Easing::Sine => (1.0 - (std::f32::consts::PI * p).cos()) * 0.5,
+            Easing::Step => {
+                if p < 0.5 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
         }
     }
+}
 
-    pub fn gen_next(&mut self, min_val: f32, max_val: f32) {
-        self.rng_state ^= self.rng_state << 13;
-        self.rng_state ^= self.rng_state >> 7;
-        self.rng_state ^= self.rng_state << 17;
-        let frac = (self.rng_state as u32 as f32) / (std::u32::MAX as f32);
-        self.next_val = min_val + frac * (max_val - min_val);
-    }
+/// Pure deterministic SplitMix64 hash returning a sample in `[0.0, 1.0]`.
+pub fn hash_rand(seed: u64, slot: usize, period_idx: i64) -> f32 {
+    let mut x = seed
+        ^ (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (period_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32) / ((1u32 << 24) as f32 - 1.0)
 }
 
 /// A value reference — either a literal or a reference to another parameter.
@@ -447,8 +482,6 @@ pub struct EffectSpec {
     /// Referenced via ParamRef::SubEffect(idx) in the root effect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_effects: Vec<SubEffectSpec>,
-    #[serde(default = "default_width")]
-    pub width: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ease_param: Option<String>,
 }
@@ -456,8 +489,9 @@ pub struct EffectSpec {
 impl EffectSpec {
     pub fn default_ease_param(&self) -> Option<&'static str> {
         match &self.effect {
-            super::instance::EffectFn::Wave { .. } => Some("height"),
-            super::instance::EffectFn::Random { .. } => Some("max"),
+            super::instance::EffectFn::Wave { .. }
+            | super::instance::EffectFn::Random { .. } => Some("height"),
+            super::instance::EffectFn::PresetChase { .. } => Some("mix"),
             _ => None,
         }
     }
@@ -472,7 +506,6 @@ impl EffectSpec {
         format_effect_fn(
             &self.effect,
             self.op,
-            self.width,
             self.ease_param.as_deref(),
             &self.sub_effects,
         )
@@ -488,56 +521,20 @@ pub(crate) fn format_f32(val: f32) -> String {
     }
 }
 
-fn format_fx_duration(d: &EffectDuration, subs: &[SubEffectSpec]) -> (String, bool) {
+fn format_fx_duration(d: &EffectDuration, subs: &[SubEffectSpec]) -> String {
     match d {
-        EffectDuration::Seconds(ParamRef::Literal(v)) => (format!("{}s", format_f32(*v)), false),
-        EffectDuration::Beats(ParamRef::Literal(v)) => (format!("{}b", format_f32(*v)), false),
+        EffectDuration::Seconds(ParamRef::Literal(v)) => format!("{}s", format_f32(*v)),
+        EffectDuration::Beats(ParamRef::Literal(v)) => format!("{}b", format_f32(*v)),
         EffectDuration::Seconds(ParamRef::SubEffect(idx))
         | EffectDuration::Beats(ParamRef::SubEffect(idx)) => {
             if let Some(sub) = subs.get(*idx) {
-                (
-                    format_effect_fn(&sub.effect, sub.op, 100.0, None, subs),
-                    true,
-                )
+                format_effect_fn(&sub.effect, sub.op, None, subs)
             } else {
-                ("0s".to_string(), false)
+                "0s".to_string()
             }
         }
         EffectDuration::Seconds(ParamRef::Param(id))
-        | EffectDuration::Beats(ParamRef::Param(id)) => (format!("p{}", id.0), false),
-    }
-}
-
-fn format_param_ref(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
-    match p {
-        ParamRef::Literal(v) => format_f32(*v),
-        ParamRef::SubEffect(idx) => {
-            if let Some(sub) = subs.get(*idx) {
-                if let SubEffectSpec {
-                    effect:
-                        super::instance::EffectFn::Ease {
-                            from_val: Some(f),
-                            to_val,
-                            duration,
-                            easing: Easing::Linear,
-                        },
-                    op: MathOp::Replace,
-                } = sub
-                {
-                    if f.abs() < 1e-5 {
-                        return format!(
-                            "{}/{}",
-                            format_f32(*to_val),
-                            format_fx_duration(duration, subs).0
-                        );
-                    }
-                }
-                format_effect_fn(&sub.effect, sub.op, 100.0, None, subs)
-            } else {
-                "0".to_string()
-            }
-        }
-        ParamRef::Param(id) => format!("p{}", id.0),
+        | EffectDuration::Beats(ParamRef::Param(id)) => format!("p{}", id.0),
     }
 }
 
@@ -561,11 +558,11 @@ fn format_param_ref_pct(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
                         return format!(
                             "{}%/{}",
                             format_f32(*to_val),
-                            format_fx_duration(duration, subs).0
+                            format_fx_duration(duration, subs)
                         );
                     }
                 }
-                format_effect_fn(&sub.effect, sub.op, 100.0, None, subs)
+                format_effect_fn(&sub.effect, sub.op, None, subs)
             } else {
                 "0%".to_string()
             }
@@ -574,155 +571,188 @@ fn format_param_ref_pct(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
     }
 }
 
+fn format_chase_preset_arg(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let is_keyword = matches!(
+        lower.as_str(),
+        "linear"
+            | "sine"
+            | "step"
+            | "mirror"
+            | "once"
+            | "loop"
+            | "forward"
+            | "backward"
+            | "bounce"
+            | "random"
+            | "alternate"
+            | "abs"
+            | "absolute"
+            | "replace"
+            | "add"
+            | "sub"
+            | "subtract"
+            | "mul"
+            | "multiply"
+    );
+    let needs_quote = name.is_empty()
+        || is_keyword
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("fx("))
+        || name.chars().any(|c| {
+            c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '/' | '\\' | '\'' | '"')
+        });
+    if needs_quote {
+        let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
+        format!("'{}'", escaped)
+    } else {
+        name.to_string()
+    }
+}
+
+fn append_periodic_args(
+    args: &mut Vec<String>,
+    periodic: &PeriodicParams,
+    op: MathOp,
+    default_op: MathOp,
+    subs: &[SubEffectSpec],
+) {
+    let t_str = format_fx_duration(&periodic.time, subs);
+    args.push(format!("t={}", t_str));
+    if !matches!(&periodic.width, ParamRef::Literal(w) if (*w - 100.0).abs() < 1e-5) {
+        args.push(format!("w={}", format_param_ref_pct(&periodic.width, subs)));
+    }
+    match &periodic.phase {
+        PhaseSpread::Percent(p) if (*p - 100.0).abs() < 1e-5 => {}
+        PhaseSpread::Percent(p) => args.push(format!("ph={}%", format_f32(*p))),
+        PhaseSpread::Random => args.push("ph=random".to_string()),
+    }
+    if op != default_op {
+        match op {
+            MathOp::Add => args.push("op=add".to_string()),
+            MathOp::Replace => args.push("op=abs".to_string()),
+            MathOp::Subtract => args.push("op=sub".to_string()),
+            MathOp::Multiply => args.push("op=mul".to_string()),
+        }
+    }
+    if periodic.split > 1 {
+        args.push(format!("into={}", periodic.split));
+    }
+    if periodic.mirror && periodic.split >= 2 {
+        args.push("mirror".to_string());
+    }
+    if periodic.group_by > 1 {
+        args.push(format!("by={}", periodic.group_by));
+    }
+    if periodic.direction != WaveDirection::Forward {
+        args.push(periodic.direction.cli_name().to_string());
+    }
+    if periodic.offset.abs() >= 1e-5 {
+        args.push(format!("offset={}b", format_f32(periodic.offset)));
+    }
+    match periodic.loops {
+        None => {}
+        Some(1) => args.push("once".to_string()),
+        Some(n) => args.push(format!("loop={}", n)),
+    }
+}
+
 fn format_effect_fn(
     effect: &super::instance::EffectFn,
     op: MathOp,
-    width: f32,
     ease_param: Option<&str>,
     subs: &[SubEffectSpec],
 ) -> String {
     use super::instance::EffectFn;
 
-    let (name, min, max, duration, easing, beat_offset) = match effect {
-        EffectFn::Random {
-            min,
-            max,
-            duration,
-            easing,
-            zero_return,
-            beat_offset,
-        } => (
-            if *zero_return { "rnd0" } else { "rnd" },
-            min,
-            max,
-            duration,
-            *easing,
-            *beat_offset,
-        ),
-        EffectFn::Static { value } => return format_f32(*value),
+    match effect {
+        EffectFn::Static { value } => format_f32(*value),
         EffectFn::Ease {
             from_val,
             to_val,
             duration,
             ..
         } => {
-            return format!(
+            format!(
                 "fx(ease,{},{},{})",
                 from_val
                     .map(format_f32)
                     .unwrap_or_else(|| "current".to_string()),
                 format_f32(*to_val),
-                format_fx_duration(duration, subs).0
-            );
+                format_fx_duration(duration, subs)
+            )
         }
         EffectFn::Wave {
             shape,
             height,
-            time,
-            width,
-            phase,
-            split,
-            mirror,
-            group_by,
-            direction,
-            offset,
-            loops,
+            periodic,
         } => {
             let mut args = Vec::with_capacity(12);
             args.push(shape.cli_name().to_string());
             args.push(format!("h={}", format_param_ref_pct(height, subs)));
-            let (t_str, _) = format_fx_duration(time, subs);
-            args.push(format!("t={}", t_str));
-            if !matches!(width, ParamRef::Literal(w) if (*w - 100.0).abs() < 1e-5) {
-                args.push(format!("w={}", format_param_ref_pct(width, subs)));
+            append_periodic_args(&mut args, periodic, op, MathOp::Add, subs);
+            if let Some(ep) = ease_param {
+                if ep != "height" {
+                    args.push(format!("ease_param={}", ep));
+                }
             }
-            match phase {
-                PhaseSpread::Percent(p) if (*p - 100.0).abs() < 1e-5 => {}
-                PhaseSpread::Percent(p) => args.push(format!("ph={}%", format_f32(*p))),
-                PhaseSpread::Random => args.push("ph=random".to_string()),
-            }
-            match op {
-                MathOp::Add => {}
-                MathOp::Replace => args.push("op=abs".to_string()),
-                MathOp::Subtract => args.push("op=sub".to_string()),
-                MathOp::Multiply => args.push("op=mul".to_string()),
-            }
-            if *split > 1 {
-                args.push(format!("into={}", split));
-            }
-            if *mirror && *split >= 2 {
-                args.push("mirror".to_string());
-            }
-            if *group_by > 1 {
-                args.push(format!("by={}", group_by));
-            }
-            if *direction != WaveDirection::Forward {
-                args.push(direction.cli_name().to_string());
-            }
-            if offset.abs() >= 1e-5 {
-                args.push(format!("offset={}b", format_f32(*offset)));
-            }
-            match loops {
-                None => {}
-                Some(1) => args.push("once".to_string()),
-                Some(n) => args.push(format!("loop={}", n)),
+            format!("fx({})", args.join(","))
+        }
+        EffectFn::Random {
+            height,
+            easing,
+            zero_return,
+            periodic,
+        } => {
+            let mut args = Vec::with_capacity(12);
+            args.push(if *zero_return { "rnd0" } else { "rnd" }.to_string());
+            args.push(format!("h={}", format_param_ref_pct(height, subs)));
+            append_periodic_args(&mut args, periodic, op, MathOp::Add, subs);
+            match easing {
+                Easing::Linear => {}
+                Easing::Sine => args.push("sine".to_string()),
+                Easing::Step => args.push("step".to_string()),
             }
             if let Some(ep) = ease_param {
                 if ep != "height" {
                     args.push(format!("ease_param={}", ep));
                 }
             }
-            return format!("fx({})", args.join(","));
+            format!("fx({})", args.join(","))
         }
-        EffectFn::Follow { .. } => return "fx(follow)".to_string(),
-    };
-
-    let mut args = Vec::with_capacity(8);
-    args.push(name.to_string());
-    args.push(format_param_ref(min, subs));
-    args.push(format_param_ref(max, subs));
-
-    let (dur_str, is_sub) = format_fx_duration(duration, subs);
-    if is_sub {
-        args.push(format!("duration={}", dur_str));
-    } else {
-        args.push(dur_str);
+        EffectFn::PresetChase {
+            presets,
+            mix,
+            easing,
+            periodic,
+        } => {
+            let mut args = Vec::with_capacity(12 + presets.len());
+            args.push("chase".to_string());
+            for p in presets {
+                args.push(format_chase_preset_arg(p));
+            }
+            if !matches!(mix, ParamRef::Literal(m) if (*m - 100.0).abs() < 1e-5) {
+                args.push(format!("mix={}", format_param_ref_pct(mix, subs)));
+            }
+            append_periodic_args(&mut args, periodic, op, MathOp::Replace, subs);
+            match easing {
+                Easing::Linear => {}
+                Easing::Sine => args.push("sine".to_string()),
+                Easing::Step => args.push("step".to_string()),
+            }
+            if let Some(ep) = ease_param {
+                if ep != "mix" {
+                    args.push(format!("ease_param={}", ep));
+                }
+            }
+            format!("fx({})", args.join(","))
+        }
+        EffectFn::Follow { .. } => "fx(follow)".to_string(),
     }
-
-    match easing {
-        Easing::Linear => {}
-        Easing::Sine => args.push("sine".to_string()),
-        Easing::Step => args.push("step".to_string()),
-    }
-
-    match op {
-        MathOp::Replace => {}
-        MathOp::Add => args.push("add".to_string()),
-        MathOp::Subtract => args.push("sub".to_string()),
-        MathOp::Multiply => args.push("mul".to_string()),
-    }
-
-    if (width - 100.0).abs() >= 1e-5 {
-        args.push(format!("width={}", format_f32(width)));
-    }
-
-    if beat_offset.abs() >= 1e-5 {
-        args.push(format!("offset={}b", format_f32(beat_offset)));
-    }
-
-    if let Some(ep) = ease_param {
-        args.push(format!("ease_param={}", ep));
-    }
-
-    format!("fx({})", args.join(","))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubEffectSpec {
     pub effect: super::instance::EffectFn,
     pub op: MathOp,
-}
-
-fn default_width() -> f32 {
-    100.0
 }

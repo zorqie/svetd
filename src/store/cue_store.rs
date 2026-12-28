@@ -96,6 +96,7 @@ impl Cue {
             state.effect_store = context.effect_store.clone();
             state.default_time_unit = context.default_time_unit;
             state.fixture_cells = context.fixture_cells.clone();
+            state.universe_count = context.universe_count;
             for raw in &self.commands {
                 let mut dummy_resolver = |p: &str, n: &str| {
                     if p == "g" && n.eq_ignore_ascii_case("all") {

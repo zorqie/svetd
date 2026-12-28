@@ -3,40 +3,108 @@ use serde::{Deserialize, Serialize, Serializer, Deserializer, de};
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelList(pub Vec<u16>);
 
+pub(crate) fn flat_to_universe_channel(ch: u16) -> (u16, u16) {
+    let zero = ch.saturating_sub(1);
+    (zero / 512 + 1, zero % 512 + 1)
+}
+
+/// Parse a single channel endpoint (`371`, `1u371`, `3u217`, or RHS `16` inheriting `default_universe`).
+/// Returns `(flat_1_based_channel, explicit_or_inherited_universe)`.
+pub(crate) fn parse_channel_endpoint(
+    s: &str,
+    default_universe: Option<u16>,
+    max_universes: Option<u16>,
+) -> Result<(u16, Option<u16>), String> {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(format!("Invalid channel: {}", s));
+    }
+    if let Some((u_str, ch_str)) = lower.split_once('u') {
+        if ch_str.contains('u') {
+            return Err(format!("Invalid channel: {}", s));
+        }
+        let u = u_str
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid channel: {}", s))?;
+        let ch = ch_str
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid channel: {}", s))?;
+        if u == 0 || ch == 0 || ch > 512 {
+            return Err(format!("Invalid channel: {}", s));
+        }
+        if let Some(max_u) = max_universes {
+            if u > max_u as u32 {
+                return Err(format!("Invalid channel: {}", s));
+            }
+        }
+        let flat = (u - 1) * 512 + ch;
+        let flat_u16 = u16::try_from(flat).map_err(|_| format!("Invalid channel: {}", s))?;
+        Ok((flat_u16, Some(u as u16)))
+    } else {
+        let n = lower
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid channel: {}", s))?;
+        if let Some(u) = default_universe {
+            if n == 0 || n > 512 {
+                return Err(format!("Invalid channel: {}", s));
+            }
+            let flat = (u as u32 - 1) * 512 + n;
+            let flat_u16 = u16::try_from(flat).map_err(|_| format!("Invalid channel: {}", s))?;
+            Ok((flat_u16, Some(u)))
+        } else {
+            let max_flat = max_universes
+                .map(|u| (u as u32) * 512)
+                .unwrap_or(u16::MAX as u32);
+            if n == 0 || n > max_flat {
+                return Err(format!("Invalid channel: {}", s));
+            }
+            let flat_u16 = u16::try_from(n).map_err(|_| format!("Invalid channel: {}", s))?;
+            Ok((flat_u16, None))
+        }
+    }
+}
+
+fn format_channel_run(start: u16, end: u16) -> String {
+    let (u, ch_start) = flat_to_universe_channel(start);
+    let (_, ch_end) = flat_to_universe_channel(end);
+    if u == 1 {
+        if start == end {
+            format!("{}", ch_start)
+        } else {
+            format!("{}..{}", ch_start, ch_end)
+        }
+    } else if start == end {
+        format!("{}u{}", u, ch_start)
+    } else {
+        format!("{}u{}..{}", u, ch_start, ch_end)
+    }
+}
+
 impl ChannelList {
     pub fn format_cli(&self) -> String {
-        let mut result = String::new();
         if self.0.is_empty() {
-            return result;
+            return String::new();
         }
 
         let mut sorted = self.0.clone();
         sorted.sort_unstable();
+        sorted.dedup();
 
+        let mut parts = Vec::new();
         let mut start = sorted[0];
         let mut end = start;
 
         for &ch in sorted.iter().skip(1) {
-            if ch == end + 1 {
+            if ch == end + 1 && flat_to_universe_channel(ch).0 == flat_to_universe_channel(end).0 {
                 end = ch;
             } else {
-                if start == end {
-                    result.push_str(&format!("{},", start));
-                } else {
-                    result.push_str(&format!("{}..{},", start, end));
-                }
+                parts.push(format_channel_run(start, end));
                 start = ch;
                 end = ch;
             }
         }
-
-        if start == end {
-            result.push_str(&format!("{}", start));
-        } else {
-            result.push_str(&format!("{}..{}", start, end));
-        }
-
-        result
+        parts.push(format_channel_run(start, end));
+        parts.join(",")
     }
 }
 
@@ -65,8 +133,13 @@ impl<'de> Deserialize<'de> for ChannelList {
             if part.contains("..") {
                 let range: Vec<&str> = part.split("..").collect();
                 if range.len() == 2 {
-                    let start = range[0].parse::<u16>().map_err(de::Error::custom)?;
-                    let end = range[1].parse::<u16>().map_err(de::Error::custom)?;
+                    let (start, lhs_u) = parse_channel_endpoint(range[0], None, None)
+                        .map_err(de::Error::custom)?;
+                    let (end, _) = parse_channel_endpoint(range[1], lhs_u, None)
+                        .map_err(de::Error::custom)?;
+                    if start > end {
+                        return Err(de::Error::custom("Invalid range format"));
+                    }
                     for ch in start..=end {
                         channels.push(ch);
                     }
@@ -74,11 +147,12 @@ impl<'de> Deserialize<'de> for ChannelList {
                     return Err(de::Error::custom("Invalid range format"));
                 }
             } else {
-                let ch = part.parse::<u16>().map_err(de::Error::custom)?;
+                let (ch, _) = parse_channel_endpoint(part, None, None)
+                    .map_err(de::Error::custom)?;
                 channels.push(ch);
             }
         }
-        
+
         channels.sort_unstable();
         channels.dedup();
 
@@ -286,12 +360,58 @@ fn format_fixture_list(fxs: &[String]) -> String {
     parts.join(",")
 }
 
+fn parse_compactable_group_id(sel: &GroupSelector) -> Option<u16> {
+    if sel.step.is_some() || sel.offset != 0 || !sel.exclude.is_empty() {
+        return None;
+    }
+    if sel.id.is_empty() || !sel.id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if sel.id.len() > 1 && sel.id.starts_with('0') {
+        return None;
+    }
+    sel.id.parse::<u16>().ok().filter(|&n| n > 0)
+}
+
+fn format_group_list(gs: &[GroupSelector]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < gs.len() {
+        if let Some(start) = parse_compactable_group_id(&gs[i]) {
+            let mut end = start;
+            let mut j = i + 1;
+            while j < gs.len() {
+                if let Some(next) = parse_compactable_group_id(&gs[j]) {
+                    if next == end + 1 {
+                        end = next;
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if j - i >= 3 {
+                parts.push(format!("g{}..{}", start, end));
+            } else {
+                for sel in &gs[i..j] {
+                    parts.push(sel.format_cli());
+                }
+            }
+            i = j;
+        } else {
+            parts.push(gs[i].format_cli());
+            i += 1;
+        }
+    }
+    parts.join(",")
+}
+
 impl Target {
     pub fn format_cli(&self) -> String {
         match self {
             Target::Channels(chs) => chs.format_cli(),
             Target::Fixtures(fxs) => format_fixture_list(fxs),
-            Target::Groups(gs) => gs.iter().map(GroupSelector::format_cli).collect::<Vec<_>>().join(","),
+            Target::Groups(gs) => format_group_list(gs),
             Target::Parameters(ps) => ps.join(","),
             Target::Mixed(items) => items
                 .iter()
@@ -517,5 +637,42 @@ mod tests {
             vec!["Red".into()],
         );
         assert_eq!(with_red.format_cli(), "f1.P1..16.Red");
+    }
+
+    #[test]
+    fn test_b084_channel_list_format_and_serde_roundtrip() {
+        assert_eq!(ChannelList(vec![1]).format_cli(), "1");
+        assert_eq!(ChannelList((1..=16).collect()).format_cli(), "1..16");
+        assert_eq!(ChannelList(vec![1, 10, 19]).format_cli(), "1,10,19");
+        assert_eq!(ChannelList(vec![371]).format_cli(), "371");
+
+        // Universe 2-4 formatting
+        assert_eq!(ChannelList(vec![1241]).format_cli(), "3u217");
+        assert_eq!(ChannelList((513..=528).collect()).format_cli(), "2u1..16");
+        assert_eq!(ChannelList(vec![2048]).format_cli(), "4u512");
+
+        // Cross-universe boundary split
+        assert_eq!(ChannelList((510..=514).collect()).format_cli(), "510..512,2u1..2");
+
+        // Serde round-trip with shorthand & cross-universe tokens
+        let deserialized: ChannelList =
+            serde_json::from_str(r#""510..512,2u1..2,3u217,3u1..16""#).unwrap();
+        let mut expected: Vec<u16> = (510..=514).collect();
+        expected.extend(1025..=1040);
+        expected.push(1241);
+        assert_eq!(deserialized, ChannelList(expected));
+        assert_eq!(
+            serde_json::to_string(&deserialized).unwrap(),
+            r#""510..512,2u1..2,3u1..16,3u217""#
+        );
+
+        let cross: ChannelList = serde_json::from_str(r#""1u500..2u10""#).unwrap();
+        assert_eq!(cross, ChannelList((500..=522).collect()));
+        assert_eq!(cross.format_cli(), "500..512,2u1..10");
+
+        // Invalid range rejected
+        assert!(serde_json::from_str::<ChannelList>(r#""3u10..5""#).is_err());
+        assert!(serde_json::from_str::<ChannelList>(r#""0u1""#).is_err());
+        assert!(serde_json::from_str::<ChannelList>(r#""2u513""#).is_err());
     }
 }

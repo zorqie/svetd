@@ -487,6 +487,86 @@ fn resolve_group_id_arg(
     }
 }
 
+fn expand_group_range(
+    id_str: &str,
+    step_opt: Option<&str>,
+    head: &str,
+    strict_groups: Option<&Arc<RwLock<GroupStore>>>,
+) -> Result<Vec<String>, String> {
+    let range: Vec<&str> = id_str.split("..").collect();
+    if range.len() != 2 {
+        return Err(format!("Invalid group range: {}", head));
+    }
+    let start = range[0]
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid group range: {}", head))?;
+    let end = range[1]
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid group range: {}", head))?;
+    if start == 0 || start > end {
+        return Err(format!("Invalid group range: {}", head));
+    }
+    let (step, offset) = match step_opt {
+        Some(step_expr) => parse_step_and_offset(step_expr)?,
+        None => (1, 0),
+    };
+    let selected: Vec<u16> = (start..=end).skip(offset).step_by(step).collect();
+    if selected.is_empty() {
+        return Err(format!("Empty group range: {}", head));
+    }
+    if let Some(gs_arc) = strict_groups {
+        let store = gs_arc
+            .read()
+            .map_err(|_| "Group store lock poisoned".to_string())?;
+        let mut out = Vec::new();
+        for i in selected {
+            let candidate = i.to_string();
+            if store.groups.contains_key(&candidate) {
+                out.push(candidate);
+            }
+        }
+        if out.is_empty() {
+            return Err(format!("No groups in range: {}", head));
+        }
+        Ok(out)
+    } else {
+        Ok(selected.into_iter().map(|i| i.to_string()).collect())
+    }
+}
+
+fn push_channels(targets: &mut Vec<Target>, chs: Vec<u16>) {
+    if chs.is_empty() {
+        return;
+    }
+    if let Some(Target::Channels(ChannelList(existing))) = targets.last_mut() {
+        existing.extend(chs);
+    } else {
+        targets.push(Target::Channels(ChannelList(chs)));
+    }
+}
+
+fn push_fixtures(targets: &mut Vec<Target>, fxs: Vec<String>) {
+    if fxs.is_empty() {
+        return;
+    }
+    if let Some(Target::Fixtures(existing)) = targets.last_mut() {
+        existing.extend(fxs);
+    } else {
+        targets.push(Target::Fixtures(fxs));
+    }
+}
+
+fn push_groups(targets: &mut Vec<Target>, gs: Vec<GroupSelector>) {
+    if gs.is_empty() {
+        return;
+    }
+    if let Some(Target::Groups(existing)) = targets.last_mut() {
+        existing.extend(gs);
+    } else {
+        targets.push(Target::Groups(gs));
+    }
+}
+
 pub(super) fn parse_target(
     target_str: &str,
     resolver: &mut dyn FnMut(&str, &str) -> String,
@@ -494,11 +574,10 @@ pub(super) fn parse_target(
     fixture_cells: &HashMap<String, FixtureCellMeta>,
     strict_fixtures: Option<&HashMap<String, Arc<Fixture>>>,
     strict_groups: Option<&Arc<RwLock<GroupStore>>>,
+    universe_count: u16,
 ) -> Result<Target, String> {
     let mut param_names = Vec::new();
-    let mut channels = Vec::new();
-    let mut fixtures = Vec::new();
-    let mut groups = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
 
     if target_str.starts_with('.') {
         for p in target_str[1..].split('.') {
@@ -535,89 +614,126 @@ pub(super) fn parse_target(
                     Some((id_part, step_part)) => (id_part, Some(step_part)),
                     None => (raw_arg, None),
                 };
-                let resolved = resolve_group_id_arg(raw_id, base_head, resolver, strict_groups)?;
-                let mut selector = if let Some(step_expr) = step_opt {
-                    let (step, offset) = parse_step_and_offset(step_expr)?;
-                    GroupSelector::with_step(resolved, step, offset)
-                } else {
-                    GroupSelector::simple(resolved)
-                };
-
-                if terms.len() == 1 {
+                let (id_str, quoted) = unquote_sigil_arg(raw_id)?;
+                if !quoted && id_str.contains("..") {
+                    if terms.len() > 1 {
+                        return Err(format!(
+                            "Exclusions '-' are not supported on group ranges: {}",
+                            part
+                        ));
+                    }
+                    let expanded = expand_group_range(id_str, step_opt, base_head, strict_groups)?;
+                    push_groups(
+                        &mut targets,
+                        expanded.into_iter().map(GroupSelector::simple).collect(),
+                    );
                     param_segs.extend_from_slice(&base_segs[1..]);
                 } else {
-                    let mut seen_ex: HashSet<GroupExclusion> = HashSet::new();
-                    for (idx, ex_raw) in terms[1..].iter().enumerate() {
-                        let is_last = idx + 1 == terms.len() - 1;
-                        let ex_raw = ex_raw.trim();
-                        if ex_raw.is_empty() {
-                            return Err(format!("Empty group exclusion in: {}", part));
-                        }
-                        let ex_segs = split_single_dots(ex_raw);
-                        let ex_head = ex_segs[0].trim();
-                        let ex_first = ex_head.chars().next().map(|c| c.to_ascii_lowercase());
-                        match ex_first {
-                            Some('f') => {
-                                let (ex_fixtures, leftover) = parse_fixture_segs(
-                                    &ex_segs,
-                                    ex_raw,
-                                    resolver,
-                                    fixture_cells,
-                                    strict_fixtures,
-                                )?;
-                                if !is_last && !leftover.is_empty() {
-                                    return Err(format!(
-                                        "Parameters must appear at the end of a group expression: {}",
-                                        part
-                                    ));
-                                }
-                                if is_last {
-                                    param_segs.extend(leftover);
-                                }
-                                for fx in ex_fixtures {
-                                    let norm = GroupExclusion::Fixture(fx.to_lowercase());
-                                    if seen_ex.insert(norm) {
-                                        selector.exclude.push(GroupExclusion::Fixture(fx));
+                    let resolved = resolve_group_id_arg(raw_id, base_head, resolver, strict_groups)?;
+                    let mut selector = if let Some(step_expr) = step_opt {
+                        let (step, offset) = parse_step_and_offset(step_expr)?;
+                        GroupSelector::with_step(resolved, step, offset)
+                    } else {
+                        GroupSelector::simple(resolved)
+                    };
+
+                    if terms.len() == 1 {
+                        param_segs.extend_from_slice(&base_segs[1..]);
+                    } else {
+                        let mut seen_ex: HashSet<GroupExclusion> = HashSet::new();
+                        for (idx, ex_raw) in terms[1..].iter().enumerate() {
+                            let is_last = idx + 1 == terms.len() - 1;
+                            let ex_raw = ex_raw.trim();
+                            if ex_raw.is_empty() {
+                                return Err(format!("Empty group exclusion in: {}", part));
+                            }
+                            let ex_segs = split_single_dots(ex_raw);
+                            let ex_head = ex_segs[0].trim();
+                            let ex_first = ex_head.chars().next().map(|c| c.to_ascii_lowercase());
+                            match ex_first {
+                                Some('f') => {
+                                    let (ex_fixtures, leftover) = parse_fixture_segs(
+                                        &ex_segs,
+                                        ex_raw,
+                                        resolver,
+                                        fixture_cells,
+                                        strict_fixtures,
+                                    )?;
+                                    if !is_last && !leftover.is_empty() {
+                                        return Err(format!(
+                                            "Parameters must appear at the end of a group expression: {}",
+                                            part
+                                        ));
+                                    }
+                                    if is_last {
+                                        param_segs.extend(leftover);
+                                    }
+                                    for fx in ex_fixtures {
+                                        let norm = GroupExclusion::Fixture(fx.to_lowercase());
+                                        if seen_ex.insert(norm) {
+                                            selector.exclude.push(GroupExclusion::Fixture(fx));
+                                        }
                                     }
                                 }
-                            }
-                            Some('g') => {
-                                if !is_last && ex_segs.len() > 1 {
+                                Some('g') => {
+                                    if !is_last && ex_segs.len() > 1 {
+                                        return Err(format!(
+                                            "Parameters must appear at the end of a group expression: {}",
+                                            part
+                                        ));
+                                    }
+                                    if is_last {
+                                        param_segs.extend_from_slice(&ex_segs[1..]);
+                                    }
+                                    let raw_g = &ex_head[1..];
+                                    if raw_g.is_empty() {
+                                        return Err(format!("Invalid group exclusion: {}", ex_head));
+                                    }
+                                    if split_once_top_level(raw_g, '*').is_some() {
+                                        return Err(format!(
+                                            "Step '*' is not supported on group exclusions: {}",
+                                            ex_head
+                                        ));
+                                    }
+                                    let (ex_id, ex_quoted) = unquote_sigil_arg(raw_g)?;
+                                    if !ex_quoted && ex_id.contains("..") {
+                                        for gid in expand_group_range(
+                                            ex_id,
+                                            None,
+                                            ex_head,
+                                            strict_groups,
+                                        )? {
+                                            let norm = GroupExclusion::Group(gid.to_lowercase());
+                                            if seen_ex.insert(norm) {
+                                                selector.exclude.push(GroupExclusion::Group(gid));
+                                            }
+                                        }
+                                    } else {
+                                        let resolved_g = resolve_group_id_arg(
+                                            raw_g,
+                                            ex_head,
+                                            resolver,
+                                            strict_groups,
+                                        )?;
+                                        let norm = GroupExclusion::Group(resolved_g.to_lowercase());
+                                        if seen_ex.insert(norm) {
+                                            selector
+                                                .exclude
+                                                .push(GroupExclusion::Group(resolved_g));
+                                        }
+                                    }
+                                }
+                                _ => {
                                     return Err(format!(
-                                        "Parameters must appear at the end of a group expression: {}",
-                                        part
+                                        "Invalid group exclusion (expected f<...> or g<...>): {}",
+                                        ex_raw
                                     ));
                                 }
-                                if is_last {
-                                    param_segs.extend_from_slice(&ex_segs[1..]);
-                                }
-                                let raw_g = &ex_head[1..];
-                                if raw_g.is_empty() {
-                                    return Err(format!("Invalid group exclusion: {}", ex_head));
-                                }
-                                if split_once_top_level(raw_g, '*').is_some() {
-                                    return Err(format!(
-                                        "Step '*' is not supported on group exclusions: {}",
-                                        ex_head
-                                    ));
-                                }
-                                let resolved_g =
-                                    resolve_group_id_arg(raw_g, ex_head, resolver, strict_groups)?;
-                                let norm = GroupExclusion::Group(resolved_g.to_lowercase());
-                                if seen_ex.insert(norm) {
-                                    selector.exclude.push(GroupExclusion::Group(resolved_g));
-                                }
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "Invalid group exclusion (expected f<...> or g<...>): {}",
-                                    ex_raw
-                                ));
                             }
                         }
                     }
+                    push_groups(&mut targets, vec![selector]);
                 }
-                groups.push(selector);
             } else {
                 let segs = split_single_dots(part);
                 let head = segs[0].trim();
@@ -626,11 +742,12 @@ pub(super) fn parse_target(
                 if first_lower == Some('f') {
                     let (parsed_fxs, leftover) =
                         parse_fixture_segs(&segs, part, resolver, fixture_cells, strict_fixtures)?;
-                    fixtures.extend(parsed_fxs);
+                    push_fixtures(&mut targets, parsed_fxs);
                     param_segs.extend(leftover);
                 } else if first_lower.is_some_and(|c| c.is_ascii_digit()) {
                     param_segs.extend_from_slice(&segs[1..]);
                     let lower = head.to_ascii_lowercase();
+                    let max_u = Some(universe_count.max(1));
                     if lower.contains("..") {
                         let (range_part, step_opt) = match lower.split_once('*') {
                             Some((r, s)) => (r, Some(s)),
@@ -644,28 +761,34 @@ pub(super) fn parse_target(
                             Some(step_expr) => parse_step_and_offset(step_expr)?,
                             None => (1, 0),
                         };
-                        let start = range[0]
-                            .parse::<u16>()
-                            .map_err(|_| format!("Invalid channel range: {}", head))?;
-                        let end = range[1]
-                            .parse::<u16>()
-                            .map_err(|_| format!("Invalid channel range: {}", head))?;
-                        if start == 0 || end > 512 || start > end {
+                        let (start, start_u) = crate::engine::target::parse_channel_endpoint(
+                            range[0],
+                            None,
+                            max_u,
+                        )
+                        .map_err(|_| format!("Invalid channel range: {}", head))?;
+                        let (end, _) = crate::engine::target::parse_channel_endpoint(
+                            range[1],
+                            start_u,
+                            max_u,
+                        )
+                        .map_err(|_| format!("Invalid channel range: {}", head))?;
+                        if start > end {
                             return Err(format!("Invalid channel range: {}", head));
                         }
                         let selected: Vec<u16> = (start..=end).skip(offset).step_by(step).collect();
                         if selected.is_empty() {
                             return Err(format!("Empty channel range: {}", head));
                         }
-                        channels.extend(selected);
+                        push_channels(&mut targets, selected);
                     } else {
-                        let ch = lower
-                            .parse::<u16>()
-                            .map_err(|_| format!("Invalid channel: {}", head))?;
-                        if ch == 0 || ch > 512 {
-                            return Err(format!("Invalid channel: {}", head));
-                        }
-                        channels.push(ch);
+                        let (ch, _) = crate::engine::target::parse_channel_endpoint(
+                            &lower,
+                            None,
+                            max_u,
+                        )
+                        .map_err(|_| format!("Invalid channel: {}", head))?;
+                        push_channels(&mut targets, vec![ch]);
                     }
                 } else {
                     return Err(format!("Invalid target: {}", part));
@@ -683,17 +806,11 @@ pub(super) fn parse_target(
         }
     }
 
-    let mut targets = Vec::new();
-    if !channels.is_empty() {
-        channels.sort_unstable();
-        channels.dedup();
-        targets.push(Target::Channels(ChannelList(channels)));
-    }
-    if !fixtures.is_empty() {
-        targets.push(Target::Fixtures(fixtures));
-    }
-    if !groups.is_empty() {
-        targets.push(Target::Groups(groups));
+    for t in &mut targets {
+        if let Target::Channels(ChannelList(chs)) = t {
+            chs.sort_unstable();
+            chs.dedup();
+        }
     }
 
     let base_target = if target_str.starts_with('.') {

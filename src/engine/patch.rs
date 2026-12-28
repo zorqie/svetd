@@ -7,9 +7,15 @@ pub struct PatchStore {
     pub fixtures: HashMap<String, PatchEntry>,
 }
 
+fn default_universe() -> u16 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PatchEntry {
     pub name: String,
+    #[serde(default = "default_universe")]
+    pub universe: u16,
     pub address: u16,
     pub profile: String,
     pub mode: usize,

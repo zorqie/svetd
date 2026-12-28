@@ -1,4 +1,4 @@
-use crate::engine::command::{CueOrId, MidiCommand, SystemCommand};
+use crate::engine::command::{CueOrId, MidiCommand, OutputCommand, SystemCommand};
 use crate::settings::TimeUnit;
 use crate::store::show::{LoadTarget, StoreKind};
 
@@ -43,22 +43,48 @@ pub(super) fn parse_clear(rest: &str, default_unit: TimeUnit) -> Result<SystemCo
 
 pub(super) fn parse_save(rest: &str) -> Result<SystemCommand, String> {
     let remainder = rest.trim();
+    if remainder.is_empty() {
+        return Err("Usage: save [q[id]=|g[id]=]<name>".to_string());
+    }
     if let Some((lhs, rhs)) = split_once_top_level(remainder, '=') {
         let lhs_trim = lhs.trim();
-        if let Some(raw_id) = lhs_trim
-            .chars()
-            .next()
-            .filter(|c| c.eq_ignore_ascii_case(&'q'))
-            .map(|c| &lhs_trim[c.len_utf8()..])
-        {
-            let (q_id, quoted) = unquote_sigil_arg(raw_id)?;
-            if quoted || !crate::store::id::is_valid_cue_id(q_id) {
-                return Err(format!("Invalid cue id for save: {}", lhs_trim));
+        let name = rhs.trim();
+        if let Some(first) = lhs_trim.chars().next() {
+            if first.eq_ignore_ascii_case(&'q') {
+                let raw_id = &lhs_trim[first.len_utf8()..];
+                crate::store::id::validate_entity_name(name)?;
+                if raw_id.is_empty() {
+                    return Ok(SystemCommand::SaveProgrammer {
+                        name: name.to_string(),
+                        id: None,
+                    });
+                }
+                let (q_id, quoted) = unquote_sigil_arg(raw_id)?;
+                if quoted || !crate::store::id::is_valid_cue_id(q_id) {
+                    return Err(format!("Invalid cue id for save: {}", lhs_trim));
+                }
+                return Ok(SystemCommand::SaveProgrammer {
+                    name: name.to_string(),
+                    id: Some(q_id.to_string()),
+                });
+            } else if first.eq_ignore_ascii_case(&'g') {
+                let raw_id = &lhs_trim[first.len_utf8()..];
+                crate::store::id::validate_entity_name(name)?;
+                if raw_id.is_empty() {
+                    return Ok(SystemCommand::SaveGroup {
+                        name: name.to_string(),
+                        id: None,
+                    });
+                }
+                let (g_id, quoted) = unquote_sigil_arg(raw_id)?;
+                if quoted || !crate::store::id::is_valid_int_id(g_id) {
+                    return Err(format!("Invalid group id for save: {}", lhs_trim));
+                }
+                return Ok(SystemCommand::SaveGroup {
+                    name: name.to_string(),
+                    id: Some(g_id.to_string()),
+                });
             }
-            return Ok(SystemCommand::SaveProgrammer {
-                name: rhs.trim().to_string(),
-                id: Some(q_id.to_string()),
-            });
         }
     }
     Ok(SystemCommand::SaveProgrammer {
@@ -309,6 +335,7 @@ pub(super) fn parse_sub(
         &state.fixture_cells,
         state.fixtures.as_deref(),
         state.group_store.as_ref(),
+        state.universe_count.max(1),
     )?;
     Ok(SystemCommand::RemoveTarget {
         workspace,
@@ -371,4 +398,58 @@ pub(super) fn parse_midi(rest: &str) -> Result<SystemCommand, String> {
         }
     };
     Ok(SystemCommand::Midi(cmd))
+}
+
+pub(super) fn parse_output(rest: &str) -> Result<SystemCommand, String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(sub) = tokens.first() else {
+        return Err(
+            "Usage: output <status|reload|enable <id>|disable <id>|restart <id>>".to_string(),
+        );
+    };
+    let cmd = match sub.to_ascii_lowercase().as_str() {
+        "status" => {
+            if tokens.len() != 1 {
+                return Err("Usage: output status".to_string());
+            }
+            OutputCommand::Status
+        }
+        "reload" => {
+            if tokens.len() != 1 {
+                return Err("Usage: output reload".to_string());
+            }
+            OutputCommand::Reload
+        }
+        "enable" => {
+            if tokens.len() != 2 {
+                return Err("Usage: output enable <id>".to_string());
+            }
+            OutputCommand::Enable {
+                id: tokens[1].to_string(),
+            }
+        }
+        "disable" => {
+            if tokens.len() != 2 {
+                return Err("Usage: output disable <id>".to_string());
+            }
+            OutputCommand::Disable {
+                id: tokens[1].to_string(),
+            }
+        }
+        "restart" => {
+            if tokens.len() != 2 {
+                return Err("Usage: output restart <id>".to_string());
+            }
+            OutputCommand::Restart {
+                id: tokens[1].to_string(),
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unknown output subcommand '{}'. Usage: output <status|reload|enable <id>|disable <id>|restart <id>>",
+                other
+            ));
+        }
+    };
+    Ok(SystemCommand::Output(cmd))
 }

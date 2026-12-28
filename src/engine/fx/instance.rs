@@ -5,14 +5,6 @@ use super::types::*;
 
 use serde::{Deserialize, Serialize};
 
-fn default_wave_width_ref() -> ParamRef {
-    ParamRef::Literal(100.0)
-}
-
-fn default_one_usize() -> usize {
-    1
-}
-
 /// The effect function — what this effect does each tick.
 /// Extensible: add new variants for custom functions (e.g. Raindrop).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,35 +29,31 @@ pub enum EffectFn {
         #[serde(default)]
         shape: WaveShape,
         height: ParamRef,
-        time: EffectDuration,
-        #[serde(default = "default_wave_width_ref")]
-        width: ParamRef,
-        #[serde(default)]
-        phase: PhaseSpread,
-        #[serde(default = "default_one_usize")]
-        split: usize,
-        #[serde(default)]
-        mirror: bool,
-        #[serde(default = "default_one_usize")]
-        group_by: usize,
-        #[serde(default)]
-        direction: WaveDirection,
-        #[serde(default)]
-        offset: f32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        loops: Option<u32>,
+        #[serde(flatten)]
+        periodic: PeriodicParams,
     },
 
-    /// Random values between min and max, changing each period.
-    /// If `zero_return` is true, returns to 0 between random values (Random0).
+    /// Random values in `[0, height]` (in `%`, negative allowed), changing each period.
+    /// If `zero_return` is true (`rnd0`), jumps to random `v1` and eases to `0`.
     Random {
-        min: ParamRef,
-        max: ParamRef,
-        duration: EffectDuration,
+        height: ParamRef,
+        #[serde(default)]
         easing: Easing,
         zero_return: bool,
+        #[serde(flatten)]
+        periodic: PeriodicParams,
+    },
+
+    /// Multi-preset ring chase (`C2`): cycles through `presets` (N >= 2) using `easing`
+    /// and `periodic.width` per segment, crossfading over the underlying value via `mix` (`%`).
+    PresetChase {
+        presets: Vec<String>,
+        #[serde(default = "default_preset_chase_mix")]
+        mix: ParamRef,
         #[serde(default)]
-        beat_offset: f32,
+        easing: Easing,
+        #[serde(flatten)]
+        periodic: PeriodicParams,
     },
 
     /// Mirror another parameter with a time delay.
@@ -78,6 +66,30 @@ pub enum EffectFn {
     },
 }
 
+fn default_preset_chase_mix() -> ParamRef {
+    ParamRef::Literal(100.0)
+}
+
+impl EffectFn {
+    pub fn periodic(&self) -> Option<&PeriodicParams> {
+        match self {
+            EffectFn::Wave { periodic, .. }
+            | EffectFn::Random { periodic, .. }
+            | EffectFn::PresetChase { periodic, .. } => Some(periodic),
+            _ => None,
+        }
+    }
+
+    pub fn periodic_mut(&mut self) -> Option<&mut PeriodicParams> {
+        match self {
+            EffectFn::Wave { periodic, .. }
+            | EffectFn::Random { periodic, .. }
+            | EffectFn::PresetChase { periodic, .. } => Some(periodic),
+            _ => None,
+        }
+    }
+}
+
 /// Runtime state for an active effect instance (not serialized).
 #[derive(Debug, Clone)]
 pub struct EffectState {
@@ -87,21 +99,30 @@ pub struct EffectState {
     pub current_phase: f32,
     /// The value captured at bind time (used for Fade with from_val=None).
     pub start_val: f32,
-    pub random_state: Option<RandomState>,
-    /// Resolved concrete direction (`Forward` / `Backward` / `Bounce`) for `Wave`.
+    /// Deterministic group seed for `EffectFn::Random` (`hash_rand`).
+    pub random_seed: u64,
+    /// Resolved concrete direction (`Forward` / `Backward` / `Bounce`) for periodic effects.
     pub resolved_direction: WaveDirection,
-    /// Minimum spatial phase offset across the owning `Wave` group (for finite `loops`).
+    /// Minimum spatial phase offset across the owning periodic group (for finite `loops`).
     pub wave_min_offset: f32,
-    /// Maximum spatial phase offset across the owning `Wave` group (for finite `loops`).
+    /// Maximum spatial phase offset across the owning periodic group (for finite `loops`).
     pub wave_max_offset: f32,
     /// Last computed raw sample for `Wave`/`Random` (returned while paused or on snapshot recompute).
     pub wave_last_val: f32,
     /// When true, periodic effect advancement is frozen (output holds `wave_last_val`).
     pub paused: bool,
-    /// Phase bias applied to looping `Wave` `p_t` for jump-free reverse, resume, and live speed edits.
-    pub wave_phase_bias: f32,
-    /// Last computed looping `Wave` `p_t` (in `[0, 1)`).
+    /// Phase bias applied to looping periodic `p_t` for jump-free reverse, resume, and live speed edits.
+    pub wave_phase_bias: f64,
+    /// Period index bias applied to looping `Random` so period indices never jump on re-anchor.
+    pub random_period_bias: i64,
+    /// Last computed looping periodic `base_period`.
+    pub wave_last_period: i64,
+    /// Last computed looping periodic `p_t` (in `[0, 1)`).
     pub wave_last_pt: f32,
+    /// Resolved preset parameter targets (0..255 scale) for `EffectFn::PresetChase`.
+    pub chase_values: Vec<f32>,
+    /// Whether this `PresetChase` parameter eases smoothly (`true`) or snaps (`false`).
+    pub chase_easeable: bool,
     /// Set to true when the effect has completed (e.g. Fade reached target).
     pub completed: bool,
 }
@@ -118,14 +139,18 @@ impl EffectState {
             start_beat,
             current_phase: 0.0,
             start_val,
-            random_state: None,
+            random_seed: 1,
             resolved_direction: WaveDirection::Forward,
             wave_min_offset: 0.0,
             wave_max_offset: 0.0,
             wave_last_val: 0.0,
             paused: false,
             wave_phase_bias: 0.0,
+            random_period_bias: 0,
+            wave_last_period: 0,
             wave_last_pt: 0.0,
+            chase_values: Vec::new(),
+            chase_easeable: true,
             completed: false,
         }
     }
@@ -137,7 +162,8 @@ pub struct EffectInstance {
     pub id: EffectId,
     pub effect: EffectFn,
     pub operation: MathOp,
-    pub phase_offset: f32,
+    pub phase_offsets: Vec<f32>,
+    pub rng_slots: Vec<usize>,
     pub origin: Origin,
     pub priority: u8,
     pub seq: u64,
@@ -248,6 +274,155 @@ pub(crate) fn eval_wave_sample(shape: WaveShape, local_phase: f32, width_ratio: 
     }
 }
 
+pub(crate) fn scale_periodic_height(
+    h_pct: f32,
+    op: MathOp,
+    param_category: &super::registry::ParamCategory,
+) -> f32 {
+    match (op, param_category) {
+        (MathOp::Multiply, _) => h_pct / 100.0,
+        (_, super::registry::ParamCategory::Effect) => h_pct,
+        _ => (h_pct / 100.0) * WAVE_PARAM_FULL_SCALE,
+    }
+}
+
+pub(crate) fn eval_random_sample(
+    seed: u64,
+    slot: usize,
+    period_idx: i64,
+    u_k: f32,
+    width_ratio: f32,
+    easing: Easing,
+    zero_return: bool,
+) -> f32 {
+    let p = (u_k / width_ratio).clamp(0.0, 1.0);
+    let eased = easing.apply_periodic(p);
+    if zero_return {
+        let v1 = hash_rand(seed, slot, period_idx);
+        v1 * (1.0 - eased)
+    } else {
+        let v1 = hash_rand(seed, slot, period_idx - 1);
+        let v2 = hash_rand(seed, slot, period_idx);
+        v1 + (v2 - v1) * eased
+    }
+}
+
+pub(crate) fn eval_preset_chase_sample(
+    values: &[f32],
+    u_k: f32,
+    width_ratio: f32,
+    easing: Easing,
+    easeable: bool,
+) -> f32 {
+    let n = values.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return values[0];
+    }
+    let scaled = u_k.rem_euclid(1.0) * (n as f32);
+    let seg = (scaled.floor() as usize) % n;
+    let next_seg = (seg + 1) % n;
+    let seg_u = scaled.fract();
+    let p = (seg_u / width_ratio).clamp(0.0, 1.0);
+    let eased = easing.apply_periodic(p);
+    let v0 = values[seg];
+    let v1 = values[next_seg];
+    if easeable {
+        v0 + (v1 - v0) * eased
+    } else if eased >= 0.5 {
+        v1
+    } else {
+        v0
+    }
+}
+
+pub(crate) fn blend_preset_chase(
+    input: f32,
+    chase_val: f32,
+    mix_pct: f32,
+    op: MathOp,
+    easeable: bool,
+) -> f32 {
+    let mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+    match op {
+        MathOp::Replace => {
+            if easeable {
+                input + (chase_val - input) * mix
+            } else if mix >= 0.5 {
+                chase_val
+            } else {
+                input
+            }
+        }
+        MathOp::Add | MathOp::Subtract => chase_val * mix,
+        MathOp::Multiply => 1.0 + ((chase_val / WAVE_PARAM_FULL_SCALE) - 1.0) * mix,
+    }
+}
+
+pub(crate) fn resolve_looping_periodic_phase(
+    raw_period: i64,
+    raw_t: f32,
+    dir: WaveDirection,
+    phase_bias: f64,
+    period_bias: i64,
+) -> (i64, f32, bool) {
+    let (cont_p, moving_backward) = match dir {
+        WaveDirection::Backward => {
+            let raw_cycle = (raw_period as f64) + (raw_t as f64);
+            (-raw_cycle + phase_bias + (period_bias as f64), true)
+        }
+        WaveDirection::Bounce => {
+            let even = raw_period.rem_euclid(2) == 0;
+            let base_pt = if even { raw_t as f64 } else { 1.0 - (raw_t as f64) };
+            let pair_base = raw_period.div_euclid(2).wrapping_mul(2);
+            (
+                (pair_base as f64) + base_pt + phase_bias + (period_bias as f64),
+                !even,
+            )
+        }
+        _ => {
+            let raw_cycle = (raw_period as f64) + (raw_t as f64);
+            (raw_cycle + phase_bias + (period_bias as f64), false)
+        }
+    };
+    let base_period = cont_p.floor() as i64;
+    let p_t = cont_p.rem_euclid(1.0) as f32;
+    (base_period, p_t, moving_backward)
+}
+
+/// Select the winning element `(index, u_k)` for a periodic effect at `p_t`.
+/// When a parameter belongs to multiple overlapping elements (e.g. `f1` in `f1,g1,f2,g2`),
+/// the most-recently-triggered element (smallest elapsed phase since entry) wins.
+pub(crate) fn select_active_element(
+    p_t: f32,
+    moving_backward: bool,
+    phase_offsets: &[f32],
+) -> (usize, f32) {
+    if phase_offsets.len() <= 1 {
+        let off = phase_offsets.first().copied().unwrap_or(0.0);
+        return (0, (p_t - off).rem_euclid(1.0));
+    }
+    let mut best_idx = 0usize;
+    let mut best_u = 0.0_f32;
+    let mut best_elapsed = f32::INFINITY;
+    for (i, &off) in phase_offsets.iter().enumerate() {
+        let u = (p_t - off).rem_euclid(1.0);
+        let elapsed = if moving_backward {
+            (1.0 - u).rem_euclid(1.0)
+        } else {
+            u
+        };
+        if elapsed < best_elapsed {
+            best_elapsed = elapsed;
+            best_idx = i;
+            best_u = u;
+        }
+    }
+    (best_idx, best_u)
+}
+
 impl EffectInstance {
     pub fn is_origin_master(&self) -> bool {
         matches!(
@@ -289,6 +464,7 @@ impl EffectInstance {
     /// Read-only evaluation at the instance's current state (does not mutate phase or RNG).
     pub fn peek_value(
         &self,
+        input: f32,
         registry: &super::registry::ParamRegistry,
         history: &std::collections::VecDeque<Vec<f32>>,
         tempo_bpm: f32,
@@ -305,13 +481,14 @@ impl EffectInstance {
                 let eased = easing.apply_one_way(self.state.current_phase);
                 from + (to_val - from) * eased
             }
-            EffectFn::Wave { .. } => self.state.wave_last_val,
-            EffectFn::Random { .. } => self
-                .state
-                .random_state
-                .as_ref()
-                .map(|rs| rs.prev_val)
-                .unwrap_or(0.0),
+            EffectFn::Wave { .. } | EffectFn::Random { .. } => self.state.wave_last_val,
+            EffectFn::PresetChase { mix, .. } => blend_preset_chase(
+                input,
+                self.state.wave_last_val,
+                mix.resolve(registry),
+                self.operation,
+                self.state.chase_easeable,
+            ),
             EffectFn::Follow {
                 source,
                 delay,
@@ -325,7 +502,7 @@ impl EffectInstance {
     /// `input` is the output of the previous slot (or base value for slot 0).
     pub fn evaluate(
         &mut self,
-        _input: f32,
+        input: f32,
         ctx: &TickContext,
         registry: &super::registry::ParamRegistry,
         history: &std::collections::VecDeque<Vec<f32>>,
@@ -372,29 +549,21 @@ impl EffectInstance {
             EffectFn::Wave {
                 shape,
                 height,
-                time,
-                width,
-                offset,
-                loops,
-                ..
+                periodic,
             } => {
                 if self.state.paused {
                     return self.state.wave_last_val;
                 }
                 let h_pct = height.resolve(registry);
-                let w_pct = width.resolve(registry);
+                let w_pct = periodic.width.resolve(registry);
                 let w = (w_pct / 100.0).max(1e-4);
 
-                let scaled_height = match (self.operation, param_category) {
-                    (MathOp::Multiply, _) => h_pct / 100.0,
-                    (_, super::registry::ParamCategory::Effect) => h_pct,
-                    _ => (h_pct / 100.0) * WAVE_PARAM_FULL_SCALE,
-                };
+                let scaled_height = scale_periodic_height(h_pct, self.operation, param_category);
 
-                let finite_loops = loops.filter(|&n| n > 0);
+                let finite_loops = periodic.loops.filter(|&n| n > 0);
                 let raw = if let Some(n) = finite_loops {
                     // Finite waves start at local elapsed = 0.0 on trigger (not global beat grid).
-                    match time {
+                    match &periodic.time {
                         EffectDuration::Beats(p) => {
                             let b = p.resolve(registry);
                             if self.state.last_eval_time.is_none() {
@@ -427,16 +596,30 @@ impl EffectInstance {
                     let min_off = self.state.wave_min_offset;
                     let max_off = self.state.wave_max_offset;
                     let span = (max_off - min_off).max(0.0);
+                    let single_off = [self.phase_offsets.first().copied().unwrap_or(0.0)];
+                    let offsets = if self.phase_offsets.is_empty() {
+                        &single_off[..]
+                    } else {
+                        &self.phase_offsets[..]
+                    };
 
                     let (sample, total_group) = match self.state.resolved_direction {
                         WaveDirection::Backward => {
-                            let start_delay = max_off - self.phase_offset;
                             let total = (n as f32) + span;
-                            let local = elapsed - start_delay;
-                            let s = if local >= 0.0 && local < (n as f32) {
-                                eval_wave_sample(*shape, 1.0 - local.rem_euclid(1.0), w)
-                            } else {
-                                0.0
+                            let mut best_local: Option<f32> = None;
+                            for &off in offsets {
+                                let local = elapsed - (max_off - off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best_local.is_none_or(|b| local < b) {
+                                        best_local = Some(local);
+                                    }
+                                }
+                            }
+                            let s = match best_local {
+                                Some(local) => {
+                                    eval_wave_sample(*shape, 1.0 - local.rem_euclid(1.0), w)
+                                }
+                                None => 0.0,
                             };
                             (s, total)
                         }
@@ -447,15 +630,23 @@ impl EffectInstance {
                             let total = (n as f32) * round_trip;
                             let s = if elapsed >= 0.0 && elapsed < total {
                                 let in_rt = elapsed.rem_euclid(round_trip);
-                                let local = if in_rt < half {
-                                    in_rt - (self.phase_offset - min_off)
-                                } else {
-                                    (round_trip - in_rt) - (self.phase_offset - min_off)
-                                };
-                                if local >= 0.0 && local < 1.0 {
-                                    eval_wave_sample(*shape, local, w)
-                                } else {
-                                    0.0
+                                let mut best: Option<(f32, f32)> = None;
+                                for &off in offsets {
+                                    let local = if in_rt < half {
+                                        in_rt - (off - min_off)
+                                    } else {
+                                        (round_trip - in_rt) - (off - min_off)
+                                    };
+                                    if local >= 0.0 && local < 1.0 {
+                                        let key = if in_rt < half { local } else { 1.0 - local };
+                                        if best.is_none_or(|(bk, _)| key < bk) {
+                                            best = Some((key, local));
+                                        }
+                                    }
+                                }
+                                match best {
+                                    Some((_, local)) => eval_wave_sample(*shape, local, w),
+                                    None => 0.0,
                                 }
                             } else {
                                 0.0
@@ -463,13 +654,19 @@ impl EffectInstance {
                             (s, total)
                         }
                         _ => {
-                            let start_delay = self.phase_offset - min_off;
                             let total = (n as f32) + span;
-                            let local = elapsed - start_delay;
-                            let s = if local >= 0.0 && local < (n as f32) {
-                                eval_wave_sample(*shape, local.rem_euclid(1.0), w)
-                            } else {
-                                0.0
+                            let mut best_local: Option<f32> = None;
+                            for &off in offsets {
+                                let local = elapsed - (off - min_off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best_local.is_none_or(|b| local < b) {
+                                        best_local = Some(local);
+                                    }
+                                }
+                            }
+                            let s = match best_local {
+                                Some(local) => eval_wave_sample(*shape, local.rem_euclid(1.0), w),
+                                None => 0.0,
                             };
                             (s, total)
                         }
@@ -480,28 +677,25 @@ impl EffectInstance {
                     }
                     sample
                 } else {
-                    let (period_idx, raw_t) = advance_periodic_cycle(
-                        time,
-                        *offset,
+                    let (raw_period, raw_t) = advance_periodic_cycle(
+                        &periodic.time,
+                        periodic.offset,
                         0.0,
                         &mut self.state,
                         ctx,
                         registry,
                     );
-                    let base_pt = match self.state.resolved_direction {
-                        WaveDirection::Backward => 1.0 - raw_t,
-                        WaveDirection::Bounce => {
-                            if period_idx.rem_euclid(2) == 0 {
-                                raw_t
-                            } else {
-                                1.0 - raw_t
-                            }
-                        }
-                        _ => raw_t,
-                    };
-                    let p_t = (base_pt + self.state.wave_phase_bias).rem_euclid(1.0);
+                    let (base_period, p_t, moving_backward) = resolve_looping_periodic_phase(
+                        raw_period,
+                        raw_t,
+                        self.state.resolved_direction,
+                        self.state.wave_phase_bias,
+                        self.state.random_period_bias,
+                    );
+                    self.state.wave_last_period = base_period;
                     self.state.wave_last_pt = p_t;
-                    let u_k = (p_t - self.phase_offset).rem_euclid(1.0);
+                    let (_, u_k) =
+                        select_active_element(p_t, moving_backward, &self.phase_offsets);
                     eval_wave_sample(*shape, u_k, w)
                 };
 
@@ -511,65 +705,345 @@ impl EffectInstance {
             }
 
             EffectFn::Random {
-                min,
-                max,
-                duration,
+                height,
                 easing,
                 zero_return,
-                beat_offset,
+                periodic,
             } => {
                 if self.state.paused {
                     return self.state.wave_last_val;
                 }
-                let min_val = min.resolve(registry);
-                let max_val = max.resolve(registry);
-                let (period_idx, progress) = advance_periodic_cycle(
-                    duration,
-                    *beat_offset,
-                    self.phase_offset,
-                    &mut self.state,
-                    ctx,
-                    registry,
-                );
+                let h_pct = height.resolve(registry);
+                let w_pct = periodic.width.resolve(registry);
+                let w = (w_pct / 100.0).max(1e-4);
+                let scaled_height = scale_periodic_height(h_pct, self.operation, param_category);
 
-                // Initialize random state if needed
-                if self.state.random_state.is_none() {
-                    let mut rs = RandomState::new(0.0, min_val, max_val);
-                    rs.last_period = period_idx;
-                    if *zero_return {
-                        rs.prev_val = rs.next_val;
-                        rs.next_val = 0.0;
-                    }
-                    self.state.random_state = Some(rs);
-                }
-
-                if let Some(rs) = &mut self.state.random_state {
-                    if period_idx != rs.last_period {
-                        rs.last_period = period_idx;
-                        if *zero_return {
-                            rs.gen_next(min_val, max_val);
-                            rs.prev_val = rs.next_val;
-                            rs.next_val = 0.0;
-                        } else {
-                            rs.prev_val = rs.next_val;
-                            rs.gen_next(min_val, max_val);
+                let finite_loops = periodic.loops.filter(|&n| n > 0);
+                let raw = if let Some(n) = finite_loops {
+                    match &periodic.time {
+                        EffectDuration::Beats(p) => {
+                            let b = p.resolve(registry);
+                            if self.state.last_eval_time.is_none() {
+                                if b > 0.0 {
+                                    self.state.current_phase +=
+                                        (ctx.current_beat - self.state.start_beat).max(0.0) / b;
+                                }
+                            } else if b > 0.0 {
+                                self.state.current_phase += ctx.beat_delta / b;
+                            }
+                        }
+                        EffectDuration::Seconds(p) => {
+                            let secs = p.resolve(registry);
+                            let eff_dt = match self.state.last_eval_time {
+                                None => ctx
+                                    .now
+                                    .checked_duration_since(self.state.start_time)
+                                    .unwrap_or_default()
+                                    .as_secs_f32(),
+                                Some(_) => ctx.dt,
+                            };
+                            if secs > 0.0 {
+                                self.state.current_phase += eff_dt / secs;
+                            }
                         }
                     }
+                    self.state.last_eval_time = Some(ctx.now);
 
-                    let eased = match easing {
-                        Easing::Linear => progress,
-                        Easing::Sine => {
-                            (std::f32::consts::PI * progress - std::f32::consts::FRAC_PI_2)
-                                .sin() * 0.5 + 0.5
-                        }
-                        Easing::Step => if progress < 0.5 { 0.0 } else { 1.0 },
+                    let elapsed = self.state.current_phase;
+                    let min_off = self.state.wave_min_offset;
+                    let max_off = self.state.wave_max_offset;
+                    let span = (max_off - min_off).max(0.0);
+                    let single_off = [self.phase_offsets.first().copied().unwrap_or(0.0)];
+                    let offsets = if self.phase_offsets.is_empty() {
+                        &single_off[..]
+                    } else {
+                        &self.phase_offsets[..]
                     };
 
-                    let val = rs.prev_val + (rs.next_val - rs.prev_val) * eased;
-                    self.state.wave_last_val = val;
-                    val
+                    let (winner, total_group) = match self.state.resolved_direction {
+                        WaveDirection::Backward => {
+                            let total = (n as f32) + span;
+                            let mut best: Option<(usize, f32)> = None;
+                            for (i, &off) in offsets.iter().enumerate() {
+                                let local = elapsed - (max_off - off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best.is_none_or(|(_, b)| local < b) {
+                                        best = Some((i, local));
+                                    }
+                                }
+                            }
+                            let w_res = best.map(|(i, local)| {
+                                let elem_period = (n as i64 - 1) - (local.floor() as i64);
+                                (i, elem_period, 1.0 - local.rem_euclid(1.0))
+                            });
+                            (w_res, total)
+                        }
+                        WaveDirection::Bounce => {
+                            let half = 1.0 + span;
+                            let round_trip = 2.0 * half;
+                            let total = (n as f32) * round_trip;
+                            let w_res = if elapsed >= 0.0 && elapsed < total {
+                                let rt_idx = (elapsed / round_trip).floor() as i64;
+                                let in_rt = elapsed.rem_euclid(round_trip);
+                                let mut best: Option<(f32, usize, f32)> = None;
+                                for (i, &off) in offsets.iter().enumerate() {
+                                    let local = if in_rt < half {
+                                        in_rt - (off - min_off)
+                                    } else {
+                                        (round_trip - in_rt) - (off - min_off)
+                                    };
+                                    if local >= 0.0 && local < 1.0 {
+                                        let key = if in_rt < half { local } else { 1.0 - local };
+                                        if best.is_none_or(|(bk, _, _)| key < bk) {
+                                            best = Some((key, i, local));
+                                        }
+                                    }
+                                }
+                                best.map(|(_, i, local)| (i, rt_idx, local))
+                            } else {
+                                None
+                            };
+                            (w_res, total)
+                        }
+                        _ => {
+                            let total = (n as f32) + span;
+                            let mut best: Option<(usize, f32)> = None;
+                            for (i, &off) in offsets.iter().enumerate() {
+                                let local = elapsed - (off - min_off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best.is_none_or(|(_, b)| local < b) {
+                                        best = Some((i, local));
+                                    }
+                                }
+                            }
+                            let w_res = best.map(|(i, local)| {
+                                (i, local.floor() as i64, local.rem_euclid(1.0))
+                            });
+                            (w_res, total)
+                        }
+                    };
+
+                    if elapsed >= total_group {
+                        self.state.completed = true;
+                    }
+                    match winner {
+                        Some((best_idx, elem_period, u_k)) => {
+                            let slot = self.rng_slots.get(best_idx).copied().unwrap_or(0);
+                            eval_random_sample(
+                                self.state.random_seed,
+                                slot,
+                                elem_period,
+                                u_k,
+                                w,
+                                *easing,
+                                *zero_return,
+                            )
+                        }
+                        None => 0.0,
+                    }
                 } else {
-                    0.0
+                    let (raw_period, raw_t) = advance_periodic_cycle(
+                        &periodic.time,
+                        periodic.offset,
+                        0.0,
+                        &mut self.state,
+                        ctx,
+                        registry,
+                    );
+                    let (base_period, p_t, moving_backward) = resolve_looping_periodic_phase(
+                        raw_period,
+                        raw_t,
+                        self.state.resolved_direction,
+                        self.state.wave_phase_bias,
+                        self.state.random_period_bias,
+                    );
+                    self.state.wave_last_period = base_period;
+                    self.state.wave_last_pt = p_t;
+                    let (best_idx, u_k) =
+                        select_active_element(p_t, moving_backward, &self.phase_offsets);
+                    let off = self.phase_offsets.get(best_idx).copied().unwrap_or(0.0);
+                    let slot = self.rng_slots.get(best_idx).copied().unwrap_or(0);
+                    let elem_period = base_period + ((p_t as f64) - (off as f64)).floor() as i64;
+                    eval_random_sample(
+                        self.state.random_seed,
+                        slot,
+                        elem_period,
+                        u_k,
+                        w,
+                        *easing,
+                        *zero_return,
+                    )
+                };
+
+                let val = scaled_height * raw;
+                self.state.wave_last_val = val;
+                val
+            }
+
+            EffectFn::PresetChase {
+                mix,
+                easing,
+                periodic,
+                ..
+            } => {
+                let mix_pct = mix.resolve(registry);
+                if self.state.paused {
+                    return blend_preset_chase(
+                        input,
+                        self.state.wave_last_val,
+                        mix_pct,
+                        self.operation,
+                        self.state.chase_easeable,
+                    );
+                }
+                let w = (periodic.width.resolve(registry) / 100.0).max(1e-4);
+                let finite_loops = periodic.loops.filter(|&n| n > 0);
+                let active_u = if let Some(n) = finite_loops {
+                    match &periodic.time {
+                        EffectDuration::Beats(p) => {
+                            let b = p.resolve(registry);
+                            if self.state.last_eval_time.is_none() {
+                                if b > 0.0 {
+                                    self.state.current_phase +=
+                                        (ctx.current_beat - self.state.start_beat).max(0.0) / b;
+                                }
+                            } else if b > 0.0 {
+                                self.state.current_phase += ctx.beat_delta / b;
+                            }
+                        }
+                        EffectDuration::Seconds(p) => {
+                            let secs = p.resolve(registry);
+                            let eff_dt = match self.state.last_eval_time {
+                                None => ctx
+                                    .now
+                                    .checked_duration_since(self.state.start_time)
+                                    .unwrap_or_default()
+                                    .as_secs_f32(),
+                                Some(_) => ctx.dt,
+                            };
+                            if secs > 0.0 {
+                                self.state.current_phase += eff_dt / secs;
+                            }
+                        }
+                    }
+                    self.state.last_eval_time = Some(ctx.now);
+
+                    let elapsed = self.state.current_phase;
+                    let min_off = self.state.wave_min_offset;
+                    let max_off = self.state.wave_max_offset;
+                    let span = (max_off - min_off).max(0.0);
+                    let single_off = [self.phase_offsets.first().copied().unwrap_or(0.0)];
+                    let offsets = if self.phase_offsets.is_empty() {
+                        &single_off[..]
+                    } else {
+                        &self.phase_offsets[..]
+                    };
+
+                    let (u_opt, total_group) = match self.state.resolved_direction {
+                        WaveDirection::Backward => {
+                            let total = (n as f32) + span;
+                            let mut best_local: Option<f32> = None;
+                            for &off in offsets {
+                                let local = elapsed - (max_off - off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best_local.is_none_or(|b| local < b) {
+                                        best_local = Some(local);
+                                    }
+                                }
+                            }
+                            (best_local.map(|l| 1.0 - l.rem_euclid(1.0)), total)
+                        }
+                        WaveDirection::Bounce => {
+                            let half = 1.0 + span;
+                            let round_trip = 2.0 * half;
+                            let total = (n as f32) * round_trip;
+                            let u_res = if elapsed >= 0.0 && elapsed < total {
+                                let in_rt = elapsed.rem_euclid(round_trip);
+                                let mut best: Option<(f32, f32)> = None;
+                                for &off in offsets {
+                                    let local = if in_rt < half {
+                                        in_rt - (off - min_off)
+                                    } else {
+                                        (round_trip - in_rt) - (off - min_off)
+                                    };
+                                    if local >= 0.0 && local < 1.0 {
+                                        let key = if in_rt < half { local } else { 1.0 - local };
+                                        if best.is_none_or(|(bk, _)| key < bk) {
+                                            best = Some((key, local));
+                                        }
+                                    }
+                                }
+                                best.map(|(_, l)| l)
+                            } else {
+                                None
+                            };
+                            (u_res, total)
+                        }
+                        _ => {
+                            let total = (n as f32) + span;
+                            let mut best_local: Option<f32> = None;
+                            for &off in offsets {
+                                let local = elapsed - (off - min_off);
+                                if local >= 0.0 && local < (n as f32) {
+                                    if best_local.is_none_or(|b| local < b) {
+                                        best_local = Some(local);
+                                    }
+                                }
+                            }
+                            (best_local.map(|l| l.rem_euclid(1.0)), total)
+                        }
+                    };
+
+                    if elapsed >= total_group {
+                        self.state.completed = true;
+                    }
+                    u_opt
+                } else {
+                    let (raw_period, raw_t) = advance_periodic_cycle(
+                        &periodic.time,
+                        periodic.offset,
+                        0.0,
+                        &mut self.state,
+                        ctx,
+                        registry,
+                    );
+                    let (base_period, p_t, moving_backward) = resolve_looping_periodic_phase(
+                        raw_period,
+                        raw_t,
+                        self.state.resolved_direction,
+                        self.state.wave_phase_bias,
+                        self.state.random_period_bias,
+                    );
+                    self.state.wave_last_period = base_period;
+                    self.state.wave_last_pt = p_t;
+                    let (_, u_k) =
+                        select_active_element(p_t, moving_backward, &self.phase_offsets);
+                    Some(u_k)
+                };
+
+                match active_u {
+                    Some(u_k) => {
+                        let chase_val = eval_preset_chase_sample(
+                            &self.state.chase_values,
+                            u_k,
+                            w,
+                            *easing,
+                            self.state.chase_easeable,
+                        );
+                        self.state.wave_last_val = chase_val;
+                        blend_preset_chase(
+                            input,
+                            chase_val,
+                            mix_pct,
+                            self.operation,
+                            self.state.chase_easeable,
+                        )
+                    }
+                    None => match self.operation {
+                        MathOp::Replace => input,
+                        MathOp::Multiply => 1.0,
+                        _ => 0.0,
+                    },
                 }
             }
 

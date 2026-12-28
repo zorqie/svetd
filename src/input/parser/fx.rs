@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-
 use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
 use crate::engine::fx::{
-    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PhaseSpread, SubEffectSpec,
-    WaveDirection, WaveShape,
+    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PeriodicParams, PhaseSpread,
+    SubEffectSpec, WaveDirection, WaveShape,
 };
 use crate::settings::TimeUnit;
 
@@ -22,12 +20,13 @@ pub(super) fn is_fx_call(s: &str) -> bool {
     starts_with_fx_open(s) && s.ends_with(')')
 }
 
-fn is_fx_wave_keyword(s: &str) -> bool {
-    matches!(s.trim().to_lowercase().as_str(), "linear" | "sine" | "step")
-}
-
-fn is_fx_method_keyword(s: &str) -> bool {
-    parse_math_op(s).is_some()
+fn parse_periodic_easing(s: &str) -> Option<Easing> {
+    match s.trim().to_lowercase().as_str() {
+        "linear" => Some(Easing::Linear),
+        "sine" => Some(Easing::Sine),
+        "step" => Some(Easing::Step),
+        _ => None,
+    }
 }
 
 fn parse_math_op(s: &str) -> Option<MathOp> {
@@ -144,16 +143,20 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
         return trimmed.to_string();
     }
     let inner = &trimmed[3..trimmed.len() - 1];
-    let args = split_fx_args(inner);
+    let Some(args) = split_fx_args(inner) else {
+        return trimmed.to_string();
+    };
     if args.is_empty() {
         return trimmed.to_string();
     }
     let first_lower = args[0].to_lowercase();
-    let is_wave = first_lower == "wave" || parse_wave_shape(&first_lower).is_some();
-    let is_legacy = matches!(first_lower.as_str(), "rnd" | "rnd0");
+    let is_chase = first_lower == "chase";
+    let is_periodic = first_lower == "wave"
+        || parse_wave_shape(&first_lower).is_some()
+        || matches!(first_lower.as_str(), "rnd" | "rnd0");
 
     let mut out_args = Vec::with_capacity(args.len());
-    let start_idx = if is_wave || is_legacy {
+    let start_idx = if is_periodic || is_chase {
         out_args.push(args[0].clone());
         1
     } else {
@@ -161,10 +164,10 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
     };
 
     let mut pos_num_count = 0usize;
-    let mut seen_wave_or_method = false;
+    let mut preset_count = 0usize;
     let mut seen_dur = false;
     for arg in args.iter().skip(start_idx) {
-        if arg.contains('=') && !starts_with_fx_open(arg) {
+        if !is_quoted_token(arg) && arg.contains('=') && !starts_with_fx_open(arg) {
             let parts: Vec<&str> = arg.splitn(2, '=').collect();
             let k = parts[0].trim();
             let v = parts[1].trim();
@@ -175,7 +178,7 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 } else {
                     out_args.push(format!("{}={}", k, normalize_duration_token(v, default_unit)));
                 }
-            } else if matches!(kl.as_str(), "h" | "height" | "w" | "width" | "min" | "max") {
+            } else if matches!(kl.as_str(), "h" | "height" | "w" | "width" | "m" | "mix") {
                 if parse_multiplier(v).is_some() {
                     out_args.push(arg.clone());
                 } else {
@@ -186,7 +189,32 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
             } else {
                 out_args.push(arg.clone());
             }
-        } else if is_wave {
+        } else if is_chase {
+            if is_quoted_token(arg) {
+                preset_count += 1;
+                out_args.push(arg.clone());
+            } else if parse_periodic_easing(arg).is_some()
+                || parse_wave_direction(arg).is_some()
+                || parse_math_op(arg).is_some()
+                || matches!(arg.to_lowercase().as_str(), "mirror" | "once" | "loop")
+            {
+                out_args.push(arg.clone());
+            } else if is_explicit_duration_token(arg) && !seen_dur {
+                seen_dur = true;
+                out_args.push(normalize_duration_token(arg, default_unit));
+            } else if preset_count >= 2
+                && !seen_dur
+                && !arg.contains('/')
+                && !starts_with_fx_open(arg)
+                && EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+            {
+                seen_dur = true;
+                out_args.push(normalize_duration_token(arg, default_unit));
+            } else {
+                preset_count += 1;
+                out_args.push(arg.clone());
+            }
+        } else if is_periodic {
             if parse_wave_shape(arg).is_some()
                 || parse_wave_direction(arg).is_some()
                 || parse_math_op(arg).is_some()
@@ -196,24 +224,10 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
             } else if is_explicit_duration_token(arg) && !seen_dur {
                 seen_dur = true;
                 out_args.push(normalize_duration_token(arg, default_unit));
-            } else if pos_num_count >= 1 && !arg.contains('/') && !starts_with_fx_open(arg) && !seen_dur {
-                seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
-            } else {
-                pos_num_count += 1;
-                out_args.push(normalize_fx_param_token(arg, default_unit));
-            }
-        } else if is_legacy {
-            if is_fx_wave_keyword(arg) || is_fx_method_keyword(arg) {
-                seen_wave_or_method = true;
-                out_args.push(arg.clone());
-            } else if is_explicit_duration_token(arg) && !seen_dur {
-                seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
-            } else if !arg.contains('/')
+            } else if pos_num_count >= 1
+                && !arg.contains('/')
                 && !starts_with_fx_open(arg)
                 && !seen_dur
-                && (seen_wave_or_method || pos_num_count >= 2)
             {
                 seen_dur = true;
                 out_args.push(normalize_duration_token(arg, default_unit));
@@ -228,18 +242,87 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
     format!("fx({})", out_args.join(","))
 }
 
-fn split_fx_args(input: &str) -> Vec<String> {
+fn is_quoted_token(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('\'') || t.starts_with('"')
+}
+
+fn unquote_fx_preset_name(token: &str) -> Option<(String, bool)> {
+    let t = token.trim();
+    if let Some(q) = t.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        if t.len() < 2 || !t.ends_with(q) {
+            return None;
+        }
+        let inner = &t[q.len_utf8()..t.len() - q.len_utf8()];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                match ch {
+                    '\\' => out.push('\\'),
+                    c if c == q => out.push(q),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped || out.is_empty() {
+            return None;
+        }
+        Some((out, true))
+    } else {
+        if t.is_empty()
+            || starts_with_fx_open(t)
+            || t.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | ')' | ',' | '/'))
+        {
+            return None;
+        }
+        Some((t.to_string(), false))
+    }
+}
+
+fn split_fx_args(input: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let mut depth = 0;
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
 
     for c in input.chars() {
+        if let Some(q) = in_quote {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
         match c {
+            '\'' | '"' => {
+                in_quote = Some(c);
+                current.push(c);
+            }
             '(' => {
                 depth += 1;
                 current.push(c);
             }
             ')' => {
+                if depth == 0 {
+                    return None;
+                }
                 depth -= 1;
                 current.push(c);
             }
@@ -250,10 +333,13 @@ fn split_fx_args(input: &str) -> Vec<String> {
             _ => current.push(c),
         }
     }
+    if in_quote.is_some() || depth != 0 {
+        return None;
+    }
     if !current.trim().is_empty() {
         args.push(current.trim().to_string());
     }
-    args
+    Some(args)
 }
 
 fn parse_param_ref(
@@ -331,7 +417,7 @@ pub(super) fn parse_fx_expr(input: &str, default_unit: TimeUnit) -> Option<Parse
         return None;
     }
     let inner = &input[3..input.len() - 1];
-    let args = split_fx_args(inner);
+    let args = split_fx_args(inner)?;
     if args.is_empty() {
         return None;
     }
@@ -345,11 +431,121 @@ pub(super) fn parse_fx_expr(input: &str, default_unit: TimeUnit) -> Option<Parse
 
     // Branch 2: Random (rnd / rnd0)
     if matches!(first_lower.as_str(), "rnd" | "rnd0") {
-        return parse_legacy_spec(&args, &first_lower, default_unit).map(ParsedFx::Spec);
+        return parse_random_spec(&args, default_unit).map(ParsedFx::Spec);
     }
 
-    // Branch 3: Live FxControl
+    // Branch 3: PresetChase (chase)
+    if first_lower == "chase" {
+        return parse_chase_spec(&args, default_unit).map(ParsedFx::Spec);
+    }
+
+    // Branch 4: Live FxControl
     parse_fx_control(&args, default_unit).map(ParsedFx::Control)
+}
+
+struct PeriodicArgBuilder {
+    time: Option<EffectDuration>,
+    width: ParamRef,
+    phase: PhaseSpread,
+    op: MathOp,
+    split: usize,
+    mirror: bool,
+    group_by: usize,
+    direction: WaveDirection,
+    offset: f32,
+    loops: Option<u32>,
+}
+
+impl PeriodicArgBuilder {
+    fn new(default_op: MathOp) -> Self {
+        Self {
+            time: None,
+            width: ParamRef::Literal(100.0),
+            phase: PhaseSpread::Percent(100.0),
+            op: default_op,
+            split: 1,
+            mirror: false,
+            group_by: 1,
+            direction: WaveDirection::Forward,
+            offset: 0.0,
+            loops: None,
+        }
+    }
+
+    fn try_named(
+        &mut self,
+        k: &str,
+        v: &str,
+        default_unit: TimeUnit,
+        subs: &mut Vec<SubEffectSpec>,
+    ) -> Option<bool> {
+        match k {
+            "t" | "time" | "duration" | "speed" | "rate" => {
+                self.time = Some(parse_duration_param(v, default_unit, subs)?);
+            }
+            "w" | "width" => self.width = parse_param_ref(v, default_unit, subs)?,
+            "ph" | "phase" | "spread" | "phase_spread" => self.phase = parse_phase_spread(v)?,
+            "op" | "method" => self.op = parse_math_op(v)?,
+            "into" | "split" => {
+                let n = v.parse::<usize>().ok()?;
+                if n == 0 {
+                    return None;
+                }
+                self.split = n;
+            }
+            "mirror" => self.mirror = parse_bool(v)?,
+            "by" | "groupby" | "group_by" | "group" => {
+                let n = v.parse::<usize>().ok()?;
+                if n == 0 {
+                    return None;
+                }
+                self.group_by = n;
+            }
+            "dir" | "direction" => self.direction = parse_wave_direction(v)?,
+            "offset" => self.offset = parse_beat_offset(v)?,
+            "loop" | "loops" => self.loops = parse_loops(v)?,
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+
+    fn try_flag(&mut self, lower: &str) -> bool {
+        if lower == "mirror" {
+            self.mirror = true;
+            true
+        } else if lower == "once" {
+            self.loops = Some(1);
+            true
+        } else if lower == "loop" {
+            self.loops = None;
+            true
+        } else if let Some(d) = parse_wave_direction(lower) {
+            self.direction = d;
+            true
+        } else if let Some(m) = parse_math_op(lower) {
+            self.op = m;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish(self) -> (PeriodicParams, MathOp) {
+        (
+            PeriodicParams {
+                time: self.time.unwrap_or_else(|| EffectDuration::beats(1.0)),
+                width: self.width,
+                phase: self.phase,
+                split: self.split,
+                mirror: self.mirror,
+                group_by: self.group_by,
+                direction: self.direction,
+                offset: self.offset,
+                loops: self.loops,
+            },
+            self.op,
+        )
+    }
 }
 
 fn parse_wave_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec> {
@@ -361,16 +557,7 @@ fn parse_wave_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec
     };
     let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
     let mut height: Option<ParamRef> = None;
-    let mut time: Option<EffectDuration> = None;
-    let mut width: ParamRef = ParamRef::Literal(100.0);
-    let mut phase: PhaseSpread = PhaseSpread::Percent(100.0);
-    let mut op: MathOp = MathOp::Add;
-    let mut split: usize = 1;
-    let mut mirror: bool = false;
-    let mut group_by: usize = 1;
-    let mut direction: WaveDirection = WaveDirection::Forward;
-    let mut offset: f32 = 0.0;
-    let mut loops: Option<u32> = None;
+    let mut acc = PeriodicArgBuilder::new(MathOp::Add);
     let mut ease_param: Option<String> = None;
 
     for arg in args.iter().skip(1) {
@@ -378,33 +565,14 @@ fn parse_wave_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec
             let (k, v) = arg.split_once('=')?;
             let k = k.trim().to_lowercase();
             let v = v.trim();
+            if acc.try_named(&k, v, default_unit, &mut sub_effects)? {
+                continue;
+            }
             match k.as_str() {
                 "shape" => shape = Some(parse_wave_shape(v)?),
-                "h" | "height" => height = Some(parse_param_ref(v, default_unit, &mut sub_effects)?),
-                "t" | "time" | "duration" | "speed" | "rate" => {
-                    time = Some(parse_duration_param(v, default_unit, &mut sub_effects)?);
+                "h" | "height" => {
+                    height = Some(parse_param_ref(v, default_unit, &mut sub_effects)?)
                 }
-                "w" | "width" => width = parse_param_ref(v, default_unit, &mut sub_effects)?,
-                "ph" | "phase" | "spread" | "phase_spread" => phase = parse_phase_spread(v)?,
-                "op" | "method" => op = parse_math_op(v)?,
-                "into" | "split" => {
-                    let n = v.parse::<usize>().ok()?;
-                    if n == 0 {
-                        return None;
-                    }
-                    split = n;
-                }
-                "mirror" => mirror = parse_bool(v)?,
-                "by" | "groupby" | "group_by" | "group" => {
-                    let n = v.parse::<usize>().ok()?;
-                    if n == 0 {
-                        return None;
-                    }
-                    group_by = n;
-                }
-                "dir" | "direction" => direction = parse_wave_direction(v)?,
-                "offset" => offset = parse_beat_offset(v)?,
-                "loop" | "loops" => loops = parse_loops(v)?,
                 "ease_param" | "ease" => {
                     ease_param = Some(match v.to_lowercase().as_str() {
                         "h" | "height" => "height".to_string(),
@@ -417,47 +585,31 @@ fn parse_wave_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec
             }
         } else {
             let lower = arg.trim().to_lowercase();
-            if lower == "mirror" {
-                mirror = true;
-            } else if lower == "once" {
-                loops = Some(1);
-            } else if lower == "loop" {
-                loops = None;
+            if acc.try_flag(&lower) {
+                continue;
             } else if shape.is_none() && parse_wave_shape(&lower).is_some() {
                 shape = parse_wave_shape(&lower);
-            } else if let Some(d) = parse_wave_direction(&lower) {
-                direction = d;
-            } else if let Some(m) = parse_math_op(&lower) {
-                op = m;
-            } else if is_explicit_duration_token(arg) && time.is_none() {
-                time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
+            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else if height.is_none() {
                 height = Some(parse_param_ref(arg, default_unit, &mut sub_effects)?);
-            } else if time.is_none() && !arg.contains('/') && !starts_with_fx_open(arg) {
-                time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
+            } else if acc.time.is_none() && !arg.contains('/') && !starts_with_fx_open(arg) {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else {
                 return None;
             }
         }
     }
 
+    let (periodic, op) = acc.finish();
     Some(EffectSpec {
         effect: EffectFn::Wave {
             shape: shape.unwrap_or(WaveShape::Sine),
             height: height.unwrap_or(ParamRef::Literal(100.0)),
-            time: time.unwrap_or_else(|| EffectDuration::beats(1.0)),
-            width,
-            phase,
-            split,
-            mirror,
-            group_by,
-            direction,
-            offset,
-            loops,
+            periodic,
         },
         op,
         sub_effects,
-        width: 100.0,
         ease_param,
     })
 }
@@ -485,6 +637,14 @@ fn parse_fx_control(args: &[String], default_unit: TimeUnit) -> Option<FxControl
             let v = v.trim();
             match k.as_str() {
                 "shape" => patches.push(FxParamPatch::Shape(parse_wave_shape(v)?)),
+                "easing" => {
+                    let s = match parse_periodic_easing(v)? {
+                        Easing::Linear => WaveShape::RampUp,
+                        Easing::Sine => WaveShape::Sine,
+                        Easing::Step => WaveShape::Square,
+                    };
+                    patches.push(FxParamPatch::Shape(s));
+                }
                 "h" | "height" => {
                     let pv = if let Some(m) = parse_multiplier(v) {
                         FxPatchValue::Multiply(m)
@@ -492,6 +652,14 @@ fn parse_fx_control(args: &[String], default_unit: TimeUnit) -> Option<FxControl
                         FxPatchValue::Absolute(v.replace('%', "").trim().parse::<f32>().ok()?)
                     };
                     patches.push(FxParamPatch::Height(pv));
+                }
+                "m" | "mix" => {
+                    let pv = if let Some(m) = parse_multiplier(v) {
+                        FxPatchValue::Multiply(m)
+                    } else {
+                        FxPatchValue::Absolute(v.replace('%', "").trim().parse::<f32>().ok()?)
+                    };
+                    patches.push(FxParamPatch::Mix(pv));
                 }
                 "t" | "time" | "duration" | "speed" | "rate" => {
                     let pv = if let Some(m) = parse_multiplier(v) {
@@ -569,136 +737,137 @@ fn parse_fx_control(args: &[String], default_unit: TimeUnit) -> Option<FxControl
     }
 }
 
-fn parse_legacy_spec(
-    args: &[String],
-    effect_name: &str,
-    default_unit: TimeUnit,
-) -> Option<EffectSpec> {
+fn parse_random_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec> {
+    let zero_return = args[0].eq_ignore_ascii_case("rnd0");
     let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
-    let mut named_args = HashMap::new();
-    let mut numeric_pos: Vec<String> = Vec::new();
-    let mut pos_dur: Option<String> = None;
-    let mut pos_wave: Option<String> = None;
-    let mut pos_method: Option<String> = None;
+    let mut height: Option<ParamRef> = None;
+    let mut easing = Easing::Linear;
+    let mut acc = PeriodicArgBuilder::new(MathOp::Add);
+    let mut ease_param: Option<String> = None;
 
     for arg in args.iter().skip(1) {
         if arg.contains('=') && !starts_with_fx_open(arg) {
-            let parts: Vec<&str> = arg.splitn(2, '=').collect();
-            named_args.insert(parts[0].trim().to_lowercase(), parts[1].trim().to_string());
-        } else if is_fx_wave_keyword(arg) {
-            if pos_wave.is_none() {
-                pos_wave = Some(arg.clone());
+            let (k, v) = arg.split_once('=')?;
+            let k = k.trim().to_lowercase();
+            let v = v.trim();
+            if acc.try_named(&k, v, default_unit, &mut sub_effects)? {
+                continue;
             }
-        } else if is_fx_method_keyword(arg) {
-            if pos_method.is_none() {
-                pos_method = Some(arg.clone());
+            match k.as_str() {
+                "h" | "height" => {
+                    height = Some(parse_param_ref(v, default_unit, &mut sub_effects)?)
+                }
+                "easing" | "shape" => easing = parse_periodic_easing(v)?,
+                "ease_param" | "ease" => {
+                    ease_param = Some(match v.to_lowercase().as_str() {
+                        "h" | "height" => "height".to_string(),
+                        "w" | "width" => "width".to_string(),
+                        "t" | "time" | "duration" | "speed" | "rate" => "time".to_string(),
+                        _ => return None,
+                    });
+                }
+                _ => return None,
             }
-        } else if is_explicit_duration_token(arg) && pos_dur.is_none() {
-            pos_dur = Some(arg.clone());
-        } else if !arg.contains('/')
-            && !starts_with_fx_open(arg)
-            && pos_dur.is_none()
-            && (pos_wave.is_some() || pos_method.is_some() || numeric_pos.len() >= 2)
-        {
-            pos_dur = Some(arg.clone());
         } else {
-            numeric_pos.push(arg.clone());
+            let lower = arg.trim().to_lowercase();
+            if acc.try_flag(&lower) {
+                continue;
+            } else if let Some(e) = parse_periodic_easing(&lower) {
+                easing = e;
+            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
+            } else if height.is_none() {
+                height = Some(parse_param_ref(arg, default_unit, &mut sub_effects)?);
+            } else if acc.time.is_none() && !arg.contains('/') && !starts_with_fx_open(arg) {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
+            } else {
+                return None;
+            }
         }
     }
 
-    let (pos_min, pos_max) = match numeric_pos.len() {
-        0 => (None, None),
-        1 => {
-            if named_args.contains_key("max") && !named_args.contains_key("min") {
-                (Some(numeric_pos.remove(0)), None)
+    let (periodic, op) = acc.finish();
+    Some(EffectSpec {
+        effect: EffectFn::Random {
+            height: height.unwrap_or(ParamRef::Literal(100.0)),
+            easing,
+            zero_return,
+            periodic,
+        },
+        op,
+        sub_effects,
+        ease_param,
+    })
+}
+
+fn parse_chase_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec> {
+    let mut sub_effects: Vec<SubEffectSpec> = Vec::new();
+    let mut presets: Vec<String> = Vec::new();
+    let mut mix: ParamRef = ParamRef::Literal(100.0);
+    let mut easing = Easing::Linear;
+    let mut acc = PeriodicArgBuilder::new(MathOp::Replace);
+    let mut ease_param: Option<String> = None;
+
+    for arg in args.iter().skip(1) {
+        if is_quoted_token(arg) {
+            let (name, _) = unquote_fx_preset_name(arg)?;
+            presets.push(name);
+        } else if arg.contains('=') && !starts_with_fx_open(arg) {
+            let (k, v) = arg.split_once('=')?;
+            let k = k.trim().to_lowercase();
+            let v = v.trim();
+            if acc.try_named(&k, v, default_unit, &mut sub_effects)? {
+                continue;
+            }
+            match k.as_str() {
+                "m" | "mix" => mix = parse_param_ref(v, default_unit, &mut sub_effects)?,
+                "easing" | "shape" => easing = parse_periodic_easing(v)?,
+                "ease_param" | "ease" => {
+                    ease_param = Some(match v.to_lowercase().as_str() {
+                        "m" | "mix" => "mix".to_string(),
+                        "w" | "width" => "width".to_string(),
+                        "t" | "time" | "duration" | "speed" | "rate" => "time".to_string(),
+                        _ => return None,
+                    });
+                }
+                _ => return None,
+            }
+        } else {
+            let lower = arg.trim().to_lowercase();
+            if acc.try_flag(&lower) {
+                continue;
+            } else if let Some(e) = parse_periodic_easing(&lower) {
+                easing = e;
+            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
+            } else if presets.len() >= 2
+                && acc.time.is_none()
+                && !arg.contains('/')
+                && !starts_with_fx_open(arg)
+                && EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+            {
+                acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else {
-                (None, Some(numeric_pos.remove(0)))
+                let (name, _) = unquote_fx_preset_name(arg)?;
+                presets.push(name);
             }
         }
-        _ => (
-            Some(numeric_pos[0].clone()),
-            Some(numeric_pos[1].clone()),
-        ),
-    };
+    }
 
-    let min_str = named_args
-        .get("min")
-        .cloned()
-        .or(pos_min)
-        .unwrap_or_else(|| "0".to_string());
-    let max_str = named_args
-        .get("max")
-        .cloned()
-        .or(pos_max)
-        .unwrap_or_else(|| "100".to_string());
-    let dur_str = named_args
-        .get("duration")
-        .or(named_args.get("speed"))
-        .or(named_args.get("rate"))
-        .cloned()
-        .or(pos_dur)
-        .unwrap_or_else(|| "1b".to_string());
+    if presets.len() < 2 {
+        return None;
+    }
 
-    let min_val = parse_param_ref(&min_str, default_unit, &mut sub_effects)?;
-    let max_val = parse_param_ref(&max_str, default_unit, &mut sub_effects)?;
-    let duration = parse_duration_param(&dur_str, default_unit, &mut sub_effects)?;
-
-    let wave_str = named_args
-        .get("wave")
-        .or(named_args.get("easing"))
-        .cloned()
-        .or(pos_wave)
-        .unwrap_or_else(|| "linear".to_string());
-    let easing = match wave_str.to_lowercase().as_str() {
-        "sine" => Easing::Sine,
-        "step" => Easing::Step,
-        _ => Easing::Linear,
-    };
-
-    let method_str = named_args
-        .get("method")
-        .or(named_args.get("op"))
-        .cloned()
-        .or(pos_method)
-        .unwrap_or_else(|| "absolute".to_string());
-    let operation = parse_math_op(&method_str).unwrap_or(MathOp::Replace);
-
-    let width_str = named_args
-        .get("width")
-        .or(named_args.get("w"))
-        .cloned()
-        .unwrap_or_else(|| "100".to_string());
-    let width = width_str.replace('%', "").parse::<f32>().unwrap_or(100.0);
-
-    let beat_offset = match named_args.get("offset") {
-        Some(v) => parse_beat_offset(v)?,
-        None => 0.0,
-    };
-
-    let ease_param = match named_args.get("ease_param").or(named_args.get("ease")) {
-        Some(v) => match v.trim().to_lowercase().as_str() {
-            "max" => Some("max".to_string()),
-            "min" => Some("min".to_string()),
-            "duration" | "speed" | "rate" => Some("duration".to_string()),
-            _ => return None,
-        },
-        None => None,
-    };
-
-    let effect = EffectFn::Random {
-        min: min_val,
-        max: max_val,
-        duration,
-        easing,
-        zero_return: effect_name == "rnd0",
-        beat_offset,
-    };
-
+    let (periodic, op) = acc.finish();
     Some(EffectSpec {
-        effect,
-        op: operation,
+        effect: EffectFn::PresetChase {
+            presets,
+            mix,
+            easing,
+            periodic,
+        },
+        op,
         sub_effects,
-        width,
         ease_param,
     })
 }

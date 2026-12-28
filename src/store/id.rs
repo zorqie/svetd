@@ -58,7 +58,6 @@ pub fn next_numeric_id<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// Validate a user-editable entity name: non-empty and must not start with an ASCII digit.
-#[allow(dead_code)]
 pub fn validate_entity_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {

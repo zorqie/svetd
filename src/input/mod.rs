@@ -10,9 +10,10 @@ pub enum InputTriggerSource {
     Osc,
     Midi,
     WebSocket(Option<String>),
+    Cli,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlaybackSyncAction {
     Level,
     Flash,
@@ -57,7 +58,7 @@ impl PlaybackSyncAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyncTarget {
     Playback {
         id: String,

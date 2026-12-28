@@ -9,10 +9,15 @@ pub(super) fn split_top_level_slashes(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 in_quote = None;
             }
             continue;

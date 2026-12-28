@@ -31,7 +31,7 @@ pub enum ParamRefView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EffectFnView {
     Static {
         value: Value,
@@ -58,13 +58,36 @@ pub enum EffectFnView {
         loops: Option<u32>,
     },
     Random {
-        min: ParamRefView,
-        max: ParamRefView,
-        duration: EffectDuration,
+        height: ParamRefView,
         easing: Easing,
         zero_return: bool,
+        time: EffectDuration,
+        width: ParamRefView,
+        phase: PhaseSpread,
+        split: usize,
+        mirror: bool,
+        group_by: usize,
+        direction: WaveDirection,
         #[serde(skip_serializing_if = "Option::is_none")]
-        beat_offset: Option<Value>,
+        offset: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        loops: Option<u32>,
+    },
+    PresetChase {
+        presets: Vec<String>,
+        mix: ParamRefView,
+        easing: Easing,
+        time: EffectDuration,
+        width: ParamRefView,
+        phase: PhaseSpread,
+        split: usize,
+        mirror: bool,
+        group_by: usize,
+        direction: WaveDirection,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        loops: Option<u32>,
     },
     Follow {
         source: ParamId,
@@ -88,8 +111,6 @@ pub struct EffectSpecView {
     #[serde(flatten)]
     pub effect: EffectFnView,
     pub op: MathOp,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub width: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ease_param: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -146,42 +167,57 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
         EffectFn::Wave {
             shape,
             height,
-            time,
-            width,
-            phase,
-            split,
-            mirror,
-            group_by,
-            direction,
-            offset,
-            loops,
+            periodic,
         } => EffectFnView::Wave {
             shape: *shape,
             height: param_ref_view(height),
-            time: time.clone(),
-            width: param_ref_view(width),
-            phase: *phase,
-            split: *split,
-            mirror: *mirror,
-            group_by: *group_by,
-            direction: *direction,
-            offset: (offset.abs() >= 1e-5).then(|| format_number_json(*offset)),
-            loops: *loops,
+            time: periodic.time.clone(),
+            width: param_ref_view(&periodic.width),
+            phase: periodic.phase,
+            split: periodic.split,
+            mirror: periodic.mirror,
+            group_by: periodic.group_by,
+            direction: periodic.direction,
+            offset: (periodic.offset.abs() >= 1e-5).then(|| format_number_json(periodic.offset)),
+            loops: periodic.loops,
         },
         EffectFn::Random {
-            min,
-            max,
-            duration,
+            height,
             easing,
             zero_return,
-            beat_offset,
+            periodic,
         } => EffectFnView::Random {
-            min: param_ref_view(min),
-            max: param_ref_view(max),
-            duration: duration.clone(),
+            height: param_ref_view(height),
             easing: *easing,
             zero_return: *zero_return,
-            beat_offset: (beat_offset.abs() >= 1e-5).then(|| format_number_json(*beat_offset)),
+            time: periodic.time.clone(),
+            width: param_ref_view(&periodic.width),
+            phase: periodic.phase,
+            split: periodic.split,
+            mirror: periodic.mirror,
+            group_by: periodic.group_by,
+            direction: periodic.direction,
+            offset: (periodic.offset.abs() >= 1e-5).then(|| format_number_json(periodic.offset)),
+            loops: periodic.loops,
+        },
+        EffectFn::PresetChase {
+            presets,
+            mix,
+            easing,
+            periodic,
+        } => EffectFnView::PresetChase {
+            presets: presets.clone(),
+            mix: param_ref_view(mix),
+            easing: *easing,
+            time: periodic.time.clone(),
+            width: param_ref_view(&periodic.width),
+            phase: periodic.phase,
+            split: periodic.split,
+            mirror: periodic.mirror,
+            group_by: periodic.group_by,
+            direction: periodic.direction,
+            offset: (periodic.offset.abs() >= 1e-5).then(|| format_number_json(periodic.offset)),
+            loops: periodic.loops,
         },
         EffectFn::Follow {
             source,
@@ -214,11 +250,6 @@ pub fn effect_spec_view(
         name,
         effect: effect_fn_view(&spec.effect),
         op: spec.op,
-        width: if matches!(spec.effect, EffectFn::Wave { .. }) {
-            None
-        } else {
-            Some(format_number_json(spec.width))
-        },
         ease_param: spec.ease_param.clone(),
         sub_effects: spec.sub_effects.iter().map(sub_effect_spec_view).collect(),
     }
@@ -317,6 +348,7 @@ pub fn command_rows(commands: &[TimedCommand], presets: &PresetStore) -> Vec<Com
 pub struct FixtureView {
     pub id: String,
     pub name: String,
+    pub universe: u16,
     pub address: u16,
     #[serde(rename = "type")]
     pub profile_type: String,
@@ -464,6 +496,8 @@ pub struct InitPayload {
     pub state: EngineSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Vec<crate::input::midi::MidiDeviceStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<crate::output::config::OutputStatus>,
 }
 
 pub fn fixtures_and_profiles(
@@ -480,6 +514,7 @@ pub fn fixtures_and_profiles(
             FixtureView {
                 id: id.clone(),
                 name: fix.name.clone(),
+                universe: fix.universe,
                 address: fix.address,
                 profile_type: fix.profile.name.clone(),
             },
@@ -677,6 +712,8 @@ pub fn init_payload(
     fixtures: &HashMap<String, Arc<Fixture>>,
     state: EngineSnapshot,
     midi: Vec<crate::input::midi::MidiDeviceStatus>,
+    outputs: Vec<crate::output::config::OutputStatus>,
+    universe_count: usize,
 ) -> InitPayload {
     let layouts = show.layouts.read().unwrap();
     let groups = show.groups.read().unwrap();
@@ -706,12 +743,13 @@ pub fn init_payload(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            universes: vec![0],
+            universes: (1..=(universe_count.max(1) as u16)).collect(),
         },
         profiles,
         layouts: layouts_view(&layouts),
         state,
         midi,
+        outputs,
     }
 }
 
@@ -799,20 +837,12 @@ mod tests {
     fn test_effect_spec_view_with_id_name_and_sub_effects() {
         let spec = EffectSpec {
             effect: EffectFn::Random {
-                min: ParamRef::Literal(0.0),
-                max: ParamRef::SubEffect(0),
-                duration: EffectDuration::beats(2.0),
+                height: ParamRef::SubEffect(0),
                 easing: Easing::Sine,
                 zero_return: true,
-                beat_offset: 0.0,
-            },
-            op: MathOp::Add,
-            sub_effects: vec![SubEffectSpec {
-                effect: EffectFn::Wave {
-                    shape: WaveShape::Triangle,
-                    height: ParamRef::Literal(100.0),
-                    time: EffectDuration::seconds(4.0),
-                    width: ParamRef::Literal(100.0),
+                periodic: crate::engine::fx::PeriodicParams {
+                    time: EffectDuration::beats(2.0),
+                    width: ParamRef::Literal(50.0),
                     phase: PhaseSpread::Percent(100.0),
                     split: 1,
                     mirror: false,
@@ -821,9 +851,26 @@ mod tests {
                     offset: 0.0,
                     loops: None,
                 },
+            },
+            op: MathOp::Add,
+            sub_effects: vec![SubEffectSpec {
+                effect: EffectFn::Wave {
+                    shape: WaveShape::Triangle,
+                    height: ParamRef::Literal(100.0),
+                    periodic: crate::engine::fx::PeriodicParams {
+                        time: EffectDuration::seconds(4.0),
+                        width: ParamRef::Literal(100.0),
+                        phase: PhaseSpread::Percent(100.0),
+                        split: 1,
+                        mirror: false,
+                        group_by: 1,
+                        direction: WaveDirection::Forward,
+                        offset: 0.0,
+                        loops: None,
+                    },
+                },
                 op: MathOp::Replace,
             }],
-            width: 50.0,
             ease_param: None,
         };
 
@@ -832,9 +879,8 @@ mod tests {
         assert_eq!(j["id"], "fx1");
         assert_eq!(j["name"], "Sparkle");
         assert_eq!(j["kind"], "random");
-        assert_eq!(j["min"], 0);
-        assert_eq!(j["max"], json!({ "sub_effect": 0 }));
-        assert_eq!(j["duration"], "2b");
+        assert_eq!(j["height"], json!({ "sub_effect": 0 }));
+        assert_eq!(j["time"], "2b");
         assert_eq!(j["easing"], "Sine");
         assert_eq!(j["zero_return"], true);
         assert_eq!(j["op"], "Add");
@@ -1075,10 +1121,10 @@ mod tests {
         assert_eq!(ji["effect_spec"]["sub_effects"][0]["to_val"], 100);
         assert_eq!(ji["effect_spec"]["sub_effects"][0]["duration"], "2s");
 
-        let r_ep = command_rows(&parse_with("f1@fx(rnd, 100, 255, 1s, ease_param=min)/2s"), &presets);
+        let r_ep = command_rows(&parse_with("f1@fx(rnd, 100%, 1s, ease_param=width)/2s"), &presets);
         let jep = serde_json::to_value(&r_ep[0]).unwrap();
         assert_eq!(jep["ease_in"], "2s");
-        assert_eq!(jep["effect_spec"]["ease_param"], "min");
+        assert_eq!(jep["effect_spec"]["ease_param"], "width");
 
         // 2. init_payload check for CueList + Executor ease_in/ease_out (no fade_in/fade_out)
         let show = Show::default();
@@ -1145,16 +1191,45 @@ mod tests {
             connected_port: Some("MC-707".into()),
             last_error: None,
         }];
-        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default(), midi_status);
+        let output_status = vec![crate::output::config::OutputStatus {
+            id: "main_artnet".into(),
+            kind: "artnet".into(),
+            enabled: true,
+            active: true,
+            target: "2.0.0.1".into(),
+            routes: vec!["u1->0".into(), "u2->1".into()],
+            last_error: None,
+        }];
+        let rgb_profile =
+            Arc::new(crate::engine::profile::OflProfile::load("config/profiles/generic_rgb.json").unwrap());
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "1".into(),
+            Arc::new(Fixture::new_in_universe("U2 Par", 2, 10, rgb_profile, 0)),
+        );
+        let payload = init_payload(
+            &show,
+            &fixtures,
+            EngineSnapshot::default(),
+            midi_status,
+            output_status,
+            4,
+        );
         let j = serde_json::to_value(&payload).unwrap();
         assert_eq!(j["midi"][0]["id"], "mc707");
         assert_eq!(j["midi"][0]["connected_port"], "MC-707");
+        assert_eq!(j["outputs"][0]["id"], "main_artnet");
+        assert_eq!(j["outputs"][0]["type"], "artnet");
+        assert_eq!(j["outputs"][0]["active"], true);
+        assert_eq!(j["outputs"][0]["routes"], json!(["u1->0", "u2->1"]));
+        assert_eq!(j["setup"]["fixtures"]["1"]["universe"], 2);
+        assert_eq!(j["setup"]["fixtures"]["1"]["address"], 10);
         assert_eq!(j["setup"]["cuelists"]["s1"]["priority"], 75);
         assert_eq!(j["setup"]["cuelists"]["s1"]["ease_in"], "1.5s");
         assert_eq!(j["setup"]["cuelists"]["s1"]["ease_out"], "2.5s");
         assert_eq!(j["setup"]["cuelists"]["s1"]["override_times"], true);
         assert_eq!(j["setup"]["cuelists"]["s1"]["steps"][0]["override_times"], false);
-        assert_eq!(j["setup"]["universes"], json!([0]));
+        assert_eq!(j["setup"]["universes"], json!([1, 2, 3, 4]));
         assert_eq!(j["setup"]["presets"]["Red"]["kind"], "Color");
         assert_eq!(j["setup"]["presets"]["Red"]["params"]["Red"], 100.0);
         assert!(j["setup"]["playbacks"].is_object());
@@ -1253,7 +1328,7 @@ mod tests {
         q1.commands = raw_cmds.iter().map(|s| s.to_string()).collect();
         show.cues.write().unwrap().cues.insert("1".into(), q1);
 
-        let payload = init_payload(&show, &fixtures, EngineSnapshot::default(), Vec::new());
+        let payload = init_payload(&show, &fixtures, EngineSnapshot::default(), Vec::new(), Vec::new(), 4);
         let j = serde_json::to_value(&payload).unwrap();
 
         let sw_ch = j["profiles"]["Stage Wash 12W x 7"]["channels"]
@@ -1372,19 +1447,20 @@ mod tests {
             effect: EffectFn::Wave {
                 shape: WaveShape::Bell,
                 height: ParamRef::Literal(-50.0),
-                time: EffectDuration::beats(0.25),
-                width: ParamRef::Literal(200.0),
-                phase: PhaseSpread::Percent(-100.0),
-                split: 2,
-                mirror: true,
-                group_by: 2,
-                direction: WaveDirection::Bounce,
-                offset: 0.5,
-                loops: Some(1),
+                periodic: crate::engine::fx::PeriodicParams {
+                    time: EffectDuration::beats(0.25),
+                    width: ParamRef::Literal(200.0),
+                    phase: PhaseSpread::Percent(-100.0),
+                    split: 2,
+                    mirror: true,
+                    group_by: 2,
+                    direction: WaveDirection::Bounce,
+                    offset: 0.5,
+                    loops: Some(1),
+                },
             },
             op: MathOp::Multiply,
             sub_effects: vec![],
-            width: 100.0,
             ease_param: None,
         };
 
@@ -1472,7 +1548,7 @@ mod tests {
             ],
         });
 
-        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default(), Vec::new());
+        let payload = init_payload(&show, &HashMap::new(), EngineSnapshot::default(), Vec::new(), Vec::new(), 4);
         let j = serde_json::to_value(&payload).unwrap();
 
         // All 8 setup collections are objects
@@ -1661,7 +1737,7 @@ mod tests {
             );
         }
 
-        let payload = init_payload(&show, &fixtures, state, Vec::new());
+        let payload = init_payload(&show, &fixtures, state, Vec::new(), Vec::new(), 4);
         let raw = serde_json::to_string(&payload).unwrap();
 
         assert_key_order(&raw, "fixtures", &["1", "2", "10"]);
@@ -1676,5 +1752,57 @@ mod tests {
         let state_json = &raw[state_start..];
         assert_key_order(state_json, "cues", &["1", "2", "10", "10.1", "10.2", "10.10"]);
         assert_key_order(state_json, "cuelists", &["1", "2", "10"]);
+    }
+
+    #[test]
+    fn test_b077_random_effect_spec_view_roundtrip() {
+        let presets = PresetStore::default();
+        let cmds = parse_with(
+            "f1..4@fx(rnd0,h=-75%,t=2b,w=40%,ph=50%,op=sub,into=2,mirror,by=2,bounce,offset=1:4b,once,sine,ease_param=width)",
+        );
+        let rows = command_rows(&cmds, &presets);
+        let j = serde_json::to_value(&rows[0]).unwrap();
+        let fx = &j["effect_spec"];
+        assert_eq!(fx["kind"], "random");
+        assert_eq!(fx["height"], -75);
+        assert_eq!(fx["easing"], "Sine");
+        assert_eq!(fx["zero_return"], true);
+        assert_eq!(fx["time"], "2b");
+        assert_eq!(fx["width"], 40);
+        assert_eq!(fx["phase"], json!({ "percent": 50.0 }));
+        assert_eq!(fx["split"], 2);
+        assert_eq!(fx["mirror"], true);
+        assert_eq!(fx["group_by"], 2);
+        assert_eq!(fx["direction"], "bounce");
+        assert_eq!(fx["offset"], 0.25);
+        assert_eq!(fx["loops"], 1);
+        assert_eq!(fx["op"], "Sub");
+        assert_eq!(fx["ease_param"], "width");
+    }
+
+    #[test]
+    fn test_b079_preset_chase_effect_spec_view() {
+        let presets = PresetStore::default();
+        let cmds = parse_with(
+            "f1..4@fx(chase,'Warm White','Cool, White',t=4b,mix=75%,w=40%,ph=50%,op=add,into=2,mirror,by=2,bounce,offset=1:4b,once,sine,ease_param=width)",
+        );
+        let rows = command_rows(&cmds, &presets);
+        let j = serde_json::to_value(&rows[0]).unwrap();
+        let fx = &j["effect_spec"];
+        assert_eq!(fx["kind"], "preset_chase");
+        assert_eq!(fx["presets"], json!(["Warm White", "Cool, White"]));
+        assert_eq!(fx["mix"], 75);
+        assert_eq!(fx["easing"], "Sine");
+        assert_eq!(fx["time"], "4b");
+        assert_eq!(fx["width"], 40);
+        assert_eq!(fx["phase"], json!({ "percent": 50.0 }));
+        assert_eq!(fx["split"], 2);
+        assert_eq!(fx["mirror"], true);
+        assert_eq!(fx["group_by"], 2);
+        assert_eq!(fx["direction"], "bounce");
+        assert_eq!(fx["offset"], 0.25);
+        assert_eq!(fx["loops"], 1);
+        assert_eq!(fx["op"], "Add");
+        assert_eq!(fx["ease_param"], "width");
     }
 }

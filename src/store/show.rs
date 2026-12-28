@@ -836,6 +836,47 @@ impl Show {
             self.cues.read().unwrap().save_to_file(&paths.cues);
         }
     }
+
+    pub fn save_groups(&self) -> Result<(), String> {
+        self.save_store(StoreKind::Groups)
+    }
+
+    pub fn save_store(&self, kind: StoreKind) -> Result<(), String> {
+        let Some(ref paths) = self.paths else {
+            return Ok(());
+        };
+        let (path, json) = match kind {
+            StoreKind::Cues => (&paths.cues, self.cues.read().unwrap().to_json_string()?),
+            StoreKind::CueLists => (
+                &paths.cuelists,
+                self.cuelists.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Groups => (&paths.groups, self.groups.read().unwrap().to_json_string()?),
+            StoreKind::Playbacks => (
+                &paths.playbacks,
+                self.playbacks.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Executors => (
+                &paths.executors,
+                self.executors.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Effects => (
+                &paths.effects,
+                self.effects.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Presets => (
+                &paths.presets,
+                self.presets.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Patch | StoreKind::Layouts | StoreKind::Bindings => {
+                return Err(format!(
+                    "Saving store '{}' is not supported",
+                    kind.filename()
+                ));
+            }
+        };
+        fs::write(path, json).map_err(|e| format!("Failed to write '{}': {}", path, e))
+    }
 }
 
 #[cfg(test)]
@@ -1037,5 +1078,90 @@ mod tests {
         let missing = temp_path("does_not_exist");
         assert!(ShowData::load_show(Some(&missing), None, TimeUnit::Seconds).is_err());
         assert!(LoadedStore::load_store(StoreKind::Cues, Some(&missing), None, &parse_state).is_err());
+    }
+
+    #[test]
+    fn test_b069_save_store_and_group_next_id() {
+        let mut groups = GroupStore::default();
+        assert_eq!(groups.next_id(), "1");
+        groups.groups.insert(
+            "1".into(),
+            crate::store::group_store::Group {
+                name: "One".into(),
+                fixtures: vec!["1".into()],
+            },
+        );
+        groups.groups.insert(
+            "5".into(),
+            crate::store::group_store::Group {
+                name: "Five".into(),
+                fixtures: vec!["5".into()],
+            },
+        );
+        assert_eq!(groups.next_id(), "6");
+
+        // In-memory Show with paths: None returns Ok(())
+        let mem_show = Show::default();
+        assert!(mem_show.save_groups().is_ok());
+        assert!(mem_show.save_store(StoreKind::Cues).is_ok());
+        assert!(mem_show.save_store(StoreKind::Patch).is_ok());
+
+        // File-backed Show saves the 7 hot-mutable stores and rejects Patch/Layouts/Bindings
+        let dir = temp_path("b069_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let store_settings = StoreSettings {
+            patch: dir.join("patch.json").to_string_lossy().into_owned(),
+            profiles_dir: dir.join("profiles").to_string_lossy().into_owned(),
+            cues: dir.join("cues.json").to_string_lossy().into_owned(),
+            presets: dir.join("presets.json").to_string_lossy().into_owned(),
+            groups: dir.join("groups.json").to_string_lossy().into_owned(),
+            layouts: dir.join("layouts").to_string_lossy().into_owned(),
+            effects: dir.join("effects.json").to_string_lossy().into_owned(),
+            cuelists: dir.join("cuelists.json").to_string_lossy().into_owned(),
+            playbacks: dir.join("playbacks.json").to_string_lossy().into_owned(),
+            executors: dir.join("executors.json").to_string_lossy().into_owned(),
+            bindings: dir.join("bindings.json").to_string_lossy().into_owned(),
+        };
+
+        let mut show = Show::default();
+        show.paths = Some(store_settings.clone());
+        *show.groups.write().unwrap() = groups;
+
+        show.save_groups().unwrap();
+        let loaded_groups =
+            GroupStore::from_json_str(&fs::read_to_string(&store_settings.groups).unwrap())
+                .unwrap();
+        assert_eq!(loaded_groups.groups.len(), 2);
+        assert_eq!(loaded_groups.next_id(), "6");
+
+        let parse_state = ParserState::default();
+        for kind in [
+            StoreKind::Cues,
+            StoreKind::CueLists,
+            StoreKind::Groups,
+            StoreKind::Playbacks,
+            StoreKind::Executors,
+            StoreKind::Effects,
+            StoreKind::Presets,
+        ] {
+            show.save_store(kind).unwrap();
+            let path = Path::new(kind.configured_path(&store_settings));
+            assert!(
+                path.exists(),
+                "expected {} to be written",
+                path.display()
+            );
+            assert!(
+                LoadedStore::load_store(kind, Some(path), None, &parse_state).is_ok(),
+                "expected {} to parse back cleanly",
+                kind.filename()
+            );
+        }
+
+        for readonly in [StoreKind::Patch, StoreKind::Layouts, StoreKind::Bindings] {
+            assert!(show.save_store(readonly).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

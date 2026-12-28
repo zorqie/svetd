@@ -81,8 +81,8 @@ fn test_parser_semantic_and_fx_with_slashes() {
         ..
     } = tc.cmd
     {
-        if let EffectFn::Wave { time, .. } = spec.effect {
-            assert_eq!(time, EffectDuration::beats(0.5));
+        if let EffectFn::Wave { periodic, .. } = spec.effect {
+            assert_eq!(periodic.time, EffectDuration::beats(0.5));
         } else {
             panic!("Expected Wave");
         }
@@ -383,8 +383,8 @@ fn test_p2_1_ratio_beat_notation() {
             value: AtValue::Effect(spec),
             ..
         } => match spec.effect {
-            EffectFn::Wave { time, .. } => {
-                assert_eq!(time, EffectDuration::beats(0.25));
+            EffectFn::Wave { periodic, .. } => {
+                assert_eq!(periodic.time, EffectDuration::beats(0.25));
             }
             _ => panic!("Expected Wave"),
         },
@@ -530,12 +530,13 @@ fn test_p2_5_fx_envelope_and_inline_param_timing() {
             assert_eq!(
                 spec.effect,
                 EffectFn::Random {
-                    min: ParamRef::Literal(0.0),
-                    max: ParamRef::SubEffect(0),
-                    duration: EffectDuration::beats(0.5),
+                    height: ParamRef::SubEffect(0),
                     easing: Easing::Sine,
                     zero_return: false,
-                    beat_offset: 0.0,
+                    periodic: crate::engine::fx::PeriodicParams {
+                        time: EffectDuration::beats(0.5),
+                        ..crate::engine::fx::PeriodicParams::default()
+                    },
                 }
             );
         }
@@ -554,9 +555,9 @@ fn test_p2_5_fx_envelope_and_inline_param_timing() {
                 spec.effect,
                 EffectFn::Wave {
                     height: ParamRef::SubEffect(0),
-                    time: EffectDuration::Beats(ParamRef::Literal(b)),
+                    periodic,
                     ..
-                } if (b - 0.5).abs() < 1e-4
+                } if matches!(periodic.time, EffectDuration::Beats(ParamRef::Literal(b)) if (b - 0.5).abs() < 1e-4)
             ));
             assert!(matches!(
                 spec.sub_effects[0].effect,
@@ -566,30 +567,32 @@ fn test_p2_5_fx_envelope_and_inline_param_timing() {
         _ => panic!("Expected At::Effect"),
     }
 
-    // 4. ease_param=min + validation errors (and legacy cycle rejected)
-    let tc4 = parse_one("f1@fx(rnd, 100, 255, 1s, ease_param=min)/2s").unwrap();
+    // 4. ease_param=width + validation errors (and legacy cycle / 2-number rnd rejected)
+    let tc4 = parse_one("f1@fx(rnd, 100%, 1s, ease_param=width)/2s").unwrap();
     match tc4.cmd {
         Command::At {
             value: AtValue::Effect(spec),
             ..
-        } => assert_eq!(spec.ease_param, Some("min".to_string())),
+        } => assert_eq!(spec.ease_param, Some("width".to_string())),
         _ => panic!("Expected At::Effect"),
     }
-    assert!(parse_one("f1@fx(rnd, 100, 255, 1s, ease_param=bogus)").is_err());
-    assert!(parse_one("f1@fx(rnd, 0, 100/abc, 1s)").is_err());
+    assert!(parse_one("f1@fx(rnd, 100%, 1s, ease_param=min)").is_err());
+    assert!(parse_one("f1@fx(rnd, 100%, 1s, ease_param=bogus)").is_err());
+    assert!(parse_one("f1@fx(rnd, 100/abc, 1s)").is_err());
+    assert!(parse_one("f1@fx(rnd, 0, 100, 1s)").is_err());
     assert!(parse_one("f1@fx(cycle,0,255,1s)").is_err());
 
     // 5. Normalization of bare unitless inline param & fx duration + envelope slots
     let mut st_sec = ParserState::default();
     st_sec.default_time_unit = TimeUnit::Seconds;
-    let cmds_s = parse_command_line_with_state("f1@fx(rnd,0,100/2,1:2b)/3", &mut st_sec)
+    let cmds_s = parse_command_line_with_state("f1@fx(rnd,100%/2,1:2b)/3", &mut st_sec)
         .unwrap()
         .unwrap();
     match &cmds_s[0] {
         SystemCommand::AddCue {
             cue: CueOrId::Cue(cue),
             ..
-        } => assert_eq!(cue.commands, vec!["f1@fx(rnd,0,100/2s,1:2b)/3s".to_string()]),
+        } => assert_eq!(cue.commands, vec!["f1@fx(rnd,100%/2s,1:2b)/3s".to_string()]),
         _ => panic!("Expected AddCue"),
     }
 
@@ -622,7 +625,7 @@ fn test_post_phase2_cli_and_cue_parsing_parity() {
         ("f1@Locate", TimeUnit::Seconds, "f1@Locate"),
         ("f1@full/1:4b", TimeUnit::Seconds, "f1@full/0.25b"),
         ("f1@fx(rnd, 100/2s, sine, 1:2b)", TimeUnit::Seconds, "f1@fx(rnd,100/2s,sine,1:2b)"),
-        ("f1@fx(rnd, 100, 255, 1s, ease_param=min)/2s", TimeUnit::Seconds, "f1@fx(rnd,100,255,1s,ease_param=min)/2s"),
+        ("f1@fx(rnd, 100%, 1s, ease_param=width)/2s", TimeUnit::Seconds, "f1@fx(rnd,100%,1s,ease_param=width)/2s"),
         ("1..3@fx(bell, 100%/2, 1:4)/3", TimeUnit::Beats, "1..3@fx(bell,100%/2b,1:4b)/3b"),
         ("f1@50/2?", TimeUnit::Seconds, "f1@50/2s"),
     ];
@@ -946,8 +949,14 @@ fn test_g30_cli_target_validation_and_lenient_cues() {
         "f4.p3.bogus@100",
         "gTop.bogus@100",
         "0@100",
-        "513@100",
-        "1..600@100",
+        "2049@100",
+        "1..2100@100",
+        "0u1@100",
+        "5u1@100",
+        "2u0@100",
+        "2u513@100",
+        "3u1..513@100",
+        "3u10..5@100",
         "10..2@100",
         "f5..2@100",
         "f@100",
@@ -1228,15 +1237,17 @@ fn test_b047_parse_wave_shorthand_named_aliases_and_defaults() {
         EffectFn::Wave {
             shape: WaveShape::Sine,
             height: ParamRef::Literal(100.0),
-            time: EffectDuration::beats(4.0),
-            width: ParamRef::Literal(100.0),
-            phase: PhaseSpread::Percent(100.0),
-            split: 1,
-            mirror: false,
-            group_by: 1,
-            direction: WaveDirection::Forward,
-            offset: 0.0,
-            loops: None,
+            periodic: crate::engine::fx::PeriodicParams {
+                time: EffectDuration::beats(4.0),
+                width: ParamRef::Literal(100.0),
+                phase: PhaseSpread::Percent(100.0),
+                split: 1,
+                mirror: false,
+                group_by: 1,
+                direction: WaveDirection::Forward,
+                offset: 0.0,
+                loops: None,
+            },
         }
     );
 
@@ -1253,41 +1264,43 @@ fn test_b047_parse_wave_shorthand_named_aliases_and_defaults() {
         EffectFn::Wave {
             shape: WaveShape::Bell,
             height: ParamRef::Literal(-50.0),
-            time: EffectDuration::beats(0.25),
-            width: ParamRef::Literal(200.0),
-            phase: PhaseSpread::Percent(-100.0),
-            split: 2,
-            mirror: true,
-            group_by: 2,
-            direction: WaveDirection::Bounce,
-            offset: 0.5,
-            loops: Some(1),
+            periodic: crate::engine::fx::PeriodicParams {
+                time: EffectDuration::beats(0.25),
+                width: ParamRef::Literal(200.0),
+                phase: PhaseSpread::Percent(-100.0),
+                split: 2,
+                mirror: true,
+                group_by: 2,
+                direction: WaveDirection::Bounce,
+                offset: 0.5,
+                loops: Some(1),
+            },
         }
     );
 
     // 3. Shape aliases (`tri`, `linear`, `step`) + loop=0/inf/3 + inline h ease + nested sub-effect
     let (s_tri, _) = parse_spec("f1@fx(tri, 50, 2b, loop=3, alternate)", &mut st);
-    assert!(matches!(s_tri.effect, EffectFn::Wave { shape: WaveShape::Triangle, loops: Some(3), direction: WaveDirection::Alternate, .. }));
+    assert!(matches!(s_tri.effect, EffectFn::Wave { shape: WaveShape::Triangle, ref periodic, .. } if periodic.loops == Some(3) && periodic.direction == WaveDirection::Alternate));
     let (s_lin, _) = parse_spec("f1@fx(linear, 50, 2b, loop=0)", &mut st);
-    assert!(matches!(s_lin.effect, EffectFn::Wave { shape: WaveShape::RampUp, loops: None, .. }));
+    assert!(matches!(s_lin.effect, EffectFn::Wave { shape: WaveShape::RampUp, ref periodic, .. } if periodic.loops.is_none()));
     let (s_step, _) = parse_spec("f1@fx(step, 50, 2b, loop=inf, ph=random, op=abs)", &mut st);
     assert_eq!(s_step.op, MathOp::Replace);
-    assert!(matches!(s_step.effect, EffectFn::Wave { shape: WaveShape::Square, phase: PhaseSpread::Random, loops: None, .. }));
+    assert!(matches!(s_step.effect, EffectFn::Wave { shape: WaveShape::Square, ref periodic, .. } if periodic.phase == PhaseSpread::Random && periodic.loops.is_none()));
 
     // 4. Inline easing & nested fx
     let (s_inline, raw_inline) = parse_spec("f1@fx(bell, h=100%/2, t=4)", &mut st);
     assert_eq!(raw_inline, "f1@fx(bell,h=100%/2b,t=4b)");
     assert!(matches!(s_inline.effect, EffectFn::Wave { height: ParamRef::SubEffect(0), .. }));
 
-    // 5. Legacy `rnd` / `rnd0` accepts `offset=`
-    let (s_rnd, _) = parse_spec("f1@fx(rnd, 0, 100, 2b, offset=1:2b)", &mut st);
-    assert!(matches!(s_rnd.effect, EffectFn::Random { beat_offset, .. } if (beat_offset - 0.5).abs() < 1e-5));
+    // 5. Unified `rnd` / `rnd0` accepts `offset=`
+    let (s_rnd, _) = parse_spec("f1@fx(rnd, 100%, 2b, offset=1:2b)", &mut st);
+    assert!(matches!(s_rnd.effect, EffectFn::Random { ref periodic, .. } if (periodic.offset - 0.5).abs() < 1e-5));
 
     // 6. `mirror=on` / `mirror=off`
     let (s_mirror_on, _) = parse_spec("f1..4@fx(sine, 100, 2b, into=2, mirror=on)", &mut st);
-    assert!(matches!(s_mirror_on.effect, EffectFn::Wave { mirror: true, .. }));
+    assert!(matches!(s_mirror_on.effect, EffectFn::Wave { ref periodic, .. } if periodic.mirror));
     let (s_mirror_off, _) = parse_spec("f1..4@fx(sine, 100, 2b, into=2, mirror=off)", &mut st);
-    assert!(matches!(s_mirror_off.effect, EffectFn::Wave { mirror: false, .. }));
+    assert!(matches!(s_mirror_off.effect, EffectFn::Wave { ref periodic, .. } if !periodic.mirror));
 
     // 7. Case-insensitive `fx(` / `FX(` / `Fx(`
     let (s_upper_fx, raw_upper_fx) = parse_spec("f1..4@FX(bell)", &mut st);
@@ -2023,13 +2036,13 @@ fn test_b067_group_exclusions_parsing_and_validation() {
             value: AtValue::Level(100.0),
         }
     );
-    // Comma precedence: g1-f2,f4@full -> Mixed(Fixtures(["4"]), Groups([g1-f2]))
+    // Comma precedence: g1-f2,f4@full -> Mixed(Groups([g1-f2]), Fixtures(["4"])) (order preserved)
     assert_eq!(
         parse_many("g1-f2,f4@full", &mut lenient).unwrap()[0].cmd,
         Command::At {
             target: Target::Mixed(vec![
-                Target::Fixtures(vec!["4".into()]),
                 Target::Groups(vec![g_sel("1", None, 0, vec![GroupExclusion::Fixture("2".into())])]),
+                Target::Fixtures(vec!["4".into()]),
             ]),
             value: AtValue::Level(255.0),
         }
@@ -2201,4 +2214,1053 @@ fn test_numeric_at_level_beats_saved_effect_ids() {
             fx_line
         );
     }
+}
+
+#[test]
+fn test_b070_parse_save_group_and_cue_aliases() {
+    let mut st = ParserState::default();
+
+    assert!(matches!(
+        &parse_command_line_with_state("save g=Front Wash", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveGroup { id: None, name } if name == "Front Wash"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save G=Front Wash", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveGroup { id: None, name } if name == "Front Wash"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save g5=Front Wash", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveGroup { id: Some(id), name } if id == "5" && name == "Front Wash"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save G12=Side_Fill", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveGroup { id: Some(id), name } if id == "12" && name == "Side_Fill"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save q=Intro Look", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveProgrammer { id: None, name } if name == "Intro Look"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save Q=Intro Look", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveProgrammer { id: None, name } if name == "Intro Look"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save q10.5=Halfway", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveProgrammer { id: Some(id), name } if id == "10.5" && name == "Halfway"
+    ));
+    assert!(matches!(
+        &parse_command_line_with_state("save My Look", &mut st).unwrap().unwrap()[0],
+        SystemCommand::SaveProgrammer { id: None, name } if name == "My Look"
+    ));
+
+    for bad in [
+        "save g0=Bad",
+        "save g10.5=Bad",
+        "save gabc=Bad",
+        "save g'1'=Bad",
+        "save g=",
+        "save g=123Bad",
+        "save q=",
+        "save q=99Bad",
+        "save   ",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_b071_parse_path_commands() {
+    use crate::input::{PlaybackSyncAction, SyncTarget};
+    use crate::store::show::StoreKind;
+
+    let mut st = ParserState::default();
+    let parse_one = |line: &str, st: &mut ParserState| -> SystemCommand {
+        parse_command_line_with_state(line, st)
+            .unwrap_or_else(|e| panic!("Expected Ok for `{}`, got Err: {}", line, e))
+            .unwrap_or_else(|| panic!("Expected Some for `{}`", line))
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+
+    // Transient playback levels (0..1 and %)
+    for (line, expected_val) in [
+        ("/pb/1/level=0.5", 0.5_f32),
+        ("/playbacks/2/level=50%", 0.5_f32),
+        ("/PB/1/Level=100%", 1.0_f32),
+        ("/pb/1/level=0", 0.0_f32),
+    ] {
+        match parse_one(line, &mut st) {
+            SystemCommand::SetTransient {
+                target:
+                    SyncTarget::Playback {
+                        action: PlaybackSyncAction::Level,
+                        ..
+                    },
+                value,
+            } => assert!(
+                (value - expected_val).abs() < 1e-5,
+                "{}: got {}, expected {}",
+                line,
+                value,
+                expected_val
+            ),
+            other => panic!("{}: unexpected {:?}", line, other),
+        }
+    }
+
+    // Transient playback buttons
+    for (line, expected_action, expected_val) in [
+        ("/pb/1/flash=1", PlaybackSyncAction::Flash, 1.0_f32),
+        ("/pb/1/go=true", PlaybackSyncAction::Go, 1.0_f32),
+        ("/pb/1/stop=on", PlaybackSyncAction::Stop, 1.0_f32),
+        ("/pb/1/pause=off", PlaybackSyncAction::Pause, 0.0_f32),
+        ("/pb/1/next=false", PlaybackSyncAction::Next, 0.0_f32),
+        ("/pb/1/prev=0", PlaybackSyncAction::Prev, 0.0_f32),
+    ] {
+        match parse_one(line, &mut st) {
+            SystemCommand::SetTransient {
+                target: SyncTarget::Playback { id, action },
+                value,
+            } => {
+                assert_eq!(id, "1", "{}", line);
+                assert_eq!(action, expected_action, "{}", line);
+                assert!((value - expected_val).abs() < 1e-5, "{}", line);
+            }
+            other => panic!("{}: unexpected {:?}", line, other),
+        }
+    }
+
+    // Transient executors (all 3 aliases)
+    for (line, expected_id, expected_val) in [
+        ("/x/1=1", "1", 1.0_f32),
+        ("/exec/2=true", "2", 1.0_f32),
+        ("/executors/3=off", "3", 0.0_f32),
+    ] {
+        match parse_one(line, &mut st) {
+            SystemCommand::SetTransient {
+                target: SyncTarget::Executor { id },
+                value,
+            } => {
+                assert_eq!(id, expected_id, "{}", line);
+                assert!((value - expected_val).abs() < 1e-5, "{}", line);
+            }
+            other => panic!("{}: unexpected {:?}", line, other),
+        }
+    }
+
+    // Transient global
+    for (line, expected_name, expected_val) in [
+        ("/global/tempo=128", "tempo", 128.0_f32),
+        ("/Global/master=0.75", "master", 0.75_f32),
+    ] {
+        match parse_one(line, &mut st) {
+            SystemCommand::SetTransient {
+                target: SyncTarget::GlobalParam { name },
+                value,
+            } => {
+                assert_eq!(name, expected_name, "{}", line);
+                assert!((value - expected_val).abs() < 1e-5, "{}", line);
+            }
+            other => panic!("{}: unexpected {:?}", line, other),
+        }
+    }
+
+    // Persisted stores (sigil + full name aliases, first `=` split, spaces/`/` in RHS, empty RHS, case preservation)
+    let cases: &[(&str, StoreKind, &str, &[&str], &str)] = &[
+        ("/q/10.5/in=2s", StoreKind::Cues, "10.5", &["in"], "2s"),
+        (
+            "/cues/316/name=Intro / Verse",
+            StoreKind::Cues,
+            "316",
+            &["name"],
+            "Intro / Verse",
+        ),
+        ("/q/316/hold=", StoreKind::Cues, "316", &["hold"], ""),
+        (
+            "/q/1/commands/1=f1@fx(h=50%)",
+            StoreKind::Cues,
+            "1",
+            &["commands", "1"],
+            "f1@fx(h=50%)",
+        ),
+        (
+            "/s/6/cues/2/hold=2b",
+            StoreKind::CueLists,
+            "6",
+            &["cues", "2", "hold"],
+            "2b",
+        ),
+        (
+            "/cuelists/6/steps/2/length=2b",
+            StoreKind::CueLists,
+            "6",
+            &["steps", "2", "length"],
+            "2b",
+        ),
+        (
+            "/g/1/fixtures=f1..4,f7",
+            StoreKind::Groups,
+            "1",
+            &["fixtures"],
+            "f1..4,f7",
+        ),
+        (
+            "/groups/1/name=Front Wash",
+            StoreKind::Groups,
+            "1",
+            &["name"],
+            "Front Wash",
+        ),
+        (
+            "/pb/1/priority=80",
+            StoreKind::Playbacks,
+            "1",
+            &["priority"],
+            "80",
+        ),
+        (
+            "/playbacks/1/cue_list=2",
+            StoreKind::Playbacks,
+            "1",
+            &["cue_list"],
+            "2",
+        ),
+        (
+            "/x/1/on_cmd=go q1/2s",
+            StoreKind::Executors,
+            "1",
+            &["on_cmd"],
+            "go q1/2s",
+        ),
+        (
+            "/exec/1/priority=90",
+            StoreKind::Executors,
+            "1",
+            &["priority"],
+            "90",
+        ),
+        (
+            "/executors/1/type=Toggle",
+            StoreKind::Executors,
+            "1",
+            &["type"],
+            "Toggle",
+        ),
+        (
+            "/fx/3/raw=fx(sine,50%,2b)",
+            StoreKind::Effects,
+            "3",
+            &["raw"],
+            "fx(sine,50%,2b)",
+        ),
+        ("/effects/3/name=Slow", StoreKind::Effects, "3", &["name"], "Slow"),
+        (
+            "/p/Red/params/Red=255",
+            StoreKind::Presets,
+            "Red",
+            &["params", "Red"],
+            "255",
+        ),
+        (
+            "/presets/Warm/kind=Color",
+            StoreKind::Presets,
+            "Warm",
+            &["kind"],
+            "Color",
+        ),
+    ];
+
+    for (line, exp_store, exp_id, exp_path, exp_val) in cases {
+        match parse_one(line, &mut st) {
+            SystemCommand::SetStoreProperty {
+                store,
+                id,
+                path,
+                value,
+            } => {
+                assert_eq!(store, *exp_store, "{}", line);
+                assert_eq!(id, *exp_id, "{}", line);
+                assert_eq!(
+                    path.iter().map(String::as_str).collect::<Vec<_>>(),
+                    *exp_path,
+                    "{}",
+                    line
+                );
+                assert_eq!(value, *exp_val, "{}", line);
+            }
+            other => panic!("{}: unexpected {:?}", line, other),
+        }
+    }
+
+    // Invalid paths & values
+    for bad in [
+        "/q/1/priority",
+        "/",
+        "//q/1/name=x",
+        "/q//name=x",
+        "/q/1/=x",
+        "/q/1=foo",
+        "/pb/1=0.5",
+        "/global=128",
+        "/global/a/b=1",
+        "/pb/1/level=1.5",
+        "/pb/1/level=-0.1",
+        "/pb/1/level=120%",
+        "/pb/1/level=abc",
+        "/pb/1/flash=2",
+        "/x/1=maybe",
+        "/f/1/name=x",
+        "/patch/1/name=x",
+        "/layouts/cues=x",
+        "/bindings/x=y",
+        "/unknown/1/x=y",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+
+    // Stored cue commands reject leading-slash paths
+    let mut resolver = |_p: &str, n: &str| n.to_string();
+    assert!(parse_command("/q/1/priority=80", &mut st, &mut resolver).is_err());
+    assert!(parse_command("/x/1/on_cmd=f1@50", &mut st, &mut resolver).is_err());
+}
+
+#[test]
+fn test_b074_target_order_and_group_ranges() {
+    use crate::engine::command::CueOrId;
+    use crate::engine::target::{GroupExclusion, GroupSelector};
+    use crate::store::group_store::{Group, GroupStore};
+
+    let mut lenient = ParserState::default();
+
+    // Exact left-to-right token order preserved in Target::Mixed
+    assert_eq!(
+        parse_many("f1,g1,f2,g2@50", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Mixed(vec![
+                Target::Fixtures(vec!["1".into()]),
+                Target::Groups(vec![GroupSelector::simple("1")]),
+                Target::Fixtures(vec!["2".into()]),
+                Target::Groups(vec![GroupSelector::simple("2")]),
+            ]),
+            value: AtValue::Level(50.0),
+        }
+    );
+    assert_eq!(
+        parse_many("g1,f1,g2,f2@red", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Mixed(vec![
+                Target::Groups(vec![GroupSelector::simple("1")]),
+                Target::Fixtures(vec!["1".into()]),
+                Target::Groups(vec![GroupSelector::simple("2")]),
+                Target::Fixtures(vec!["2".into()]),
+            ]),
+            value: AtValue::Preset("red".into()),
+        }
+    );
+
+    let mixed_ch = parse_many("1,f2,g1,f3@50", &mut lenient).unwrap();
+    assert_eq!(mixed_ch.len(), 2);
+    assert_eq!(
+        mixed_ch[0].cmd,
+        Command::Channel {
+            channels: ChannelList(vec![1]),
+            value: ChannelValue::Level(50.0),
+        }
+    );
+    assert_eq!(
+        mixed_ch[1].cmd,
+        Command::At {
+            target: Target::Mixed(vec![
+                Target::Fixtures(vec!["2".into()]),
+                Target::Groups(vec![GroupSelector::simple("1")]),
+                Target::Fixtures(vec!["3".into()]),
+            ]),
+            value: AtValue::Level(50.0),
+        }
+    );
+
+    // Group ranges (lenient)
+    assert_eq!(
+        parse_many("g1..4@red", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Groups(vec![
+                GroupSelector::simple("1"),
+                GroupSelector::simple("2"),
+                GroupSelector::simple("3"),
+                GroupSelector::simple("4"),
+            ]),
+            value: AtValue::Preset("red".into()),
+        }
+    );
+    assert_eq!(
+        parse_many("g1..8*2@full", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Groups(vec![
+                GroupSelector::simple("1"),
+                GroupSelector::simple("3"),
+                GroupSelector::simple("5"),
+                GroupSelector::simple("7"),
+            ]),
+            value: AtValue::Level(255.0),
+        }
+    );
+    assert_eq!(
+        parse_many("g1..8*2+1@full", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Groups(vec![
+                GroupSelector::simple("2"),
+                GroupSelector::simple("4"),
+                GroupSelector::simple("6"),
+                GroupSelector::simple("8"),
+            ]),
+            value: AtValue::Level(255.0),
+        }
+    );
+    assert_eq!(
+        parse_many("g1..4.red@100", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::WithParameters(
+                Box::new(Target::Groups(vec![
+                    GroupSelector::simple("1"),
+                    GroupSelector::simple("2"),
+                    GroupSelector::simple("3"),
+                    GroupSelector::simple("4"),
+                ])),
+                vec!["Red".into()],
+            ),
+            value: AtValue::Level(100.0),
+        }
+    );
+    assert_eq!(
+        parse_many("gAll-g1..3@full", &mut lenient).unwrap()[0].cmd,
+        Command::At {
+            target: Target::Groups(vec![GroupSelector {
+                id: "gAll".into(),
+                step: None,
+                offset: 0,
+                exclude: vec![
+                    GroupExclusion::Group("1".into()),
+                    GroupExclusion::Group("2".into()),
+                    GroupExclusion::Group("3".into()),
+                ],
+            }]),
+            value: AtValue::Level(255.0),
+        }
+    );
+
+    // Group ranges (strict CLI mode filters to existing groups & rejects empty/invalid)
+    let mut gs = GroupStore::default();
+    for id in ["1", "2", "4"] {
+        gs.groups.insert(
+            id.into(),
+            Group {
+                name: format!("G{}", id),
+                fixtures: vec!["1".into()],
+            },
+        );
+    }
+    let mut strict = ParserState {
+        group_store: Some(Arc::new(RwLock::new(gs))),
+        ..Default::default()
+    };
+    let res = parse_command_line_with_state("g1..4@50", &mut strict)
+        .unwrap()
+        .unwrap();
+    match &res[0] {
+        SystemCommand::AddCue {
+            cue: CueOrId::Cue(c),
+            ..
+        } => assert_eq!(
+            c.parsed_commands[0].cmd,
+            Command::At {
+                target: Target::Groups(vec![
+                    GroupSelector::simple("1"),
+                    GroupSelector::simple("2"),
+                    GroupSelector::simple("4"),
+                ]),
+                value: AtValue::Level(50.0),
+            }
+        ),
+        other => panic!("Expected AddCue, got {:?}", other),
+    }
+
+    for bad in ["g0..3@50", "g4..1@50", "g10..12@50", "g1..4-f2@50"] {
+        assert!(
+            parse_command_line_with_state(bad, &mut strict).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_b077_parse_unified_rnd_and_rnd0_and_config_migration() {
+    use crate::engine::command::{CueOrId, FxControl, FxParamPatch};
+    use crate::engine::fx::{
+        Easing, EffectDuration, EffectFn, MathOp, ParamRef, PeriodicParams, PhaseSpread,
+        WaveDirection, WaveShape,
+    };
+    use crate::settings::TimeUnit;
+    use crate::store::cue_store::CueStore;
+    use crate::store::effect_store::EffectStore;
+
+    let mut st = ParserState::default();
+    st.default_time_unit = TimeUnit::Beats;
+    let parse_spec = |line: &str, st: &mut ParserState| match parse_command_line_with_state(line, st)
+        .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+        .unwrap()
+        .remove(0)
+    {
+        SystemCommand::AddCue {
+            cue: CueOrId::Cue(cue),
+            ..
+        } => match cue.parsed_commands.into_iter().next().unwrap().cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } => (spec, cue.commands[0].clone()),
+            other => panic!("expected At::Effect, got {:?}", other),
+        },
+        other => panic!("expected AddCue, got {:?}", other),
+    };
+
+    // 1. Bare defaults (including case-insensitive FX(RND0))
+    let (s_def, _) = parse_spec("f1@fx(rnd)", &mut st);
+    assert_eq!(s_def.op, MathOp::Add);
+    assert_eq!(
+        s_def.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(100.0),
+            easing: Easing::Linear,
+            zero_return: false,
+            periodic: PeriodicParams::default(),
+        }
+    );
+    let (s_def0, raw_def0) = parse_spec("f1@FX(RND0)", &mut st);
+    assert_eq!(raw_def0, "f1@fx(RND0)");
+    assert!(matches!(
+        s_def0.effect,
+        EffectFn::Random {
+            zero_return: true,
+            easing: Easing::Linear,
+            ..
+        }
+    ));
+
+    // 2. Positional shorthand
+    let (s_p1, _) = parse_spec("f1@fx(rnd, 100, 2b)", &mut st);
+    assert_eq!(
+        s_p1.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(100.0),
+            easing: Easing::Linear,
+            zero_return: false,
+            periodic: PeriodicParams {
+                time: EffectDuration::beats(2.0),
+                ..PeriodicParams::default()
+            },
+        }
+    );
+    let (s_p2, _) = parse_spec("f1@fx(rnd0, 50%, 1b, sine)", &mut st);
+    assert!(matches!(
+        s_p2.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(50.0),
+            easing: Easing::Sine,
+            zero_return: true,
+            ref periodic,
+        } if periodic.time == EffectDuration::beats(1.0)
+    ));
+    let (s_p3, _) = parse_spec("f1@fx(rnd, -50%, 2s, step, abs)", &mut st);
+    assert_eq!(s_p3.op, MathOp::Replace);
+    assert!(matches!(
+        s_p3.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(-50.0),
+            easing: Easing::Step,
+            zero_return: false,
+            ref periodic,
+        } if periodic.time == EffectDuration::seconds(2.0)
+    ));
+    let (s_p4, _) = parse_spec("f1@fx(rnd, 2b)", &mut st);
+    assert!(matches!(
+        s_p4.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(100.0),
+            ref periodic,
+            ..
+        } if periodic.time == EffectDuration::beats(2.0)
+    ));
+
+    // 3. Full PeriodicParams named & flag args
+    let (s_full, _) = parse_spec(
+        "f1..4@fx(rnd, h=80%, t=4b, w=40%, ph=random, op=sub, into=2, mirror, by=2, bounce, offset=1:4b, once, easing=sine, ease_param=time)",
+        &mut st,
+    );
+    assert_eq!(s_full.op, MathOp::Subtract);
+    assert_eq!(s_full.ease_param.as_deref(), Some("time"));
+    assert_eq!(
+        s_full.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(80.0),
+            easing: Easing::Sine,
+            zero_return: false,
+            periodic: PeriodicParams {
+                time: EffectDuration::beats(4.0),
+                width: ParamRef::Literal(40.0),
+                phase: PhaseSpread::Random,
+                split: 2,
+                mirror: true,
+                group_by: 2,
+                direction: WaveDirection::Bounce,
+                offset: 0.25,
+                loops: Some(1),
+            },
+        }
+    );
+    let (s_m_off, _) = parse_spec("f1@fx(rnd, into=2, mirror=off, loop=3)", &mut st);
+    assert!(matches!(
+        s_m_off.effect,
+        EffectFn::Random { ref periodic, .. } if !periodic.mirror && periodic.loops == Some(3)
+    ));
+    let (s_l0, _) = parse_spec("f1@fx(rnd, loop=0)", &mut st);
+    assert!(matches!(s_l0.effect, EffectFn::Random { ref periodic, .. } if periodic.loops.is_none()));
+    let (s_linf, _) = parse_spec("f1@fx(rnd, loop=inf)", &mut st);
+    assert!(matches!(s_linf.effect, EffectFn::Random { ref periodic, .. } if periodic.loops.is_none()));
+
+    // 4. Unitless normalization in Beats mode
+    let (_, raw_norm) = parse_spec("f1@fx(rnd, 100%/2, 4)", &mut st);
+    assert_eq!(raw_norm, "f1@fx(rnd,100%/2b,4b)");
+
+    // 5. Reject legacy 2-number syntax and obsolete/invalid args
+    for bad in [
+        "f1@fx(rnd, 0, 100, 2b)",
+        "f1@fx(rnd, min=0, max=100)",
+        "f1@fx(rnd, max=100)",
+        "f1@fx(rnd, into=0)",
+        "f1@fx(rnd, by=0)",
+        "f1@fx(rnd, easing=bell)",
+        "f1@fx(rnd, ease_param=min)",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+
+    // 6. Live FxControl `easing=step`
+    match parse_command_line_with_state("f1..4@fx(easing=step)", &mut st)
+        .unwrap()
+        .unwrap()
+        .remove(0)
+    {
+        SystemCommand::AddCue {
+            cue: CueOrId::Cue(cue),
+            ..
+        } => assert_eq!(
+            cue.parsed_commands[0].cmd,
+            Command::FxControl {
+                target: Target::Fixtures(vec!["1".into(), "2".into(), "3".into(), "4".into()]),
+                control: FxControl::Mutate(vec![FxParamPatch::Shape(WaveShape::Square)]),
+            }
+        ),
+        other => panic!("expected AddCue, got {:?}", other),
+    }
+
+    // 7. Migrated config/show/effects.json & config/show/cues.json
+    let effects_raw = std::fs::read_to_string("config/show/effects.json").unwrap();
+    assert!(
+        !effects_raw.contains("\"params\""),
+        "Stale params key must be removed from config/show/effects.json"
+    );
+    let effects = EffectStore::from_json_str(&effects_raw, TimeUnit::Seconds).unwrap();
+    for id in ["1", "2", "3"] {
+        assert!(
+            effects.effects.get(id).and_then(|e| e.spec.as_ref()).is_some(),
+            "Expected effect '{}' to load and parse spec",
+            id
+        );
+    }
+    let mut load_state = ParserState::default();
+    load_state.saved_effects = effects.parsed_specs();
+    let cues = CueStore::load_from_file("config/show/cues.json", &load_state);
+    let q102 = cues.cues.get("102").expect("expected cue 102");
+    let rnd_cmd = q102
+        .parsed_commands
+        .iter()
+        .find_map(|tc| match &tc.cmd {
+            Command::At {
+                value: AtValue::Effect(spec),
+                ..
+            } if matches!(spec.effect, EffectFn::Random { .. }) => Some(spec),
+            _ => None,
+        })
+        .expect("expected Random effect command in cue 102");
+    assert_eq!(rnd_cmd.op, MathOp::Replace);
+    assert!(matches!(
+        rnd_cmd.effect,
+        EffectFn::Random {
+            height: ParamRef::Literal(h),
+            ..
+        } if (h - 100.0).abs() < 1e-5
+    ));
+}
+
+#[test]
+fn test_b079_parse_preset_chase_and_quote_aware_args() {
+    use crate::engine::command::{CueOrId, FxControl, FxParamPatch, FxPatchValue};
+    use crate::engine::fx::{
+        Easing, EffectDuration, EffectFn, MathOp, ParamRef, PeriodicParams, PhaseSpread,
+        WaveDirection,
+    };
+    use crate::settings::TimeUnit;
+
+    let mut st = ParserState::default();
+    st.default_time_unit = TimeUnit::Beats;
+    let parse_one = |line: &str, st: &mut ParserState| match parse_command_line_with_state(line, st)
+        .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+        .unwrap()
+        .remove(0)
+    {
+        SystemCommand::AddCue {
+            cue: CueOrId::Cue(cue),
+            ..
+        } => (cue.parsed_commands.into_iter().next().unwrap(), cue.commands[0].clone()),
+        other => panic!("expected AddCue, got {:?}", other),
+    };
+
+    // 1. 2-preset & 3-preset defaults (case-insensitive FX(CHASE, ...))
+    let (tc2, _) = parse_one("f1@FX(CHASE, Red, Green)", &mut st);
+    match tc2.cmd {
+        Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } => {
+            assert_eq!(spec.op, MathOp::Replace);
+            assert_eq!(
+                spec.effect,
+                EffectFn::PresetChase {
+                    presets: vec!["Red".into(), "Green".into()],
+                    mix: ParamRef::Literal(100.0),
+                    easing: Easing::Linear,
+                    periodic: PeriodicParams::default(),
+                }
+            );
+        }
+        other => panic!("expected At::Effect, got {:?}", other),
+    }
+
+    let (tc3, _) = parse_one("f1@fx(chase, Red, Green, Blue, 3b, sine)", &mut st);
+    match tc3.cmd {
+        Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } => assert!(matches!(
+            spec.effect,
+            EffectFn::PresetChase {
+                ref presets,
+                easing: Easing::Sine,
+                ref periodic,
+                ..
+            } if presets == &["Red", "Green", "Blue"] && periodic.time == EffectDuration::beats(3.0)
+        )),
+        other => panic!("expected At::Effect, got {:?}", other),
+    }
+
+    // 2. Quoted preset names (single/double quotes, spaces, commas, parens, '=', '/', escaped quote, keywords)
+    let (tc_q, _) = parse_one(
+        r#"f1@fx(chase, 'Warm White', "Cool, (White)", 'Pan = Right', 'Joe\'s / Red', 'Sine', 'Once', '4b', 2s)"#,
+        &mut st,
+    );
+    match tc_q.cmd {
+        Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } => assert!(matches!(
+            spec.effect,
+            EffectFn::PresetChase {
+                ref presets,
+                ref periodic,
+                ..
+            } if presets == &[
+                "Warm White",
+                "Cool, (White)",
+                "Pan = Right",
+                "Joe's / Red",
+                "Sine",
+                "Once",
+                "4b",
+            ] && periodic.time == EffectDuration::seconds(2.0)
+        )),
+        other => panic!("expected At::Effect, got {:?}", other),
+    }
+
+    // 3. Envelope timing suffix after quoted preset containing '/'
+    let (tc_env, _) = parse_one("f1@fx(chase,'50/50 Mix','Cool, White',2s)/1s/2s", &mut st);
+    assert_eq!(tc_env.timing.delay, Some(EffectDuration::seconds(1.0)));
+    assert_eq!(tc_env.timing.ease_in, Some(EffectDuration::seconds(2.0)));
+    match tc_env.cmd {
+        Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } => assert!(matches!(
+            spec.effect,
+            EffectFn::PresetChase { ref presets, .. } if presets == &["50/50 Mix", "Cool, White"]
+        )),
+        other => panic!("expected At::Effect, got {:?}", other),
+    }
+
+    // 4. Dot-parameter filter
+    let (tc_dot, _) = parse_one("f1..4.pan@fx(chase, Left, Right, 4b)", &mut st);
+    match tc_dot.cmd {
+        Command::At { target, .. } => assert_eq!(
+            target,
+            Target::WithParameters(
+                Box::new(Target::Fixtures(vec!["1".into(), "2".into(), "3".into(), "4".into()])),
+                vec!["Pan".into()],
+            )
+        ),
+        other => panic!("expected At, got {:?}", other),
+    }
+
+    // 5. Full PeriodicParams + mix/m + easing/shape + ease_param + unitless normalization (Beats & Seconds)
+    let (tc_full, raw_beats) = parse_one(
+        "f1..4@fx(chase, Red, Green, m=80%/2, 4, w=40%, ph=50%, op=add, into=2, mirror, by=2, bounce, offset=1:4b, once, easing=step, ease_param=time)",
+        &mut st,
+    );
+    assert_eq!(
+        raw_beats,
+        "f1..4@fx(chase,Red,Green,m=80%/2b,4b,w=40%,ph=50%,op=add,into=2,mirror,by=2,bounce,offset=1:4b,once,easing=step,ease_param=time)"
+    );
+    match tc_full.cmd {
+        Command::At {
+            value: AtValue::Effect(spec),
+            ..
+        } => {
+            assert_eq!(spec.op, MathOp::Add);
+            assert_eq!(spec.ease_param.as_deref(), Some("time"));
+            assert_eq!(
+                spec.effect,
+                EffectFn::PresetChase {
+                    presets: vec!["Red".into(), "Green".into()],
+                    mix: ParamRef::SubEffect(0),
+                    easing: Easing::Step,
+                    periodic: PeriodicParams {
+                        time: EffectDuration::beats(4.0),
+                        width: ParamRef::Literal(40.0),
+                        phase: PhaseSpread::Percent(50.0),
+                        split: 2,
+                        mirror: true,
+                        group_by: 2,
+                        direction: WaveDirection::Bounce,
+                        offset: 0.25,
+                        loops: Some(1),
+                    },
+                }
+            );
+        }
+        other => panic!("expected At::Effect, got {:?}", other),
+    }
+
+    let mut st_sec = ParserState::default();
+    st_sec.default_time_unit = TimeUnit::Seconds;
+    let (_, raw_sec) = parse_one("f1@fx(chase, Red, Green, mix=100%/2, 4)", &mut st_sec);
+    assert_eq!(raw_sec, "f1@fx(chase,Red,Green,mix=100%/2s,4s)");
+
+    // 6. Live FxControl mix= / m=
+    let (tc_m1, _) = parse_one("f1..4@fx(mix=50%)", &mut st);
+    assert_eq!(
+        tc_m1.cmd,
+        Command::FxControl {
+            target: Target::Fixtures(vec!["1".into(), "2".into(), "3".into(), "4".into()]),
+            control: FxControl::Mutate(vec![FxParamPatch::Mix(FxPatchValue::Absolute(50.0))]),
+        }
+    );
+    let (tc_m2, _) = parse_one("f1..4@fx(m=0.5x)", &mut st);
+    assert_eq!(
+        tc_m2.cmd,
+        Command::FxControl {
+            target: Target::Fixtures(vec!["1".into(), "2".into(), "3".into(), "4".into()]),
+            control: FxControl::Mutate(vec![FxParamPatch::Mix(FxPatchValue::Multiply(0.5))]),
+        }
+    );
+
+    // 7. Error cases & raw DMX channel rejection
+    for bad in [
+        "f1@fx(chase)",
+        "f1@fx(chase, Red)",
+        "f1@fx(chase, Red, 4b)",
+        "f1@fx(chase, 'Red, Green)",
+        "f1@fx(chase, '', Green)",
+        "f1@fx(chase, Red, Green, ease_param=height)",
+        "f1@fx(chase, Red, Green, ease_param=min)",
+        "f1@fx(chase, Red, Green, into=0)",
+        "f1@fx(chase, Red, Green, by=0)",
+        "f1@fx(chase, Red, Green, easing=bell)",
+        "1..4@fx(chase, Red, Green, 2b)",
+        "1..2,f1@fx(chase, Red, Green, 2b)",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_b084_universe_channel_syntax_ranges_and_validation() {
+    let mut st = ParserState::default();
+    let parse_ch = |line: &str, state: &mut ParserState| -> ChannelList {
+        let cmds = parse_command_line_with_state(line, state)
+            .unwrap_or_else(|e| panic!("Unexpected error for `{}`: {}", line, e))
+            .unwrap();
+        match &cmds[0] {
+            SystemCommand::AddCue {
+                cue: crate::engine::command::CueOrId::Cue(c),
+                ..
+            } => match &c.parsed_commands[0].cmd {
+                Command::Channel { channels, .. } => channels.clone(),
+                other => panic!("Expected Channel for `{}`, got {:?}", line, other),
+            },
+            other => panic!("Expected AddCue for `{}`, got {:?}", line, other),
+        }
+    };
+
+    // Single channels & case-insensitive 'u'/'U'
+    assert_eq!(parse_ch("3u217@88", &mut st), ChannelList(vec![1241]));
+    assert_eq!(parse_ch("3U217@88", &mut st), ChannelList(vec![1241]));
+    // Universe 1 explicit matches flat channel
+    assert_eq!(parse_ch("1u371@50", &mut st), parse_ch("371@50", &mut st));
+    assert_eq!(parse_ch("1u371@50", &mut st), ChannelList(vec![371]));
+
+    // Shorthand & explicit same-universe ranges
+    assert_eq!(
+        parse_ch("3u1..16@100", &mut st),
+        ChannelList((1025..=1040).collect())
+    );
+    assert_eq!(
+        parse_ch("3u1..3u16@100", &mut st),
+        parse_ch("3u1..16@100", &mut st)
+    );
+
+    // Stepped range with offset
+    assert_eq!(
+        parse_ch("3u1..32*2+1@50", &mut st),
+        ChannelList((1025..=1056).skip(1).step_by(2).collect())
+    );
+
+    // Cross-universe ranges (with and without step)
+    assert_eq!(
+        parse_ch("1u500..2u10@255", &mut st),
+        ChannelList((500..=522).collect())
+    );
+    assert_eq!(
+        parse_ch("1u500..2u10*2@255", &mut st),
+        ChannelList((500..=522).step_by(2).collect())
+    );
+
+    // Flat channels across all 4 universes remain valid
+    assert_eq!(
+        parse_ch("513..2048@0", &mut st),
+        ChannelList((513..=2048).collect())
+    );
+    assert_eq!(
+        parse_ch("1..2048@0", &mut st),
+        ChannelList((1..=2048).collect())
+    );
+
+    // Invalid tokens (default 4 universes)
+    for bad in [
+        "0u1@50",
+        "5u1@50",
+        "2u0@50",
+        "2u513@50",
+        "3u@50",
+        "3u1u2@50",
+        "3u1..513@50",
+        "3u10..5@50",
+        "3u1.red@50",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+
+    // Dynamic universe_count bounds check
+    st.universe_count = 2;
+    assert_eq!(parse_ch("2u512@50", &mut st), ChannelList(vec![1024]));
+    assert!(parse_command_line_with_state("3u1@50", &mut st).is_err());
+    assert!(parse_command_line_with_state("1025@50", &mut st).is_err());
+}
+
+#[test]
+fn test_b087_parse_output_commands() {
+    use crate::engine::command::OutputCommand;
+
+    let mut st = ParserState::default();
+    let parse_one = |line: &str, state: &mut ParserState| {
+        parse_command_line_with_state(line, state)
+            .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+            .unwrap()
+            .remove(0)
+    };
+
+    assert_eq!(
+        parse_one("output status", &mut st),
+        SystemCommand::Output(OutputCommand::Status)
+    );
+    assert_eq!(
+        parse_one("OUTPUT RELOAD", &mut st),
+        SystemCommand::Output(OutputCommand::Reload)
+    );
+    assert_eq!(
+        parse_one("output enable main_artnet", &mut st),
+        SystemCommand::Output(OutputCommand::Enable {
+            id: "main_artnet".into()
+        })
+    );
+    assert_eq!(
+        parse_one("output disable main_artnet", &mut st),
+        SystemCommand::Output(OutputCommand::Disable {
+            id: "main_artnet".into()
+        })
+    );
+    assert_eq!(
+        parse_one("output restart main_artnet", &mut st),
+        SystemCommand::Output(OutputCommand::Restart {
+            id: "main_artnet".into()
+        })
+    );
+
+    for bad in [
+        "output",
+        "output bogus",
+        "output status extra",
+        "output reload extra",
+        "output enable",
+        "output disable a b",
+        "output restart",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+
+    let mut resolver = |_: &str, s: &str| s.to_string();
+    assert!(parse_command("output status", &mut st, &mut resolver).is_err());
 }

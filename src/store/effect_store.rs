@@ -56,7 +56,6 @@ impl EffectStore {
         Ok(store)
     }
 
-    #[allow(dead_code)] // wired in B041/B042
     pub fn to_json_string(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize effects store: {}", e))

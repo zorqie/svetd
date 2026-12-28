@@ -106,6 +106,9 @@ fn parse_command_inner(
     if line.is_empty() {
         return Ok(None);
     }
+    if line.starts_with('/') {
+        return Err("Path commands ('/...') are not allowed inside cue commands".to_string());
+    }
     let default_unit = state.default_time_unit;
 
     let lower_line = line.to_lowercase();
@@ -150,6 +153,7 @@ fn parse_command_inner(
             &state.fixture_cells,
             strict_fixtures,
             strict_groups,
+            state.universe_count.max(1),
         )?;
         match &t {
             Target::WithParameters(inner, _) => {
@@ -255,7 +259,12 @@ fn parse_command_inner(
     if let Some(channels) = ch_opt {
         let ch_val = match &parsed_val {
             ParsedVal::Level(n) => ChannelValue::Level(*n),
-            ParsedVal::Effect(spec) => ChannelValue::Effect(spec.clone()),
+            ParsedVal::Effect(spec) => {
+                if matches!(spec.effect, crate::engine::fx::EffectFn::PresetChase { .. }) {
+                    return Err("Preset chase cannot be applied to raw channels".to_string());
+                }
+                ChannelValue::Effect(spec.clone())
+            }
             ParsedVal::Preset(name) => {
                 return Err(format!("Presets ('{}') cannot be applied to raw channels", name));
             }

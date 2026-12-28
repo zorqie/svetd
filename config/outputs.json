@@ -1,0 +1,20 @@
+{
+  "universe_count": 4,
+  "outputs": [
+    {
+      "id": "main_artnet",
+      "type": "artnet",
+      "enabled": true,
+      "bind": "2.0.0.12",
+      "port": 6454,
+      "target": "2.0.0.1",
+      "fps": 40,
+      "routes": [
+        { "universe": 1, "port_address": 0 },
+        { "universe": 2, "port_address": 1 },
+        { "universe": 3, "port_address": 2 },
+        { "universe": 4, "port_address": 3 }
+      ]
+    }
+  ]
+}

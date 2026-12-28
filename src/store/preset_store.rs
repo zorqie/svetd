@@ -150,6 +150,11 @@ impl PresetStore {
         self.presets.get(canonical)
     }
 
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Preset> {
+        let canonical = self.index.get(&name.to_lowercase())?.clone();
+        self.presets.get_mut(&canonical)
+    }
+
     pub fn len(&self) -> usize {
         self.presets.len()
     }

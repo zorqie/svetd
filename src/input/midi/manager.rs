@@ -282,6 +282,15 @@ impl MidiManager {
         Ok(())
     }
 
+    pub fn disconnect_all(&mut self) {
+        for dev in &mut self.devices {
+            if dev.connection.take().is_some() {
+                info!("Disconnected MIDI device '{}'", dev.config.id);
+            }
+            dev.connected_port = None;
+        }
+    }
+
     pub fn set_surface(&mut self, id: &str, surface_name: &str) -> Result<(), String> {
         let compiled = load_and_compile_surface(
             &self.settings.surfaces_dir,
