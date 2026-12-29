@@ -1,0 +1,124 @@
+{
+  "$schema": "https://raw.githubusercontent.com/OpenLightingProject/open-fixture-library/master/schemas/fixture.json",
+  "name": "2in1 RGB Pixel Bar",
+  "categories": ["Effect", "Color Changer"],
+  "meta": {
+    "authors": ["Ilian"],
+    "createDate": "2026-12-28",
+    "lastModifyDate": "2026-12-28"
+  },
+  "links": {
+    "productPage": [
+    ],
+    "video": [
+    ]
+  },
+  "physical": {
+    "dimensions": [1050, 70, 130],
+    "weight": 3.5,
+    "power": 150,
+    "DMXconnector": "3-pin",
+    "bulb": {
+      "type": "LED"
+    }
+  },
+  "matrix": {
+    "pixelKeys": [
+      [
+        ["P1","P2","P3","P4","P5","P6","P7","P8","P9","P10","P11","P12","P13","P14","P15","P16"],
+        ["W1","W2","W3","W4","W5","W6","W7","W8","W9","W10","W11","W12","W13","W14","W15","W16"],
+        ["P17","P18","P19","P20","P21","P22","P23","P24","P25","P26","P27","P28","P29","P30","P31","P32"]
+      ]
+    ],
+    "pixelGroups": {
+      "Master" : "all",
+      "RGB": { "name": ["^P\\d+$"] },
+      "White":  { "name": ["^W\\d+$"] }
+    }
+  },
+  "templateChannels": {
+    "$pixelKey Red": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Red"
+      }
+    },
+    "$pixelKey Green": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Green"
+      }
+    },
+    "$pixelKey Blue": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "Blue"
+      }
+    },
+    "$pixelKey White": {
+      "capability": {
+        "type": "ColorIntensity",
+        "color": "White"
+      }
+    }
+  },
+  "availableChannels": {
+    "Dimmer": {
+      "highlightValue": 255,
+      "capability": {
+        "type": "Intensity"
+      }
+    },
+    "Strobe": {
+      "defaultValue": 0,
+      "capabilities": [
+        {
+          "dmxRange": [0, 0],
+          "type": "ShutterStrobe",
+          "shutterEffect": "Open"
+        },
+        {
+          "dmxRange": [1, 255],
+          "type": "ShutterStrobe",
+          "shutterEffect": "Strobe",
+          "speedStart": "0Hz",
+          "speedEnd": "20Hz"
+        }
+      ]
+    }
+  },
+  "modes": [
+    {
+      "name": "112-channel",
+      "shortName": "112ch",
+      "channels": [
+        {
+          "insert": "matrixChannels",
+          "repeatFor": [
+            "P1","P2","P3","P4","P5","P6","P7","P8","P9","P10","P11","P12","P13","P14","P15","P16",
+            "P17","P18","P19","P20","P21","P22","P23","P24","P25","P26","P27","P28","P29","P30","P31","P32"
+          ],
+          "channelOrder": "perPixel",
+          "templateChannels": [
+            "$pixelKey Red",
+            "$pixelKey Green",
+            "$pixelKey Blue"
+          ]
+        },
+                {
+          "insert": "matrixChannels",
+          "repeatFor": [
+            "W1","W2","W3","W4","W5","W6","W7","W8","W9","W10","W11","W12","W13","W14","W15","W16"
+          ],
+          "channelOrder": "perPixel",
+          "templateChannels": [
+            "$pixelKey White"
+          ]
+        }
+      ]
+    }
+  ],
+  "fixtureKey": "2in1-pixel-bar",
+  "manufacturerKey": "oppsk",
+  "oflURL": ""
+}

@@ -1,4 +1,4 @@
-use crate::engine::command::{CueOrId, MidiCommand, OutputCommand, SystemCommand};
+use crate::engine::command::{CueOrId, MidiCommand, OscCommand, OutputCommand, SystemCommand};
 use crate::settings::TimeUnit;
 use crate::store::show::{LoadTarget, StoreKind};
 
@@ -452,4 +452,32 @@ pub(super) fn parse_output(rest: &str) -> Result<SystemCommand, String> {
         }
     };
     Ok(SystemCommand::Output(cmd))
+}
+
+pub(super) fn parse_osc(rest: &str) -> Result<SystemCommand, String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(sub) = tokens.first() else {
+        return Err("Usage: osc <status|reload>".to_string());
+    };
+    let cmd = match sub.to_ascii_lowercase().as_str() {
+        "status" => {
+            if tokens.len() != 1 {
+                return Err("Usage: osc status".to_string());
+            }
+            OscCommand::Status
+        }
+        "reload" => {
+            if tokens.len() != 1 {
+                return Err("Usage: osc reload".to_string());
+            }
+            OscCommand::Reload
+        }
+        other => {
+            return Err(format!(
+                "Unknown osc subcommand '{}'. Usage: osc <status|reload>",
+                other
+            ));
+        }
+    };
+    Ok(SystemCommand::Osc(cmd))
 }

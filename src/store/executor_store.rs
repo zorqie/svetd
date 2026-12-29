@@ -14,18 +14,6 @@ impl ExecutorStore {
         Self::default()
     }
 
-    pub fn parse_exec_target(target: &str) -> Option<(usize, usize, usize)> {
-        let rest = target.strip_prefix("Exec ")?;
-        let mut parts = rest.split('.');
-        let page = parts.next()?.parse::<usize>().ok()?;
-        let row = parts.next()?.parse::<usize>().ok()?;
-        let col = parts.next()?.parse::<usize>().ok()?;
-        if parts.next().is_some() || page == 0 || row == 0 || col == 0 {
-            return None;
-        }
-        Some((page, row, col))
-    }
-
     pub fn from_json_str(contents: &str) -> Result<Self, String> {
         serde_json::from_str::<ExecutorStore>(contents)
             .map_err(|e| format!("Failed to parse executors JSON: {}", e))
@@ -83,10 +71,6 @@ mod tests {
         let x2 = store.executors.get("2").unwrap();
         assert!(!x2.name.is_empty());
         assert!(x2.on_cmd.is_some());
-
-        assert_eq!(ExecutorStore::parse_exec_target("Exec 1.1.1"), Some((1, 1, 1)));
-        assert_eq!(ExecutorStore::parse_exec_target("Exec 0.0.0"), None);
-        assert_eq!(ExecutorStore::parse_exec_target("PB1"), None);
 
         // Legacy fade_in/fade_out deserialize aliases + ease_in/ease_out serialization
         let legacy: Executor = serde_json::from_str(

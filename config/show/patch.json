@@ -221,6 +221,13 @@
       "address": 300,
       "profile": "3in1_pixel_bar",
       "mode": 0
+    },
+    "2001": {
+      "name": "Pix Panel",
+      "universe": 2,
+      "address": 1,
+      "profile": "2in1_pixel_bar",
+      "mode": 0
     }
   }
 }

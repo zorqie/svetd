@@ -10,7 +10,7 @@ This reference documents the current CLI and cue command grammar implemented in 
 - `fx.rs` — inline `fx(...)` specifications and normalization
 - `timing.rs` — duration literals, top-level slash splitting, and activation/release timing slots
 
-When a line is parsed, leading `/` path commands are dispatched first, then leading verbs (`swap`, `clear`, `save`, `load`, `midi`, `output`, `go`, `next`, `prev`, `pause`, `stop`, `add q...`, `sub`). Everything else falls through to `@` command / target selection parsing. Leading/trailing whitespace is trimmed and empty lines are ignored.
+When a line is parsed, leading `/` path commands are dispatched first, then leading verbs (`swap`, `clear`, `save`, `load`, `midi`, `output`, `osc`, `go`, `next`, `prev`, `pause`, `stop`, `add q...`, `sub`). Everything else falls through to `@` command / target selection parsing. Leading/trailing whitespace is trimmed and empty lines are ignored.
 
 ---
 
@@ -253,6 +253,13 @@ output reload                          -> reload `config/outputs.json` and resta
 output enable <id>                     -> enable and start an output device
 output disable <id>                    -> stop and disable an output device
 output restart <id>                    -> stop and restart an enabled output device (e.g. after plugging in an Art-Net NIC)
+```
+
+### OSC Input (`osc`)
+
+```text
+osc status                             -> show OSC listener state, bound address, mappings/rule counts, and any bind error
+osc reload                             -> reload `config/osc.json` and restart the UDP listener cleanly (keeps active listener if config is invalid)
 ```
 
 ### Daemon Lifecycle (CLI only)

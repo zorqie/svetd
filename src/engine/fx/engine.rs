@@ -28,6 +28,7 @@ pub struct EffectGroup {
     pub origin: Origin,
     pub elements: Vec<Vec<ParamId>>,
     pub effect_ids: Vec<EffectId>,
+    pub target_keys: HashSet<String>,
     pub paused: bool,
 }
 
@@ -305,11 +306,23 @@ impl EffectEngine {
     }
 
     /// Register a runtime `EffectGroup` linking sibling effect instances spawned together.
+    #[cfg(test)]
     pub fn register_effect_group(
         &mut self,
         origin: Origin,
         elements: Vec<Vec<ParamId>>,
         effect_ids: Vec<EffectId>,
+    ) -> EffectGroupId {
+        self.register_effect_group_with_scope(origin, elements, effect_ids, HashSet::new())
+    }
+
+    /// Register a runtime `EffectGroup` with optional canonical bare-target entity keys.
+    pub fn register_effect_group_with_scope(
+        &mut self,
+        origin: Origin,
+        elements: Vec<Vec<ParamId>>,
+        effect_ids: Vec<EffectId>,
+        target_keys: HashSet<String>,
     ) -> EffectGroupId {
         let id = EffectGroupId(self.next_group_id);
         self.next_group_id += 1;
@@ -320,6 +333,7 @@ impl EffectEngine {
                 origin,
                 elements,
                 effect_ids,
+                target_keys,
                 paused: false,
             },
         );
@@ -455,6 +469,7 @@ impl EffectEngine {
 
     /// Apply a live `FxControl` to all active `EffectGroup`s whose target set exactly matches `target_pids`.
     /// Rejects partial-subset overlaps with `FxControlResult::PartialMatch`.
+    #[cfg(test)]
     pub fn apply_fx_control(
         &mut self,
         target_pids: &[ParamId],
@@ -463,10 +478,25 @@ impl EffectEngine {
         current_beat: f32,
         bpm: f32,
     ) -> FxControlResult {
-        if target_pids.is_empty() {
+        self.apply_fx_control_with_scope(target_pids, None, control, now, current_beat, bpm)
+    }
+
+    /// Apply a live `FxControl`, optionally matching bare-target entity keys when no explicit
+    /// `.param` filter was supplied (so e.g. `f1..32@fx(t=2s)` matches a running RGB `PresetChase`).
+    pub fn apply_fx_control_with_scope(
+        &mut self,
+        target_pids: &[ParamId],
+        bare_target_scope: Option<(&HashSet<String>, &HashSet<ParamId>)>,
+        control: &FxControl,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> FxControlResult {
+        let target_set: HashSet<ParamId> = target_pids.iter().copied().collect();
+        let has_bare_scope = bare_target_scope.is_some_and(|(keys, _)| !keys.is_empty());
+        if target_set.is_empty() && !has_bare_scope {
             return FxControlResult::NoMatch;
         }
-        let target_set: HashSet<ParamId> = target_pids.iter().copied().collect();
 
         self.prune_dead_groups();
 
@@ -474,10 +504,24 @@ impl EffectEngine {
         let mut saw_partial = false;
         for (gid, grp) in &self.effect_groups {
             let grp_set = grp.unique_params();
-            if grp_set == target_set {
-                matching_ids.push(*gid);
-            } else if !grp_set.is_disjoint(&target_set) {
-                saw_partial = true;
+            if let Some((target_keys, all_target_pids)) = bare_target_scope {
+                if !target_keys.is_empty() && !grp.target_keys.is_empty() {
+                    if grp.target_keys == *target_keys {
+                        matching_ids.push(*gid);
+                    } else if !grp.target_keys.is_disjoint(target_keys)
+                        || !grp_set.is_disjoint(all_target_pids)
+                    {
+                        saw_partial = true;
+                    }
+                    continue;
+                }
+            }
+            if !target_set.is_empty() {
+                if grp_set == target_set {
+                    matching_ids.push(*gid);
+                } else if !grp_set.is_disjoint(&target_set) {
+                    saw_partial = true;
+                }
             }
         }
 

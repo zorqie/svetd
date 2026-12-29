@@ -366,13 +366,13 @@ impl EffectDuration {
             if num_str.contains(':') {
                 let parts: Vec<&str> = num_str.splitn(2, ':').collect();
                 if let (Ok(num), Ok(den)) = (parts[0].trim().parse::<f32>(), parts[1].trim().parse::<f32>()) {
-                    if num >= 0.0 && den > 0.0 {
+                    if num.is_finite() && den.is_finite() && num >= 0.0 && den > 0.0 {
                         return Some(num / den);
                     }
                 }
                 None
             } else if let Ok(val) = num_str.parse::<f32>() {
-                if val >= 0.0 {
+                if val.is_finite() && val >= 0.0 {
                     Some(val)
                 } else {
                     None
@@ -386,7 +386,7 @@ impl EffectDuration {
             parse_ratio_or_float(num_str).map(EffectDuration::beats)
         } else if let Some(num_str) = s.strip_suffix('s').or_else(|| s.strip_suffix('S')) {
             let val = num_str.trim().parse::<f32>().ok()?;
-            if val >= 0.0 {
+            if val.is_finite() && val >= 0.0 {
                 Some(EffectDuration::seconds(val))
             } else {
                 None
@@ -396,7 +396,7 @@ impl EffectDuration {
                 crate::settings::TimeUnit::Beats => parse_ratio_or_float(s).map(EffectDuration::beats),
                 crate::settings::TimeUnit::Seconds => {
                     let val = s.parse::<f32>().ok()?;
-                    if val >= 0.0 {
+                    if val.is_finite() && val >= 0.0 {
                         Some(EffectDuration::seconds(val))
                     } else {
                         None

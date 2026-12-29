@@ -114,12 +114,13 @@ fn parse_phase_spread(s: &str) -> Option<PhaseSpread> {
     t.replace('%', "").trim().parse::<f32>().ok().map(PhaseSpread::Percent)
 }
 
-fn is_explicit_duration_token(s: &str) -> bool {
+fn is_explicit_duration_token(s: &str, default_unit: TimeUnit) -> bool {
     let t = s.trim();
     !t.is_empty()
         && !starts_with_fx_open(t)
         && !t.contains('/')
         && (t.ends_with(['s', 'S', 'b', 'B']) || t.contains(':'))
+        && EffectDuration::parse_str_with_default(t, default_unit).is_some()
 }
 
 fn normalize_fx_param_token(val: &str, default_unit: TimeUnit) -> String {
@@ -199,7 +200,7 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 || matches!(arg.to_lowercase().as_str(), "mirror" | "once" | "loop")
             {
                 out_args.push(arg.clone());
-            } else if is_explicit_duration_token(arg) && !seen_dur {
+            } else if is_explicit_duration_token(arg, default_unit) && !seen_dur {
                 seen_dur = true;
                 out_args.push(normalize_duration_token(arg, default_unit));
             } else if preset_count >= 2
@@ -221,7 +222,7 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 || matches!(arg.to_lowercase().as_str(), "mirror" | "once" | "loop")
             {
                 out_args.push(arg.clone());
-            } else if is_explicit_duration_token(arg) && !seen_dur {
+            } else if is_explicit_duration_token(arg, default_unit) && !seen_dur {
                 seen_dur = true;
                 out_args.push(normalize_duration_token(arg, default_unit));
             } else if pos_num_count >= 1
@@ -589,7 +590,7 @@ fn parse_wave_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpec
                 continue;
             } else if shape.is_none() && parse_wave_shape(&lower).is_some() {
                 shape = parse_wave_shape(&lower);
-            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+            } else if is_explicit_duration_token(arg, default_unit) && acc.time.is_none() {
                 acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else if height.is_none() {
                 height = Some(parse_param_ref(arg, default_unit, &mut sub_effects)?);
@@ -774,7 +775,7 @@ fn parse_random_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSp
                 continue;
             } else if let Some(e) = parse_periodic_easing(&lower) {
                 easing = e;
-            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+            } else if is_explicit_duration_token(arg, default_unit) && acc.time.is_none() {
                 acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else if height.is_none() {
                 height = Some(parse_param_ref(arg, default_unit, &mut sub_effects)?);
@@ -838,7 +839,7 @@ fn parse_chase_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpe
                 continue;
             } else if let Some(e) = parse_periodic_easing(&lower) {
                 easing = e;
-            } else if is_explicit_duration_token(arg) && acc.time.is_none() {
+            } else if is_explicit_duration_token(arg, default_unit) && acc.time.is_none() {
                 acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else if presets.len() >= 2
                 && acc.time.is_none()

@@ -362,12 +362,7 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                     let scaled = min + (max - min) * value.clamp(0.0, 1.0);
                     apply_param(&param_target, scaled, source, ctx);
                 }
-                None => {
-                    if target.starts_with("PB") {
-                        let pb_id = target.strip_prefix("PB").unwrap_or(&target);
-                        apply_playback_level(pb_id, value, source, ctx);
-                    }
-                }
+                None => {}
             }
         }
         crate::input::InputCommand::SetButton {
@@ -397,24 +392,7 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                         }
                     }
                 }
-                None => {
-                    if target.starts_with("PB") {
-                        let pb_id = target.strip_prefix("PB").unwrap_or(&target);
-                        apply_playback_button(pb_id, PlaybackButtonAction::Flash, pressed, source, ctx);
-                    } else if let Some((page, row, col)) =
-                        crate::store::executor_store::ExecutorStore::parse_exec_target(&target)
-                    {
-                        let exec_id = ctx
-                            .show
-                            .layouts
-                            .read()
-                            .unwrap()
-                            .resolve_executor_grid_id(page, row, col);
-                        if let Some(id) = exec_id {
-                            apply_executor(&id, pressed, source, ctx);
-                        }
-                    }
-                }
+                None => {}
             }
         }
         crate::input::InputCommand::Direct {
@@ -447,6 +425,42 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                 apply_param(&format!("global.{}", name), value, source, ctx);
             }
         },
+        crate::input::InputCommand::Grid {
+            grid,
+            page,
+            row,
+            col,
+            value,
+            source,
+        } => {
+            use crate::store::layout_store::LayoutCategory;
+            let item_opt = ctx
+                .show
+                .layouts
+                .read()
+                .unwrap()
+                .resolve_grid_item(grid, page, row, col)
+                .cloned();
+            let Some(item) = item_opt else {
+                return;
+            };
+            let effective_kind = item.kind.unwrap_or(grid);
+            match effective_kind {
+                LayoutCategory::Executors => {
+                    apply_executor(&item.id, value >= 0.5, source, ctx);
+                }
+                other => {
+                    log::debug!(
+                        "Grid input for {:?} ({}.{}.{} -> id '{}') is not yet routed",
+                        other,
+                        page,
+                        row,
+                        col,
+                        item.id
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -461,6 +475,7 @@ pub struct Engine {
     pub raw_channels: Arc<Vec<Arc<FloatParam>>>,
     pub universe_count: usize,
     pub outputs_config: OutputsConfig,
+    pub osc_config: crate::input::osc::OscConfig,
     /// Maps Arc<FloatParam> pointer address → ParamId for bridging legacy code.
     pub ptr_to_param_id: Arc<HashMap<usize, crate::engine::fx::ParamId>>,
     pub settings: crate::settings::Settings,
@@ -612,6 +627,7 @@ pub struct EngineHandle {
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     midi_manager: crate::input::midi::SharedMidiManager,
     output_manager: SharedOutputManager,
+    osc_manager: crate::input::osc::SharedOscManager,
     timing: Arc<RwLock<Timer>>,
     threads: Vec<(&'static str, thread::JoinHandle<()>)>,
     shut_down: bool,
@@ -636,6 +652,10 @@ impl EngineHandle {
 
         if let Ok(mut out_mgr) = self.output_manager.lock() {
             out_mgr.stop_all();
+        }
+
+        if let Ok(mut osc_mgr) = self.osc_manager.lock() {
+            osc_mgr.stop();
         }
 
         for (name, handle) in self.threads.drain(..) {
@@ -669,6 +689,17 @@ impl Engine {
                     crate::engine::bus::DEFAULT_UNIVERSE_COUNT
                 );
                 OutputsConfig::default()
+            }
+        };
+        let osc_config = match crate::input::osc::OscConfig::load_from_file(&settings.osc.config) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "Failed to load OSC config '{}': {}; starting with OSC disabled",
+                    settings.osc.config,
+                    e
+                );
+                crate::input::osc::OscConfig::default()
             }
         };
         let universe_count = outputs_config.universe_count;
@@ -732,6 +763,7 @@ impl Engine {
             raw_channels: Arc::new(raw_channels),
             universe_count,
             outputs_config,
+            osc_config,
             ptr_to_param_id: Arc::new(ptr_to_param_id),
             settings,
             playbacks,
@@ -773,14 +805,18 @@ impl Engine {
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
+                const RENDER_FRAME_PERIOD: Duration = Duration::from_millis(20);
+                const RENDER_MAX_LAG: Duration = Duration::from_millis(100);
                 let mut local_buf = vec![[0u8; 512]; universe_count];
+                let mut link_session = crate::timing::SessionState::default();
+                let mut next_frame = Instant::now();
                 loop {
                     if is_shutdown(&shutdown_render) {
                         break;
                     }
                     let (beat_progression, tempo) = {
                         let mut t = timing.write().unwrap();
-                        t.tick();
+                        t.tick(&mut link_session);
                         (t.beat_progression(), t.beats_per_minute())
                     };
 
@@ -794,7 +830,16 @@ impl Engine {
                         let mut writable_data = data_clone.write().unwrap();
                         writable_data.copy_from_slice(&local_buf);
                     }
-                    thread::sleep(Duration::from_millis(20));
+
+                    let now = Instant::now();
+                    next_frame += RENDER_FRAME_PERIOD;
+                    if let Some(lag) = now.checked_duration_since(next_frame) {
+                        if lag > RENDER_MAX_LAG {
+                            next_frame = now + RENDER_FRAME_PERIOD;
+                        }
+                    } else {
+                        thread::sleep(next_frame - now);
+                    }
                 }
             }),
         ));
@@ -830,14 +875,12 @@ impl Engine {
             ),
         ));
 
-        threads.push((
-            "osc",
-            crate::input::osc::start_osc_thread(
-                self.settings.osc.clone(),
-                bus.clone(),
-                shutdown_rx.clone(),
-            ),
-        ));
+        let osc_manager = Arc::new(Mutex::new(crate::input::osc::OscManager::new(
+            self.settings.osc.config.clone(),
+            self.osc_config.clone(),
+            bus.inputs.clone(),
+        )));
+        osc_manager.lock().unwrap().start();
         let _midi_manager_router = midi_manager.clone();
         let router_ctx = InputRouterContext {
             show: self.show.clone(),
@@ -890,6 +933,7 @@ impl Engine {
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
         processor.attach_midi_manager(midi_manager.clone());
         processor.attach_output_manager(output_manager.clone());
+        processor.attach_osc_manager(osc_manager.clone());
         processor.attach_input_tx(bus.inputs.clone());
 
         let timing_exec = self.timing.clone();
@@ -984,6 +1028,7 @@ impl Engine {
             shutdown_tx,
             midi_manager,
             output_manager,
+            osc_manager,
             timing: self.timing.clone(),
             threads,
             shut_down: false,
@@ -1435,10 +1480,13 @@ mod tests {
             Some(Target::Fixtures(vec!["1".into()]))
         );
 
-        // 6. Direct OSC passthrough (PB2 -> "2", Exec 1.1.1 -> "1") emits canonical SyncEvents
+        // 6. OSC Direct (/PB/2/Level) & Grid (Executors 1.1.1 -> "1") emit canonical SyncEvents
         route_input_command(
-            InputCommand::SetLevel {
-                target: "PB2".into(),
+            InputCommand::Direct {
+                target: SyncTarget::Playback {
+                    id: "2".into(),
+                    action: PlaybackSyncAction::Level,
+                },
                 value: 1.0,
                 source: InputTriggerSource::Osc,
             },
@@ -1462,9 +1510,12 @@ mod tests {
             }
         );
         route_input_command(
-            InputCommand::SetButton {
-                target: "Exec 1.1.1".into(),
-                pressed: true,
+            InputCommand::Grid {
+                grid: crate::store::layout_store::LayoutCategory::Executors,
+                page: 1,
+                row: 1,
+                col: 1,
+                value: 1.0,
                 source: InputTriggerSource::Osc,
             },
             &ctx,
@@ -1481,6 +1532,48 @@ mod tests {
                 source: InputTriggerSource::Osc,
             }
         );
+
+        // Unmapped grid cell, unsupported grid category, and removed legacy fallbacks are ignored
+        route_input_command(
+            InputCommand::Grid {
+                grid: crate::store::layout_store::LayoutCategory::Executors,
+                page: 1,
+                row: 9,
+                col: 9,
+                value: 1.0,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::Grid {
+                grid: crate::store::layout_store::LayoutCategory::Playbacks,
+                page: 1,
+                row: 1,
+                col: 1,
+                value: 1.0,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::SetLevel {
+                target: "PB2".into(),
+                value: 0.5,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        route_input_command(
+            InputCommand::SetButton {
+                target: "Exec 1.1.1".into(),
+                pressed: true,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        assert!(sys_rx.try_recv().is_err(), "Unmapped grid & legacy fallbacks must not dispatch");
+        assert!(sync_rx.try_recv().is_err(), "Unmapped grid & legacy fallbacks must not emit SyncEvent");
 
         // 7. Direct WebSocket inputs preserve sender socket ID
         let ws_src = InputTriggerSource::WebSocket(Some("sid-1".into()));
@@ -1609,14 +1702,17 @@ mod tests {
         let fixtures = Arc::new(RwLock::new(Arc::new(HashMap::new())));
         let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState::default()));
 
-        let osc_handle = crate::input::osc::start_osc_thread(
-            crate::settings::OscSettings {
-                bind_address: "127.0.0.1".into(),
+        let osc_manager = Arc::new(Mutex::new(crate::input::osc::OscManager::new(
+            "config/osc.json".into(),
+            crate::input::osc::OscConfig {
+                enabled: true,
+                bind: "127.0.0.1".into(),
                 port: 0,
+                mappings: Vec::new(),
             },
-            bus.clone(),
-            shutdown_rx.clone(),
-        );
+            bus.inputs.clone(),
+        )));
+        osc_manager.lock().unwrap().start();
         let output_manager = Arc::new(Mutex::new(OutputManager::new(
             "config/outputs.json".into(),
             OutputsConfig::default(),
@@ -1645,9 +1741,9 @@ mod tests {
             shutdown_tx,
             midi_manager,
             output_manager,
+            osc_manager,
             timing,
             threads: vec![
-                ("osc", osc_handle),
                 ("web", web_handle),
                 ("worker", worker_handle),
             ],

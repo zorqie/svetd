@@ -20,8 +20,7 @@ pub struct WebSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct OscSettings {
-    pub bind_address: String,
-    pub port: u16,
+    pub config: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -99,8 +98,7 @@ impl Settings {
             .add_source(Environment::with_prefix("SVETD").separator("__"))
             // Programmatically fallback to default settings if neither files nor env are present
             .set_default("web.bind_address", "0.0.0.0:7838")?
-            .set_default("osc.bind_address", "127.0.0.1")?
-            .set_default("osc.port", 8001)?
+            .set_default("osc.config", "config/osc.json")?
             .set_default("store.patch", "config/show/patch.json")?
             .set_default("store.profiles_dir", "config/profiles")?
             .set_default("store.cues", "config/show/cues.json")?
@@ -132,6 +130,7 @@ mod tests {
     #[test]
     fn default_settings_load() {
         let settings = Settings::new().expect("default settings should deserialize");
+        assert_eq!(settings.osc.config, "config/osc.json");
         assert_eq!(settings.store.patch, "config/show/patch.json");
         assert_eq!(settings.store.profiles_dir, "config/profiles");
         assert_eq!(settings.store.layouts, "config/show/layouts");
@@ -153,9 +152,7 @@ mod tests {
         let base = Config::builder()
             .set_default("web.bind_address", "0.0.0.0:8080")
             .unwrap()
-            .set_default("osc.bind_address", "127.0.0.1")
-            .unwrap()
-            .set_default("osc.port", 8001)
+            .set_default("osc.config", "config/osc.json")
             .unwrap()
             .set_default("store.patch", "config/show/patch.json")
             .unwrap()
@@ -208,8 +205,7 @@ mod tests {
         let build_with = |unit: &str| -> Result<Settings, ConfigError> {
             Config::builder()
                 .set_default("web.bind_address", "0.0.0.0:8080")?
-                .set_default("osc.bind_address", "127.0.0.1")?
-                .set_default("osc.port", 8001)?
+                .set_default("osc.config", "config/osc.json")?
                 .set_default("store.patch", "config/show/patch.json")?
                 .set_default("store.profiles_dir", "config/profiles")?
                 .set_default("store.cues", "config/show/cues.json")?

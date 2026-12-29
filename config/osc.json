@@ -1,0 +1,71 @@
+{
+  "enabled": true,
+  "bind": "0.0.0.0",
+  "port": 8001,
+  "mappings": [
+    {
+      "id": "lightshark",
+      "enabled": true,
+      "rules": [
+        {
+          "pattern": "/LS/Level/PB/{id}",
+          "kind": "direct",
+          "target": "/PB/{id}/Level",
+          "in_range": [0.0, 255.0],
+          "out_range": [0.0, 1.0]
+        },
+        {
+          "pattern": "/LS/Level/GrandMaster",
+          "kind": "level",
+          "target": "ls.grand_master",
+          "in_range": [0.0, 255.0],
+          "out_range": [0.0, 1.0]
+        },
+        {
+          "pattern": "/LS/DBO",
+          "kind": "button",
+          "target": "ls.dbo"
+        },
+        {
+          "pattern": "/LS/{action}/PB/{id}",
+          "kind": "direct",
+          "target": "/PB/{id}/{action}"
+        },
+        {
+          "pattern": "/LS/Executor/{page}/{col}/{row}",
+          "kind": "grid",
+          "grid": "executors",
+          "page": "{page}",
+          "row": "{row}",
+          "col": "{col}"
+        }
+      ]
+    },
+    {
+      "id": "svet",
+      "enabled": true,
+      "rules": [
+        {
+          "pattern": "/SV/PB/{id}/Level",
+          "kind": "direct",
+          "target": "/PB/{id}/Level"
+        },
+        {
+          "pattern": "/SV/PB/{id}/{action}",
+          "kind": "direct",
+          "target": "/PB/{id}/{action}"
+        },
+        {
+          "pattern": "/SV/Exec/{id}",
+          "kind": "direct",
+          "target": "/Exec/{id}"
+        },
+        {
+          "pattern": "/SV/Global/{name}",
+          "kind": "direct",
+          "target": "/Global/{name}"
+        }
+      ]
+    }
+  ]
+}

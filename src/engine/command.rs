@@ -493,6 +493,12 @@ pub enum OutputCommand {
     Restart { id: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OscCommand {
+    Status,
+    Reload,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SystemCommand {
     StartCueList {
@@ -563,6 +569,7 @@ pub enum SystemCommand {
     },
     Midi(MidiCommand),
     Output(OutputCommand),
+    Osc(OscCommand),
     SetTransient {
         target: crate::input::SyncTarget,
         value: f32,

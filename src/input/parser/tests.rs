@@ -3264,3 +3264,111 @@ fn test_b087_parse_output_commands() {
     let mut resolver = |_: &str, s: &str| s.to_string();
     assert!(parse_command("output status", &mut st, &mut resolver).is_err());
 }
+
+#[test]
+fn test_duration_token_rejects_preset_names_and_non_finite() {
+    use crate::engine::command::CueOrId;
+    use crate::settings::TimeUnit;
+
+    let parse_chase = |line: &str, unit: TimeUnit| {
+        let mut st = ParserState {
+            default_time_unit: unit,
+            ..Default::default()
+        };
+        let sys = parse_command_line_with_state(line, &mut st)
+            .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+            .unwrap();
+        match &sys[0] {
+            SystemCommand::AddCue {
+                cue: CueOrId::Cue(cue),
+                ..
+            } => {
+                let raw = cue.commands[0].clone();
+                match &cue.parsed_commands[0].cmd {
+                    Command::At {
+                        value: AtValue::Effect(spec),
+                        ..
+                    } => match &spec.effect {
+                        EffectFn::PresetChase {
+                            presets, periodic, ..
+                        } => (presets.clone(), periodic.time.clone(), raw),
+                        other => panic!("Expected PresetChase, got {:?}", other),
+                    },
+                    other => panic!("Expected At(Effect), got {:?}", other),
+                }
+            }
+            other => panic!("Expected AddCue, got {:?}", other),
+        }
+    };
+
+    // Preset names ending in 'b' / 's' or containing ':' are not durations
+    let (presets, _, _) = parse_chase("f1@fx(chase, GoboA, GoboB)", TimeUnit::Beats);
+    assert_eq!(presets, vec!["GoboA", "GoboB"]);
+
+    let (presets, dur, raw) = parse_chase("f1@fx(chase, Glass, Clubs, 4)", TimeUnit::Beats);
+    assert_eq!(presets, vec!["Glass", "Clubs"]);
+    assert_eq!(dur, EffectDuration::beats(4.0));
+    assert_eq!(raw, "f1@fx(chase,Glass,Clubs,4b)");
+
+    let (presets, _, _) = parse_chase("f1@fx(chase, Warm:Cool, GoboB)", TimeUnit::Beats);
+    assert_eq!(presets, vec!["Warm:Cool", "GoboB"]);
+
+    // Explicit durations still work alongside s/b-suffixed preset names
+    let (presets, dur, _) = parse_chase("f1@fx(chase, GoboA, GoboB, 2s)", TimeUnit::Beats);
+    assert_eq!(presets, vec!["GoboA", "GoboB"]);
+    assert_eq!(dur, EffectDuration::seconds(2.0));
+
+    let (presets, dur, _) = parse_chase("f1@fx(chase, 1:2b, GoboA, GoboB)", TimeUnit::Seconds);
+    assert_eq!(presets, vec!["GoboA", "GoboB"]);
+    assert_eq!(dur, EffectDuration::beats(0.5));
+
+    // Reject non-finite floats and non-numeric words
+    for bad in ["infs", "infb", "NaNs", "1:infb", "GoboB", "Glass", "Warm:Cool"] {
+        assert_eq!(
+            EffectDuration::parse_str_with_default(bad, TimeUnit::Beats),
+            None,
+            "Expected None for `{}` (Beats)",
+            bad
+        );
+        assert_eq!(
+            EffectDuration::parse_str_with_default(bad, TimeUnit::Seconds),
+            None,
+            "Expected None for `{}` (Seconds)",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_b092_parse_osc_commands() {
+    use crate::engine::command::OscCommand;
+
+    let mut st = ParserState::default();
+    let parse_one = |line: &str, state: &mut ParserState| {
+        parse_command_line_with_state(line, state)
+            .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+            .unwrap()
+            .remove(0)
+    };
+
+    assert_eq!(
+        parse_one("osc status", &mut st),
+        SystemCommand::Osc(OscCommand::Status)
+    );
+    assert_eq!(
+        parse_one("OSC RELOAD", &mut st),
+        SystemCommand::Osc(OscCommand::Reload)
+    );
+
+    for bad in ["osc", "osc bogus", "osc status extra", "osc reload extra"] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+
+    let mut resolver = |_: &str, s: &str| s.to_string();
+    assert!(parse_command("osc status", &mut st, &mut resolver).is_err());
+    assert!(parse_command("osc reload", &mut st, &mut resolver).is_err());
+}

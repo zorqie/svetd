@@ -289,6 +289,9 @@ pub(crate) fn parse_command_line_with_state(
         "output" if rest.is_empty() || rest.starts_with(' ') => {
             Ok(Some(vec![commands::parse_output(rest)?]))
         }
+        "osc" if rest.is_empty() || rest.starts_with(' ') => {
+            Ok(Some(vec![commands::parse_osc(rest)?]))
+        }
         "go" if rest.is_empty() || rest.starts_with([' ', '/']) => {
             Ok(Some(vec![commands::parse_go(rest, &mut resolver, default_unit)?]))
         }

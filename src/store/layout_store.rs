@@ -304,16 +304,28 @@ impl LayoutStore {
         store
     }
 
-    /// 1-based lookup: `(page = 1, row = 1, col = 1)` -> matching item ID on `executors` page 0.
-    pub fn resolve_executor_grid_id(&self, page: usize, row: usize, col: usize) -> Option<String> {
+    /// 1-based lookup: `(category, page = 1, row = 1, col = 1)` -> matching `LayoutItem`.
+    pub fn resolve_grid_item(
+        &self,
+        category: LayoutCategory,
+        page: usize,
+        row: usize,
+        col: usize,
+    ) -> Option<&LayoutItem> {
         let page_idx = page.checked_sub(1)?;
         if row == 0 || col == 0 {
             return None;
         }
-        let pg = self.executors.get(page_idx)?;
+        let pg = self.pages(category).get(page_idx)?;
         pg.items
             .iter()
             .find(|item| item.row == row && item.col == col)
+    }
+
+    /// 1-based lookup: `(page = 1, row = 1, col = 1)` -> matching item ID on `executors` page 0.
+    #[cfg(test)]
+    pub fn resolve_executor_grid_id(&self, page: usize, row: usize, col: usize) -> Option<String> {
+        self.resolve_grid_item(LayoutCategory::Executors, page, row, col)
             .map(|item| item.id.clone())
     }
 }
@@ -420,5 +432,22 @@ mod tests {
         assert_eq!(store.resolve_executor_grid_id(0, 1, 1), None);
         assert_eq!(store.resolve_executor_grid_id(1, 0, 1), None);
         assert_eq!(store.resolve_executor_grid_id(2, 1, 1), None);
+
+        assert_eq!(
+            store
+                .resolve_grid_item(LayoutCategory::Executors, 1, 1, 2)
+                .map(|i| i.id.as_str()),
+            Some("2")
+        );
+        assert!(
+            store
+                .resolve_grid_item(LayoutCategory::Fixtures, 1, 1, 1)
+                .is_some()
+        );
+        assert!(
+            store
+                .resolve_grid_item(LayoutCategory::Playbacks, 1, 1, 1)
+                .is_none()
+        );
     }
 }

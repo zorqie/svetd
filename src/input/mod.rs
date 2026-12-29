@@ -128,6 +128,14 @@ pub enum InputCommand {
         value: f32,
         source: InputTriggerSource,
     },
+    Grid {
+        grid: crate::store::layout_store::LayoutCategory,
+        page: usize,
+        row: usize,
+        col: usize,
+        value: f32,
+        source: InputTriggerSource,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
