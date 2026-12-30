@@ -16,15 +16,15 @@
         },
         {
           "pattern": "/LS/Level/GrandMaster",
-          "kind": "level",
-          "target": "ls.grand_master",
+          "kind": "direct",
+          "target": "/Global/master",
           "in_range": [0.0, 255.0],
           "out_range": [0.0, 1.0]
         },
         {
           "pattern": "/LS/DBO",
-          "kind": "button",
-          "target": "ls.dbo"
+          "kind": "direct",
+          "target": "/Exec/dbo"
         },
         {
           "pattern": "/LS/{action}/PB/{id}",

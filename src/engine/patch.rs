@@ -11,6 +11,10 @@ fn default_universe() -> u16 {
     1
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PatchEntry {
     pub name: String,
@@ -19,6 +23,8 @@ pub struct PatchEntry {
     pub address: u16,
     pub profile: String,
     pub mode: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_grand_master: bool,
 }
 
 impl PatchStore {

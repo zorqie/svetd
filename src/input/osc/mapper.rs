@@ -305,16 +305,18 @@ mod tests {
         // DBO and GrandMaster Tier-1 controls
         assert_eq!(
             mapper.map_packet(&msg("/LS/DBO", vec![OscType::Float(1.0)])),
-            vec![InputCommand::SetButton {
-                target: "ls.dbo".into(),
-                pressed: true,
+            vec![InputCommand::Direct {
+                target: SyncTarget::Executor { id: "dbo".into() },
+                value: 1.0,
                 source: InputTriggerSource::Osc,
             }]
         );
         assert_eq!(
             mapper.map_packet(&msg("/LS/Level/GrandMaster", vec![OscType::Float(255.0)])),
-            vec![InputCommand::SetLevel {
-                target: "ls.grand_master".into(),
+            vec![InputCommand::Direct {
+                target: SyncTarget::GlobalParam {
+                    name: "master".into(),
+                },
                 value: 1.0,
                 source: InputTriggerSource::Osc,
             }]

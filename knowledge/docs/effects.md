@@ -32,7 +32,7 @@ Effects attach to targets using `@fx(...)` or a saved effect reference `@fx<id|n
 | Parameter | Aliases | Default | Description |
 |---|---|---|---|
 | `t` | `time`, `duration`, `speed`, `rate` | `1b` | Cycle period (`s`, `b`, ratios `1:4b`, or unitless using `settings.default.time_unit`). |
-| `w` | `width` | `100%` | Portion of the period/segment occupied by the wave or easing ramp (remainder holds `0` on `Wave`, `v2`/`0` on `rnd`/`rnd0`, or target preset on `chase`). `> 100%` is allowed on `Wave` (e.g. `bell` at `w=200%` gives a smooth S-curve followed by a hard jump). |
+| `w` | `width` | `100%` | Portion of the period/segment occupied by the wave or easing ramp (remainder holds `0` on `Wave`, `v2`/`0` on `rnd`/`rnd0`, or target preset on `chase`). Values `> 100%` are permitted everywhere: `Wave` uses `w > 100%` directly (e.g. `bell` at `w=200%` gives a smooth S-curve followed by a hard jump), while `rnd`/`rnd0`/`chase` clamp easing progress to `[0, 1]`. |
 | `ph` | `phase`, `spread`, `phase_spread` | `100%` | Spatial phase spread across elements within a section (`%`, negative flips travel direction, or `random`). |
 | `op` | `method` | `add` (`Wave`/`rnd`/`rnd0`), `abs` (`chase`) | `MathOp`: `add`, `sub` (`subtract`), `mul` (`multiply`), `abs` (`absolute`/`replace`). |
 | `into` | `split` | `1` | Divide grouped blocks into `S ≥ 1` sections; phase spread applies within each section. |
@@ -47,14 +47,25 @@ Effects attach to targets using `@fx(...)` or a saved effect reference `@fx<id|n
 
 Looping beat-timed `Wave`, `Random`, and `PresetChase` effects lock directly to the global Ableton Link beat clock (`current_beat - offset`). BPM swings and dynamic duration modulation never jump `period_idx`.
 
-### Inline Parameter Ramps & Nested Sub-Effects
+### Inline Parameter Ramps, Named Variables & Nested Sub-Effects
 
-Numeric/percentage arguments (`h`, `w`, `mix`) and durations (`t`) accept inline linear ramps (`100%/2s`) or nested `fx(...)` sub-effects via `ParamRef`:
+Numeric/percentage arguments (`h`, `w`, `mix`) and durations (`t`) accept inline linear ramps (`100%/2s`), **symbolic variable references** (`ParamRef::Named`), or nested `fx(...)` sub-effects via `ParamRef`:
+
+- **Global variables:** `$name` (shorthand for `global.<name>`) or explicit `global.<name>`, backed by `config/show/globals.json` (plus built-ins `global.tempo` and `global.master`).
+- **Playback references:** `pb.<id>` (normalized `0..100`% fader position, matching wire `0..1` × 100) and `pb.<id>.value` (mapped to the playback's `min..max` range).
+- **Duration unit suffixes:** Append `:b` or `:s` on variable durations (`t=$fx_time:b`, `t=pb.3.value:s`); omitting uses `settings.default.time_unit` and normalizes with an explicit unit on save.
+- **Uncapped `height` & `width`:** Both literal and variable-driven `height` and `width` remain uncapped above `100%`.
+- **Reload-safe symbolic storage:** `ParamRef::Named` is preserved inside cues, saved effects, and Programmer (never baked to a runtime `ParamId`) and resolves dynamically at bind time across `load show`.
+- **Live & timed modulation:** Update globals anytime with `//fx_size=80` or ease smoothly frame-by-frame with `//fx_size=100/2s`. Live `t=$var` changes integrate phase incrementally with zero phase jumps and guard values `<= 0.0` safely.
+- **Missing-variable fallback & isolation:** Missing variables emit a warning and fall back safely to `0.0`. Cue `ease_in`/`ease_out` envelopes and live `FxControl` mutations (`h=50%`, `h=2x`, `t=2x`, `w=2x`) never mutate shared `global.*` or `pb.*` parameters (live `FxControl` detaches that running instance to a literal).
 
 ```text
 f1@fx(bell, 100%/2s, 1:2b)
 f1@fx(rnd, h=fx(sine, 50%, 4s), t=2b)
 f1@fx(chase, Red, Green, mix=100%/2s, t=4b)
+f1..16@fx(sine, h=$fx_size, w=$fx_width, t=$fx_time:b)
+f1..8@fx(chase, Red, Blue, m=pb.1, t=pb.3.value:s)
+//fx_size=100/2s
 ```
 
 ---
@@ -193,5 +204,11 @@ f1..16@fx(w=75%, into=2, mirror)      -> live absolute overrides & layout recomp
 f1..16@fx(easing=step)                -> live easing change (`linear`/`sine`/`step`)
 ```
 
-- **Exact target-set matching:** The command target must match the full running `EffectGroup`'s unique parameter set; partial subsets (e.g. `f1..8` of an `f1..16` effect) fail and emit a warning.
+- **Exact target matching:**
+  - **Bare targets** (e.g. `f1..32@fx(t=2s)` or `@fx(w=50%)`) match bare-target running `EffectGroup`(s) by their **resolved target entities** (fixtures, cells, or channels), so they control non-`Dimmer` effects like `PresetChase` and work across equivalent group aliases (e.g. `g1` ↔ `f1..32`).
+  - **Explicit `.param` filters** (e.g. `f1..32.dimmer@fx(h=50%)`) match the exact running parameter set, allowing independent control of e.g. a `Dimmer` wave alongside an RGB `PresetChase` on the same fixtures.
+  - Partial subsets (e.g. `f1..8` of an `f1..16` effect, or `f1..32.red` of a full RGB chase) are rejected with a warning.
 - **Programmer folding:** If Programmer already holds a matching `Wave`, `Random`, or `PresetChase` on the exact target, mutations fold directly into that Programmer entry and update live output immediately (`pause`/`resume` do not fold). Otherwise, the `FxControl` stays in Programmer as its own command (saveable into a Cue) and executes live.
+- **Programmer deduplication & layering:**
+  - `PresetChase` deduplicates by its preset parameter intersection (so `g1..4@fx(chase,red,blue)` coexists with `g1..4@full` and disjoint chases in either order, and unknown/empty intersections never collide with `Dimmer`).
+  - Layering effects (`op=add`/`sub`/`mul`, or `PresetChase` with `mix < 100%` / dynamic `mix`) preserve an earlier static `Level`/`Preset` base on the same target in Programmer so both save into a Cue. `op=abs` (and `mix=100%` chases) or a later static level/preset still replaces overlapping entries.

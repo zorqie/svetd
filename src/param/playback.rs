@@ -56,7 +56,7 @@ pub struct Playback {
     pub min: f32,
     pub max: f32,
     pub priority: u8,
-    pub fader_param: Arc<FloatParam>,   // Physical fader level (0..255)
+    pub fader_param: Arc<FloatParam>,   // Physical fader level (0..100)
     pub value_param: Arc<FloatParam>,   // Mapped output value (min..max)
 
     pub at_min: Option<PlayCommand>, // what to do when level goes down to zero, usually Stop
@@ -83,7 +83,7 @@ impl Playback {
         below_max: Option<PlayCommand>,
     ) -> Self {
         let fader_param = Arc::new(FloatParam::new(0.0));
-        let value_param = Arc::new(FloatParam::new(0.0));
+        let value_param = Arc::new(FloatParam::new(min));
         Self {
             name,
             cue_list,
@@ -103,7 +103,7 @@ impl Playback {
 
     pub fn set_level(&self, level: f32) -> Option<PlayCommand> {
         self.fader_param.store(level);
-        let mapped = self.min + (self.max - self.min) * (level / 255.0);
+        let mapped = self.min + (self.max - self.min) * (level / 100.0);
         self.value_param.store(mapped);
 
         // Check for boundary crossings to trigger actions (Go/Stop)
@@ -131,7 +131,7 @@ impl Playback {
         if on {
             let current = self.level();
             self.flash_backup.store(current.to_bits(), std::sync::atomic::Ordering::SeqCst);
-            self.set_level(255.0)
+            self.set_level(100.0)
         } else {
             let backup_bits = self.flash_backup.load(std::sync::atomic::Ordering::SeqCst);
             let backup = f32::from_bits(backup_bits);

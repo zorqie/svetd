@@ -206,6 +206,17 @@
       "Frost": 43.0
     }
   },
+  "Black": {
+    "kind": "Color",
+    "params": {
+      "Red": 0.0,
+      "Green": 0.0,
+      "Blue": 0.0,
+      "White": 0.0,
+      "Amber": 0.0,
+      "UV": 0.0
+    }
+  },
   "Locate": {
     "kind": "Other",
     "params": {

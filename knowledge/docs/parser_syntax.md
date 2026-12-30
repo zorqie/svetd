@@ -4,7 +4,7 @@ This reference documents the current CLI and cue command grammar implemented in 
 
 - `mod.rs` — `ParserState`, `parse_command_line`, and verb-first dispatch
 - `commands.rs` — non-`@` system, playback, workspace, and reload verbs
-- `path.rs` — leading-slash transient control and persisted store property edits (`/...=value`)
+- `path.rs` — leading-slash transient live controls (`//...`, `/live/...`) and persisted store property edits (`/...=value`)
 - `at.rs` — `<target>@<value>` commands, bare target selection, and raw normalization
 - `target.rs` — fixtures, matrix cells/groups, groups, raw channels, and CLI validation (`G30`)
 - `fx.rs` — inline `fx(...)` specifications and normalization
@@ -224,13 +224,13 @@ save g<id>=<name>                          -> save active programmer fixtures/ce
 ### Show & Store Reloading (`load`)
 
 ```text
-load show                              -> reload all 10 stores from configured `config/show/*` paths
+load show                              -> reload all 11 stores from configured `config/show/*` paths
 load show <path>                       -> reload show from directory, `.zip`, or `<path>.zip`
 load <store>                           -> reload one store from its configured `config/show/*` path
 load <store> <path>                    -> reload one store from exact file (`.json` or `.zip`), dir, `<path>.json`, or `<path>.zip`
 ```
 
-- **Exact `<store>` names (case-insensitive, no aliases):** `patch`, `effects`, `cues`, `cuelists`, `presets`, `groups`, `layouts`, `playbacks`, `executors`, `bindings`. (`layouts` is directory-backed: `config/show/layouts/*.json` on disk and `layouts/*.json` entries inside `.zip` archives.)
+- **Exact `<store>` names (case-insensitive):** `patch`, `effects`, `cues`, `cuelists`, `presets`, `groups`, `layouts`, `playbacks`, `executors`, `bindings`, `globals` (alias `global`; optional `config/show/globals.json`). (`layouts` is directory-backed: `config/show/layouts/*.json` on disk and `layouts/*.json` entries inside `.zip` archives.)
 - **Paths:** Single unquoted token or `'single-quoted'` / `"double-quoted"` path (e.g. `load show "my shows/night 1.zip"`). Trailing arguments, empty quotes, and unclosed quotes are rejected.
 - **Read-only `<path>`:** `config/show/*` remains the working folder for auto-`save`.
 - **Safety & reboot:** Every `load` is refused if Live or Programmer output is active (`clear all` first). On success, Programmer and Blind are silently cleared, runtime state is re-hydrated (fixtures, playbacks, `EffectEngine`, `Origin::Default`, `ParserState`, cues, and `MidiManager`'s Tier 2 → Tier 1 active-control mask), and the web server broadcasts a fresh `"init"` payload to connected clients.
@@ -270,34 +270,95 @@ quit | exit                            -> trigger graceful shutdown (interactive
 
 ---
 
-## 6. Leading-Slash Path Commands (`/...=value`, `path.rs`)
+## 6. Leading-Slash Path Commands (`//...` & `/...=value`, `path.rs`)
 
 Lines starting with `/` split on the **first** `=`, so spaces, `/`, and `=` are allowed unquoted on the right-hand side (e.g. `/q/316/name=Intro / Verse`, `/x/1/on_cmd=go q1/2s`, `/q/1/commands/1=f1@fx(h=50%)`). An empty RHS clears `Option<T>` fields to `None` (or deletes a preset param, refusing to leave 0 params).
 
-Leading-slash commands are rejected inside stored cue `commands` and executor `on_cmd`/`off_cmd`.
+Leading-slash commands follow the **S2 split** — `//` (shorthand for `/live/`) is strictly **transient**, while single `/` is strictly **persisted** — and are rejected inside stored cue `commands` and executor `on_cmd`/`off_cmd`.
 
-### Transient Paths (allowed anytime, no disk write)
+### Transient Paths (`//...` or `/live/...` — allowed anytime, never persisted)
 
-Forwarded through the input bus with `InputTriggerSource::Cli`, emitting `SyncEvent` to keep web/OSC clients in sync (executors emit `/Exec/<id>` on `SyncTarget` while CLI accepts `/x/`, `/exec/`, and `/executors/`).
+Forwarded through the input bus with `InputTriggerSource::Cli`, emitting `SyncEvent` to keep web/OSC clients in sync (executors emit `/Exec/<id>` on `SyncTarget` while CLI accepts `//x/`, `//exec/`, and `//executors/`).
 
 | Path (with aliases) | Value Format | Target |
 |---|---|---|
-| `/pb/<id>/level=<val>` (alias `/playbacks/`) | `0.0..=1.0` or `0%..100%` (e.g. `50%` → `0.5`) | `SyncTarget` `/PB/<id>/Level` |
-| `/pb/<id>/{flash\|go\|stop\|pause\|next\|prev}=<val>` | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/PB/<id>/<Action>` |
-| `/x/<id>=<val>` (aliases `/exec/`, `/executors/`) | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/Exec/<id>` |
-| `/global/<name>=<val>` | finite `f32` | `SyncTarget` `/Global/<name>` |
+| `//<name>=<val>[/<dur>]` (aliases `/live/<name>=...`, `//global/<name>=...`, `/live/global/<name>=...`) | Built-ins: `master` (`0.0..=1.0` or `0%..100%`, optional `/<dur>` ease), `tempo` (finite BPM clamped `20..=300`, no ease), `quantize` (`off`/`0`/`false`, `1:2b`, `1b`/`true`, `2b`, `4b`, etc., no ease). User globals (`config/show/globals.json`): finite `f32` (optional `%` stripped), clamped to `min`/`max`, optional `/<dur>` ease (e.g. `//fx_size=100/2s`). Unknown names are rejected. | `SyncTarget` `/Global/<name>` |
+| `//pb/<id>/level=<val>` (aliases `/live/pb/...`, `//playbacks/...`) | `0.0..=1.0` or `0%..100%` (e.g. `50%` → `0.5`; scales internal `pb.<id>` to `0..100`% and `pb.<id>.value` to `min..max`) | `SyncTarget` `/PB/<id>/Level` |
+| `//pb/<id>/{flash\|go\|stop\|pause\|next\|prev}=<val>` | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/PB/<id>/<Action>` |
+| `//x/<id>=<val>` (aliases `//exec/`, `//executors/`, `/live/x/...`; includes `//x/dbo=1`) | `0` / `1` / `true` / `false` / `on` / `off` | `SyncTarget` `/Exec/<id>` |
 
-### Persisted Store Paths (requires empty output via `clear all`)
+### Persisted Store Paths (`/...=value` — requires empty output via `clear all`)
 
 Strictly validated by a typed router (`src/engine/store_mut.rs`), persisted to `config/show/<store>.json`, re-hydrated into runtime state, and broadcast as a fresh `"init"` payload via `EngineEvent::ShowReloaded`. Array indices are **1-based**.
 
 | Store (sigil / full aliases) | ID Key | Supported Fields | Notes |
 |---|---|---|---|
-| `/q` \| `/cues` | `<id>` (incl. decimal `10.5`) | `name`, `priority`, `in`\|`ease_in`, `hold`, `out`\|`ease_out`, `override_times`, `commands/<1-based-idx>` | `commands/<idx>` validated leniently (rejects `/...` commands) |
-| `/s` \| `/cuelists` | `<id>` (int) | `name`, `priority`, `release_on_advance`, `loop`, `in`\|`ease_in`, `out`\|`ease_out`, `override_times`, `cues`\|`steps/<1-based-idx>/<cue\|in\|ease_in\|length\|hold\|out\|ease_out\|override_times>` | 1-based step index; editing timing fields auto-promotes `Simple` → `Detailed` |
+| `/q` \| `/cues` | `<id>` (incl. decimal `10.5`) | `name`, `priority`, `in`\|`ease_in`, `hold`, `out`\|`ease_out`, `override_times`, `quantize`, `commands/<1-based-idx>` | `commands/<idx>` validated leniently (rejects `/...` commands) |
+| `/s` \| `/cuelists` | `<id>` (int) | `name`, `priority`, `release_on_advance`, `loop`, `in`\|`ease_in`, `out`\|`ease_out`, `override_times`, `quantize`, `cues`\|`steps/<1-based-idx>/<cue\|in\|ease_in\|length\|hold\|out\|ease_out\|override_times>` | 1-based step index; editing timing fields auto-promotes `Simple` → `Detailed` |
 | `/g` \| `/groups` | `<id>` (int) | `name`, `fixtures` | `fixtures` parsed as target expression & flattened to concrete fixture/cell IDs |
 | `/pb` \| `/playbacks` | `<id>` (int) | `name`, `cue_list`\|`cuelist`, `priority`, `min`, `max`, `at_min`, `above_min`, `at_max`, `below_max` | Re-hydrates runtime `Playback` config |
-| `/x` \| `/exec` \| `/executors` | `<id>` (int) | `name`, `type`\|`exec_type`, `on_cmd`, `off_cmd`, `in`\|`ease_in`, `out`\|`ease_out`, `priority` | `on_cmd`/`off_cmd` validated (rejects `/...` commands) |
+| `/x` \| `/exec` \| `/executors` | `<id>` (int, or `dbo`) | `name`, `type`\|`exec_type`, `on_cmd`, `off_cmd`, `in`\|`ease_in`, `out`\|`ease_out`, `priority`, `quantize` | `on_cmd`/`off_cmd` validated (rejects `/...` commands); `/x/dbo/<field>=<val>` edits the non-deletable system `"dbo"` executor |
 | `/fx` \| `/effects` | `<id>` (int) | `name`, `raw` | `raw` validated as `EffectSpec`; updates `spec` & `saved_effects` |
 | `/p` \| `/presets` | `<name>` | `kind`, `params/<param>` | Case-insensitive lookup; empty RHS removes param (refuses removing last param) |
+| `/globals` | `<name>` | `default` (bare `/globals/<name>=<val>` creates/updates `default`), `min`, `max` | ASCII letter start, `[A-Za-z0-9_]`; reserved names rejected (`tempo`, `master`, `tap`, `quantize`, `pb`, `playbacks`, `x`, `exec`, `executors`, `live`, `global`, `globals`). Empty RHS clears `min`/`max`; validates `min <= default <= max` and clamps `default` when tightening bounds |
 | `/f` \| `/patch`, `/layouts`, `/bindings` | — | *(read-only in v1)* | Rejected with a clear error message |
+
+---
+
+## 7. Live Show Controls: Grand Master, DBO, Tap Tempo & Quantization
+
+### Global Parameters (`config/show/globals.json`)
+
+Optional show file defining user global parameters registered in `ParamRegistry` alongside built-ins `global.tempo` and `global.master` (and exposed in `init.setup.globals`):
+
+```json
+{
+  "globals": {
+    "fx_size": { "default": 100.0, "min": 0.0, "max": 200.0 }
+  }
+}
+```
+
+- Missing `globals.json` defaults to an empty map with no error.
+- Modulate live with `//fx_size=80` or ease smoothly with `//fx_size=100/2s`; unknown names are rejected instead of auto-created.
+- Reference globals inside `@fx(...)` via `$name` or `global.<name>` (and playbacks via normalized `0..100`% `pb.<id>` / mapped `pb.<id>.value`). See [effects.md](effects.md).
+
+### Grand Master (`global.master`)
+
+Render-time intensity scaler (`0.0..=1.0`, default `1.0`), controllable via CLI (`//master=50%/2s`), Web/OSC (`/Global/master`), and LightShark OSC (`/LS/Level/GrandMaster` → `/Global/master`).
+
+- Scales **physical 8/16-bit dimmers** and **virtual/cell dimmers** only. Pan, Tilt, Color, Gobo, Shutter, and raw DMX channels are immune.
+- **`settings.default.gm_priority`** (default `200`): dimmer writes with priority `<= gm_priority` scale with Grand Master. Higher-priority override cues (`201..=254`) and Programmer (`255`) punch straight through a dimmed Grand Master. Set `gm_priority = 255` for strict safety scaling (including Programmer).
+- **Per-fixture bypass:** Set `"ignore_grand_master": true` on a `PatchEntry` (exposed as `FixtureView.ignore_grand_master`) to exempt safety/house fixtures permanently.
+
+### DBO System Executor (`"dbo"`) & Unified Executor Easing
+
+`ExecutorStore` always auto-seeds a non-deletable system executor with reserved ID `"dbo"` (`system: true` in `init.setup.executors`), mapped from `/Exec/dbo` and LightShark OSC `/LS/DBO`:
+
+```json
+{
+  "name": "DBO",
+  "exec_type": "Toggle",
+  "on_cmd": "gAll@0",
+  "off_cmd": null,
+  "ease_in": null,
+  "ease_out": null,
+  "priority": 255
+}
+```
+
+- **Editable except ID:** Edit via JSON or `/x/dbo/<field>=<val>` (e.g. `/x/dbo/on_cmd=gAll-gHouse@0` to keep house lights on during blackout, or set `ease_in`/`ease_out` for soft blackouts).
+- **LTP punch-through:** At `priority: 255` (same as Programmer), pressing DBO (seq `N`) blacks out running cues, effects (resuming in phase when released), and earlier Programmer values. Issuing a new Programmer command after DBO (e.g. `f1@full`, seq `N+1`) punches straight through the blackout.
+- **Unified executor easing:** `exec.ease_in` applies directly as an activation easing override on `on_cmd`. When `off_cmd` is `None`, `exec.ease_out` is the release `ease_out` override for `on_cmd`; when `off_cmd` is `Some`, `exec.ease_out` is the activation `ease_in` override for `off_cmd`. There is no `0..1` `exec.<id>.master` multiply, so dim-downs (e.g. `200 -> 100`) and soft blackouts (`200 -> 0 -> 200`) crossfade smoothly without dipping to zero.
+
+### Bidirectional Tempo & Beat-Aligned Tap Tempo
+
+- **`global.tempo` ↔ Ableton Link:** Syncs bidirectionally (`20..=300` BPM). External Link tempo changes `> 0.05` BPM sync back to `global.tempo` and `/Global/tempo` after a `50 ms` debounce with zero echo loop.
+- **Beat-aligned Tap Tempo:** Trigger via Web/OSC `/Global/tap` (`value >= 0.5`) or MIDI `bindings.json` `{ "kind": "global_tap" }`. Captures `link.clock_micros()` immediately on arrival, requires **≥ 4 taps** (rolling window `4..=8`, resets after a `2.5 s` gap), and snaps forward monotonically (`ceil()` at `quantum = 1.0`) using polite `request_beat_at_time` so solo beat start lands cleanly on the last tap without yanking connected Link peers mid-bar. (Interactive CLI `tap` mode is deferred to `G63`.)
+
+### Quantized Triggering (`default.quantize` / `//quantize`)
+
+- **Grids:** `off` (`0`/`false`), `1:2b`, `1b` (`true`), `2b`, `4b`, or any positive beat duration.
+- **Config & live override:** Global default in `settings.default.quantize`; runtime override via `//quantize=<grid>` or `/Global/quantize` (exposed in `init.state.quantize`); optional per-entity `quantize` field on `Cue`, `CueList`, and `Executor` (editable via `/q`, `/s`, `/x`).
+- **Timing & dedup:** `0.04`-beat late-tap grace window fires immediately just after a beat; rapid double-taps deduplicate per entity ID; render wake tightens to `5 ms` within `25 ms` of a beat deadline.
+- **Scope:** Quantizes live `go`/`stop` cues, cue list triggers (`go`/`next`/`prev`/`stop`), and non-`"dbo"` executors. **Never** quantizes `"dbo"`, Grand Master, `PB Flash`, `tap`, Programmer edits (`@`, `add`, `sub`), or `clear`/`clear all`.

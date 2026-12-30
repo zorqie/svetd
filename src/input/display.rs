@@ -8,8 +8,8 @@ use crate::engine::command::{format_duration, AtValue, ChannelValue, Command, Ho
 use crate::engine::events::EngineSnapshot;
 use crate::engine::fixture::Fixture;
 use crate::engine::fx::{
-    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamId, ParamRef, PhaseSpread,
-    SubEffectSpec, WaveDirection, WaveShape,
+    format_f32, Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamId, ParamRef,
+    PhaseSpread, SubEffectSpec, WaveDirection, WaveShape,
 };
 use crate::engine::target::Target;
 use crate::param::executor::Executor;
@@ -26,6 +26,7 @@ use crate::store::show::Show;
 #[serde(untagged)]
 pub enum ParamRefView {
     Literal(Value),
+    Named(String),
     Param { param: ParamId },
     SubEffect { sub_effect: usize },
 }
@@ -47,7 +48,7 @@ pub enum EffectFnView {
         height: ParamRefView,
         time: EffectDuration,
         width: ParamRefView,
-        phase: PhaseSpread,
+        phase: String,
         split: usize,
         mirror: bool,
         group_by: usize,
@@ -63,7 +64,7 @@ pub enum EffectFnView {
         zero_return: bool,
         time: EffectDuration,
         width: ParamRefView,
-        phase: PhaseSpread,
+        phase: String,
         split: usize,
         mirror: bool,
         group_by: usize,
@@ -79,7 +80,7 @@ pub enum EffectFnView {
         easing: Easing,
         time: EffectDuration,
         width: ParamRefView,
-        phase: PhaseSpread,
+        phase: String,
         split: usize,
         mirror: bool,
         group_by: usize,
@@ -140,9 +141,17 @@ fn format_number_json(n: f32) -> Value {
     }
 }
 
+fn format_phase_spread(phase: PhaseSpread) -> String {
+    match phase {
+        PhaseSpread::Percent(v) => format!("{}%", format_f32(v)),
+        PhaseSpread::Random => "random".to_string(),
+    }
+}
+
 fn param_ref_view(r: &ParamRef) -> ParamRefView {
     match r {
         ParamRef::Literal(v) => ParamRefView::Literal(format_number_json(*v)),
+        ParamRef::Named(name) => ParamRefView::Named(ParamRef::format_named_cli(name)),
         ParamRef::Param(id) => ParamRefView::Param { param: *id },
         ParamRef::SubEffect(idx) => ParamRefView::SubEffect { sub_effect: *idx },
     }
@@ -173,7 +182,7 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
             height: param_ref_view(height),
             time: periodic.time.clone(),
             width: param_ref_view(&periodic.width),
-            phase: periodic.phase,
+            phase: format_phase_spread(periodic.phase),
             split: periodic.split,
             mirror: periodic.mirror,
             group_by: periodic.group_by,
@@ -192,7 +201,7 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
             zero_return: *zero_return,
             time: periodic.time.clone(),
             width: param_ref_view(&periodic.width),
-            phase: periodic.phase,
+            phase: format_phase_spread(periodic.phase),
             split: periodic.split,
             mirror: periodic.mirror,
             group_by: periodic.group_by,
@@ -211,7 +220,7 @@ fn effect_fn_view(fx: &EffectFn) -> EffectFnView {
             easing: *easing,
             time: periodic.time.clone(),
             width: param_ref_view(&periodic.width),
-            phase: periodic.phase,
+            phase: format_phase_spread(periodic.phase),
             split: periodic.split,
             mirror: periodic.mirror,
             group_by: periodic.group_by,
@@ -352,6 +361,7 @@ pub struct FixtureView {
     pub address: u16,
     #[serde(rename = "type")]
     pub profile_type: String,
+    pub ignore_grand_master: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -442,6 +452,8 @@ pub struct CueView {
     pub ease_in: Option<EffectDuration>,
     pub ease_out: Option<EffectDuration>,
     pub override_times: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<crate::settings::QuantizeGrid>,
     pub rows: Vec<CommandRow>,
 }
 
@@ -465,7 +477,21 @@ pub struct CueListView {
     pub ease_in: Option<EffectDuration>,
     pub ease_out: Option<EffectDuration>,
     pub override_times: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<crate::settings::QuantizeGrid>,
     pub steps: Vec<CueListStepView>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExecutorView {
+    #[serde(flatten)]
+    pub executor: Executor,
+    #[serde(skip_serializing_if = "is_false")]
+    pub system: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -484,7 +510,8 @@ pub struct SetupView {
     #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
     pub playbacks: BTreeMap<String, PlaybackConfig>,
     #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
-    pub executors: BTreeMap<String, Executor>,
+    pub executors: BTreeMap<String, ExecutorView>,
+    pub globals: BTreeMap<String, crate::store::global_store::GlobalParamConfig>,
     pub universes: Vec<u16>,
 }
 
@@ -517,6 +544,7 @@ pub fn fixtures_and_profiles(
                 universe: fix.universe,
                 address: fix.address,
                 profile_type: fix.profile.name.clone(),
+                ignore_grand_master: fix.ignore_grand_master,
             },
         );
 
@@ -653,6 +681,7 @@ pub fn cue_view(id: &str, cue: &Cue, presets: &PresetStore) -> CueView {
         ease_in: cue.ease_in.clone(),
         ease_out: cue.ease_out.clone(),
         override_times: cue.override_times,
+        quantize: cue.quantize,
         rows: command_rows(&cue.parsed_commands, presets),
     }
 }
@@ -695,6 +724,7 @@ pub fn cue_list_view(id: &str, list: &CueList) -> CueListView {
         ease_in: list.ease_in.clone(),
         ease_out: list.ease_out.clone(),
         override_times: list.override_times,
+        quantize: list.quantize,
         steps,
     }
 }
@@ -723,6 +753,7 @@ pub fn init_payload(
     let effects = show.effects.read().unwrap();
     let playbacks = show.playbacks.read().unwrap();
     let executors = show.executors.read().unwrap();
+    let globals = show.globals.read().unwrap();
 
     let (fixture_views, profiles) = fixtures_and_profiles(fixtures);
     InitPayload {
@@ -741,8 +772,17 @@ pub fn init_payload(
             executors: executors
                 .executors
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ExecutorView {
+                            executor: v.clone(),
+                            system: crate::store::executor_store::is_system_executor_id(k),
+                        },
+                    )
+                })
                 .collect(),
+            globals: globals.globals.clone(),
             universes: (1..=(universe_count.max(1) as u16)).collect(),
         },
         profiles,
@@ -924,7 +964,7 @@ mod tests {
         let fixtures = HashMap::from([
             ("F1".into(), Arc::new(Fixture::new("F1", 1, profile_a.clone(), 0))),
             ("F2".into(), Arc::new(Fixture::new("F2", 10, profile_a, 0))),
-            ("F3".into(), Arc::new(Fixture::new("F3", 20, profile_b, 0))),
+            ("F3".into(), Arc::new(Fixture::new("F3", 20, profile_b.clone(), 0))),
             ("F4".into(), Arc::new(Fixture::new("F4", 30, Arc::new(OflProfile {
                 name: "Empty".into(),
                 ..Default::default()
@@ -943,6 +983,13 @@ mod tests {
         assert_eq!(f3["type"], "Dimmer");
         assert_eq!(f3["id"], "F3");
         assert_eq!(f3["address"], 20);
+        assert_eq!(f3["ignore_grand_master"], false);
+
+        let mut f_ign = Fixture::new("Ignored", 40, profile_b, 0);
+        f_ign.ignore_grand_master = true;
+        let (ign_views, _) = fixtures_and_profiles(&HashMap::from([("F5".into(), Arc::new(f_ign))]));
+        let f5 = serde_json::to_value(&ign_views["F5"]).unwrap();
+        assert_eq!(f5["ignore_grand_master"], true);
     }
 
     #[test]
@@ -1038,6 +1085,7 @@ mod tests {
                 ease_in: Some(EffectDuration::seconds(2.0)),
                 ease_out: Some(EffectDuration::seconds(3.0)),
                 override_times: true,
+                quantize: None,
                 cues: vec![CueListStepConfig::Simple("q3".into())],
             },
         );
@@ -1051,6 +1099,7 @@ mod tests {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: Some(EffectDuration::seconds(1.0)),
                     length: Some(EffectDuration::beats(4.0)),
@@ -1146,6 +1195,7 @@ mod tests {
                 ease_in: Some(EffectDuration::seconds(1.5)),
                 ease_out: Some(EffectDuration::seconds(2.5)),
                 override_times: true,
+                quantize: None,
                 cues: vec![CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
                     length: Some(EffectDuration::beats(4.0)),
@@ -1165,6 +1215,7 @@ mod tests {
                 ease_in: Some(EffectDuration::seconds(1.0)),
                 ease_out: Some(EffectDuration::seconds(2.0)),
                 priority: 80,
+                quantize: None,
             },
         );
         show.playbacks.write().unwrap().playbacks.insert(
@@ -1241,6 +1292,12 @@ mod tests {
         assert_eq!(j["setup"]["executors"]["x1"]["priority"], 80);
         assert!(j["setup"]["executors"]["x1"].get("fade_in").is_none());
         assert!(j["setup"]["executors"]["x1"].get("fade_out").is_none());
+        assert!(j["setup"]["executors"]["x1"].get("system").is_none());
+        show.executors.write().unwrap().ensure_system_executors();
+        let payload_dbo = init_payload(&show, &fixtures, EngineSnapshot::default(), Vec::new(), Vec::new(), 4);
+        let j_dbo = serde_json::to_value(&payload_dbo).unwrap();
+        assert_eq!(j_dbo["setup"]["executors"]["dbo"]["system"], true);
+        assert!(j_dbo["setup"]["executors"]["x1"].get("system").is_none());
         assert!(j.get("state").is_some());
     }
 
@@ -1471,7 +1528,7 @@ mod tests {
         assert_eq!(j["height"], -50);
         assert_eq!(j["time"], "0.25b");
         assert_eq!(j["width"], 200, "Wave.width must not collide with EffectSpecView.width");
-        assert_eq!(j["phase"], json!({ "percent": -100.0 }));
+        assert_eq!(j["phase"], "-100%");
         assert_eq!(j["split"], 2);
         assert_eq!(j["mirror"], true);
         assert_eq!(j["group_by"], 2);
@@ -1676,6 +1733,7 @@ mod tests {
                     ease_in: None,
                     ease_out: None,
                     override_times: false,
+                    quantize: None,
                     cues: vec![],
                 },
             );
@@ -1711,6 +1769,7 @@ mod tests {
                     ease_in: None,
                     ease_out: None,
                     priority: 50,
+                    quantize: None,
                 },
             );
         }
@@ -1769,7 +1828,7 @@ mod tests {
         assert_eq!(fx["zero_return"], true);
         assert_eq!(fx["time"], "2b");
         assert_eq!(fx["width"], 40);
-        assert_eq!(fx["phase"], json!({ "percent": 50.0 }));
+        assert_eq!(fx["phase"], "50%");
         assert_eq!(fx["split"], 2);
         assert_eq!(fx["mirror"], true);
         assert_eq!(fx["group_by"], 2);
@@ -1795,7 +1854,7 @@ mod tests {
         assert_eq!(fx["easing"], "Sine");
         assert_eq!(fx["time"], "4b");
         assert_eq!(fx["width"], 40);
-        assert_eq!(fx["phase"], json!({ "percent": 50.0 }));
+        assert_eq!(fx["phase"], "50%");
         assert_eq!(fx["split"], 2);
         assert_eq!(fx["mirror"], true);
         assert_eq!(fx["group_by"], 2);
@@ -1804,5 +1863,37 @@ mod tests {
         assert_eq!(fx["loops"], 1);
         assert_eq!(fx["op"], "Add");
         assert_eq!(fx["ease_param"], "width");
+
+        let rnd_cmds = parse_with("f1..4@fx(chase,Red,Green,ph=random)");
+        let rnd_rows = command_rows(&rnd_cmds, &presets);
+        let rnd_j = serde_json::to_value(&rnd_rows[0]).unwrap();
+        assert_eq!(rnd_j["effect_spec"]["phase"], "random");
+    }
+
+    #[test]
+    fn test_b095_named_param_ref_view_and_duration_serde() {
+        let presets = PresetStore::default();
+        let cmds = parse_with("f1@fx(sine,h=$fx_size,w=pb.1,t=$fx_time:b)");
+        let rows = command_rows(&cmds, &presets);
+        let j = serde_json::to_value(&rows[0]).unwrap();
+        let fx = &j["effect_spec"];
+        assert_eq!(fx["kind"], "wave");
+        assert_eq!(fx["height"], "$fx_size");
+        assert_eq!(fx["width"], "pb.1");
+        assert_eq!(fx["time"], "$fx_time:b");
+
+        let d_beats: EffectDuration = serde_json::from_str("\"$fx_time:b\"").unwrap();
+        assert_eq!(
+            d_beats,
+            EffectDuration::Beats(ParamRef::Named("global.fx_time".into()))
+        );
+        assert_eq!(serde_json::to_string(&d_beats).unwrap(), "\"$fx_time:b\"");
+
+        let d_pb: EffectDuration = serde_json::from_str("\"pb.3.value:s\"").unwrap();
+        assert_eq!(
+            d_pb,
+            EffectDuration::Seconds(ParamRef::Named("pb.3.value".into()))
+        );
+        assert_eq!(serde_json::to_string(&d_pb).unwrap(), "\"pb.3.value:s\"");
     }
 }

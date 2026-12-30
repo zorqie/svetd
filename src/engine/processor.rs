@@ -59,6 +59,42 @@ struct ActiveExecutor {
     release_deadline: Option<Deadline>,
 }
 
+pub const QUANTIZE_GRACE_BEATS: f32 = 0.04;
+
+/// Compute the wait duration to snap `current_beat` onto `grid`.
+/// Returns `None` if `grid` is `Off` or `current_beat` is within `QUANTIZE_GRACE_BEATS`
+/// after a grid boundary (late-tap grace window).
+pub fn compute_quantize_delay(
+    current_beat: f32,
+    grid: crate::settings::QuantizeGrid,
+) -> Option<EffectDuration> {
+    let step = match grid {
+        crate::settings::QuantizeGrid::Off => return None,
+        crate::settings::QuantizeGrid::Beats(s) if s > 0.0 && s.is_finite() => s,
+        crate::settings::QuantizeGrid::Beats(_) => return None,
+    };
+    let phase = current_beat.rem_euclid(step);
+    if phase <= QUANTIZE_GRACE_BEATS {
+        None
+    } else {
+        Some(EffectDuration::beats(step - phase))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum QuantizeEntityKey {
+    Cue(String),
+    CueList(String),
+    Executor(String),
+}
+
+#[derive(Debug, Clone)]
+struct PendingQuantizedTrigger {
+    key: QuantizeEntityKey,
+    fire_at: Deadline,
+    cmd: SystemCommand,
+}
+
 pub struct CommandProcessor {
     pub live_workspace: LiveWorkspace,
     pub programmer: ProgrammerWorkspace,
@@ -71,10 +107,13 @@ pub struct CommandProcessor {
     pub ptr_to_param_id: Arc<HashMap<usize, ParamId>>,
     timed_effects: Vec<TimedEffectEntry>,
     active_executors: HashMap<String, ActiveExecutor>,
+    pub quantize: crate::settings::QuantizeGrid,
+    pending_quantized: Vec<PendingQuantizedTrigger>,
     midi_manager: Option<crate::input::midi::SharedMidiManager>,
     output_manager: Option<crate::output::manager::SharedOutputManager>,
     osc_manager: Option<crate::input::osc::SharedOscManager>,
     input_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::input::InputCommand>>,
+    sync_tx: Option<tokio::sync::broadcast::Sender<crate::input::SyncEvent>>,
     pub effect_engine: Arc<RwLock<EffectEngine>>,
     pub show: Arc<Show>,
     #[allow(dead_code)] // unused until G7 (generic param command, e.g. global.tempo)
@@ -331,10 +370,13 @@ impl CommandProcessor {
             ptr_to_param_id,
             timed_effects: Vec::new(),
             active_executors: HashMap::new(),
+            quantize: crate::settings::QuantizeGrid::Off,
+            pending_quantized: Vec::new(),
             midi_manager: None,
             output_manager: None,
             osc_manager: None,
             input_tx: None,
+            sync_tx: None,
             effect_engine,
             show,
             timing,
@@ -380,11 +422,25 @@ impl CommandProcessor {
         self.input_tx = Some(tx);
     }
 
+    pub fn attach_sync_tx(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<crate::input::SyncEvent>,
+    ) {
+        self.sync_tx = Some(tx);
+    }
+
+    pub fn set_quantize(&mut self, grid: crate::settings::QuantizeGrid) {
+        self.quantize = grid;
+        self.lifecycle.set_quantize(grid);
+        *self.state_snapshot.write().unwrap() = self.lifecycle.snapshot();
+    }
+
     pub fn is_live_empty(&self) -> bool {
         self.live_workspace.is_empty()
             && self.playback_manager.is_empty()
             && self.timed_effects.is_empty()
             && self.active_executors.is_empty()
+            && self.pending_quantized.is_empty()
     }
 
     pub fn reload(
@@ -406,6 +462,7 @@ impl CommandProcessor {
                 saved_effects: st.saved_effects.clone(),
                 default_time_unit: st.default_time_unit,
                 fixture_cells: st.fixture_cells.clone(),
+                universe_count: st.universe_count,
                 ..Default::default()
             };
             (st.default_time_unit, ctx)
@@ -430,6 +487,7 @@ impl CommandProcessor {
                 *self.show.playbacks.write().unwrap() = data.playbacks;
                 *self.show.executors.write().unwrap() = data.executors;
                 *self.show.bindings.write().unwrap() = data.bindings;
+                *self.show.globals.write().unwrap() = data.globals;
             }
             LoadTarget::Store(kind) => {
                 let loaded =
@@ -451,6 +509,7 @@ impl CommandProcessor {
                     LoadedStore::Playbacks(s) => *self.show.playbacks.write().unwrap() = s,
                     LoadedStore::Executors(s) => *self.show.executors.write().unwrap() = s,
                     LoadedStore::Bindings(s) => *self.show.bindings.write().unwrap() = s,
+                    LoadedStore::Globals(s) => *self.show.globals.write().unwrap() = s,
                 }
             }
         }
@@ -484,6 +543,7 @@ impl CommandProcessor {
                 default_time_unit: st.default_time_unit,
                 fixture_cells: st.fixture_cells.clone(),
                 fixtures: st.fixtures.clone(),
+                universe_count: st.universe_count,
                 ..Default::default()
             }
         };
@@ -508,6 +568,7 @@ impl CommandProcessor {
         self.playback_manager.clear();
         self.timed_effects.clear();
         self.active_executors.clear();
+        self.pending_quantized.clear();
 
         for rc in self.raw_channels.iter() {
             rc.store_without_timestamp(0.0);
@@ -530,11 +591,21 @@ impl CommandProcessor {
             let pb_store = self.show.playbacks.read().unwrap();
             crate::param::playback::hydrate_playbacks(&pb_store)
         };
-        let (new_ee, new_ptrs) = crate::engine::build_effect_engine_and_ptrs(
-            &new_fixtures,
-            &self.raw_channels,
-            &new_playbacks,
-        );
+        let initial_tempo = self
+            .timing
+            .as_ref()
+            .map(|t| t.read().unwrap().beats_per_minute())
+            .unwrap_or(120.0);
+        let (new_ee, new_ptrs) = {
+            let globals_lock = self.show.globals.read().unwrap();
+            crate::engine::build_effect_engine_and_ptrs(
+                &new_fixtures,
+                &self.raw_channels,
+                &new_playbacks,
+                &globals_lock,
+                initial_tempo,
+            )
+        };
         *self.playbacks.write().unwrap() = new_playbacks;
         *self.effect_engine.write().unwrap() = new_ee;
         self.ptr_to_param_id = Arc::new(new_ptrs);
@@ -674,11 +745,76 @@ impl CommandProcessor {
             }
         }
 
+        for pq in &self.pending_quantized {
+            has_beat |= pq.fire_at.is_beat();
+            if let Some(inst) = pq.fire_at.wake_instant(now, current_beat, bpm) {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(inst),
+                    None => inst,
+                });
+            }
+        }
+
         (earliest, has_beat)
+    }
+
+    /// Compute the sleep duration for the command thread, tightening beat deadline wake-ups
+    /// from 20 ms to 5 ms when within 25 ms of a beat boundary.
+    pub fn next_wake_duration(
+        &self,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+    ) -> Option<std::time::Duration> {
+        let (dl_opt, has_beat) = self.next_deadline(now, current_beat, bpm);
+        match (dl_opt, has_beat) {
+            (Some(dl), true) => {
+                let rem = dl.saturating_duration_since(now);
+                let cap = if rem <= std::time::Duration::from_millis(25) {
+                    std::time::Duration::from_millis(5)
+                } else {
+                    std::time::Duration::from_millis(20)
+                };
+                Some(rem.min(cap))
+            }
+            (Some(dl), false) => Some(dl.saturating_duration_since(now)),
+            (None, true) => Some(std::time::Duration::from_millis(20)),
+            (None, false) => None,
+        }
+    }
+
+    fn advance_quantized(&mut self, now: Instant, current_beat: f32, bpm: f32) {
+        if self.pending_quantized.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let mut remaining = Vec::with_capacity(self.pending_quantized.len());
+        for pq in self.pending_quantized.drain(..) {
+            if pq.fire_at.is_due(now, current_beat) {
+                due.push(pq);
+            } else {
+                remaining.push(pq);
+            }
+        }
+        self.pending_quantized = remaining;
+        if due.is_empty() {
+            return;
+        }
+        due.sort_by(|a, b| {
+            a.fire_at
+                .secs_from_now(now, current_beat, bpm)
+                .total_cmp(&b.fire_at.secs_from_now(now, current_beat, bpm))
+        });
+        for pq in due {
+            let (ev_now, ev_beat) = pq.fire_at.to_instant_and_beat(now, current_beat, bpm);
+            self.handle_one(pq.cmd, ev_now, ev_beat, bpm, false);
+            self.reconcile_lifecycle();
+        }
     }
 
     /// Advance all due deadlines in `LiveWorkspace`, `TimedEffectEntry`, and `PlaybackManager` at `(now, current_beat, bpm)`.
     pub fn advance(&mut self, now: Instant, current_beat: f32, bpm: f32) {
+        self.advance_quantized(now, current_beat, bpm);
         while let Some((ev_now, ev_beat, update)) =
             self.live_workspace.advance_next_due(now, current_beat, bpm)
         {
@@ -761,6 +897,105 @@ impl CommandProcessor {
         }
     }
 
+    fn try_queue_quantized(
+        &mut self,
+        cmd: &SystemCommand,
+        now: Instant,
+        current_beat: f32,
+    ) -> Option<bool> {
+        let (key, grid) = match cmd {
+            SystemCommand::AddCue {
+                workspace,
+                cue: CueOrId::Id(id),
+                ..
+            } if workspace == "live" => {
+                let resolved = self.resolve_cue_id(id);
+                let g = self
+                    .show
+                    .cues
+                    .read()
+                    .unwrap()
+                    .cues
+                    .get(&resolved)
+                    .and_then(|c| c.quantize)
+                    .unwrap_or(self.quantize);
+                (QuantizeEntityKey::Cue(resolved), g)
+            }
+            SystemCommand::RemoveCue { workspace, cue, .. } if workspace == "live" => {
+                let resolved = self.resolve_cue_id(cue);
+                let g = self
+                    .show
+                    .cues
+                    .read()
+                    .unwrap()
+                    .cues
+                    .get(&resolved)
+                    .and_then(|c| c.quantize)
+                    .unwrap_or(self.quantize);
+                (QuantizeEntityKey::Cue(resolved), g)
+            }
+            SystemCommand::StartCueList { list, .. }
+            | SystemCommand::NextCueList { list, .. }
+            | SystemCommand::PrevCueList { list, .. } => {
+                let g = self
+                    .show
+                    .cuelists
+                    .read()
+                    .unwrap()
+                    .lists
+                    .get(list)
+                    .and_then(|l| l.quantize)
+                    .unwrap_or(self.quantize);
+                (QuantizeEntityKey::CueList(list.clone()), g)
+            }
+            SystemCommand::StopCueList { list, .. } if list != "all" => {
+                let g = self
+                    .show
+                    .cuelists
+                    .read()
+                    .unwrap()
+                    .lists
+                    .get(list)
+                    .and_then(|l| l.quantize)
+                    .unwrap_or(self.quantize);
+                (QuantizeEntityKey::CueList(list.clone()), g)
+            }
+            SystemCommand::TriggerExecutor { id, pressed } => {
+                if crate::store::executor_store::is_system_executor_id(id) {
+                    return None;
+                }
+                let exec_opt = self
+                    .show
+                    .executors
+                    .read()
+                    .unwrap()
+                    .executors
+                    .get(id)
+                    .cloned();
+                let Some(exec) = exec_opt else {
+                    return None;
+                };
+                if exec.exec_type == ExecutorType::Toggle && !*pressed {
+                    // Toggle button-up does nothing; don't queue or clobber a pending press.
+                    return Some(true);
+                }
+                let g = exec.quantize.unwrap_or(self.quantize);
+                (QuantizeEntityKey::Executor(id.clone()), g)
+            }
+            _ => return None,
+        };
+
+        let delay_dur = compute_quantize_delay(current_beat, grid)?;
+        let fire_at = Deadline::from_duration(&delay_dur, now, current_beat)?;
+        self.pending_quantized.retain(|p| p.key != key);
+        self.pending_quantized.push(PendingQuantizedTrigger {
+            key,
+            fire_at,
+            cmd: cmd.clone(),
+        });
+        Some(false)
+    }
+
     pub fn handle(
         &mut self,
         sys_cmds: Vec<SystemCommand>,
@@ -769,6 +1004,30 @@ impl CommandProcessor {
         bpm: f32,
     ) {
         for sys_cmd in sys_cmds {
+            self.handle_one(sys_cmd, now, current_beat, bpm, true);
+        }
+    }
+
+    fn handle_one(
+        &mut self,
+        sys_cmd: SystemCommand,
+        now: Instant,
+        current_beat: f32,
+        bpm: f32,
+        allow_quantize: bool,
+    ) {
+        if let SystemCommand::Immediate(inner) = sys_cmd {
+            self.handle_one(*inner, now, current_beat, bpm, false);
+            return;
+        }
+        if let SystemCommand::SetQuantize(grid) = sys_cmd {
+            self.set_quantize(grid);
+            return;
+        }
+        if allow_quantize && self.try_queue_quantized(&sys_cmd, now, current_beat).is_some() {
+            return;
+        }
+        for sys_cmd in std::iter::once(sys_cmd) {
             let pgm_touched = match &sys_cmd {
                 SystemCommand::SwapWorkspaces => true,
                 SystemCommand::ClearWorkspace { workspace, .. } => {
@@ -880,6 +1139,7 @@ impl CommandProcessor {
                         "live" => {
                             self.freeze_all_origin_masters(bpm);
                             self.active_executors.clear();
+                            self.pending_quantized.clear();
                             let _ = self.playback_manager.stop_list_action(
                                 "all",
                                 None,
@@ -912,6 +1172,7 @@ impl CommandProcessor {
                             self.blind.clear();
                             self.freeze_all_origin_masters(bpm);
                             self.active_executors.clear();
+                            self.pending_quantized.clear();
                             let _ = self.playback_manager.stop_list_action(
                                 "all",
                                 None,
@@ -1404,6 +1665,11 @@ impl CommandProcessor {
                     }
                 }
                 SystemCommand::TriggerExecutor { id, pressed } => {
+                    let id = if crate::store::executor_store::is_system_executor_id(&id) {
+                        crate::store::executor_store::DBO_EXECUTOR_ID.to_string()
+                    } else {
+                        id
+                    };
                     let exec_opt = self
                         .show
                         .executors
@@ -1446,24 +1712,7 @@ impl CommandProcessor {
 
                     match action {
                         ExecAction::Activate => {
-                            let was_present = self.active_executors.contains_key(&id);
-                            let ease_in = exec.ease_in.clone().unwrap_or_else(EffectDuration::zero);
-                            let from = if was_present {
-                                None
-                            } else if ease_in.is_zero() {
-                                Some(1.0)
-                            } else {
-                                Some(0.0)
-                            };
-                            self.set_executor_master_ease(
-                                &id,
-                                from,
-                                1.0,
-                                &ease_in,
-                                now,
-                                current_beat,
-                                bpm,
-                            );
+                            let already_active = cur_phase == Some(ExecutorPhase::Active);
                             self.active_executors.insert(
                                 id.clone(),
                                 ActiveExecutor {
@@ -1471,12 +1720,17 @@ impl CommandProcessor {
                                     release_deadline: None,
                                 },
                             );
-                            if !was_present {
+                            if !already_active {
                                 if let Some(ref on_cmd) = exec.on_cmd {
+                                    let exec_timing = TimingSpec {
+                                        ease_in: exec.ease_in.clone(),
+                                        ..Default::default()
+                                    };
                                     self.execute_executor_cmd(
                                         &id,
                                         exec.priority,
                                         on_cmd,
+                                        &exec_timing,
                                         now,
                                         current_beat,
                                         bpm,
@@ -1487,10 +1741,16 @@ impl CommandProcessor {
                         ExecAction::Deactivate => {
                             if let Some(ref off_cmd) = exec.off_cmd {
                                 self.active_executors.remove(&id);
+                                let exec_timing = TimingSpec {
+                                    ease_in: exec.ease_out.clone(),
+                                    ease_out: exec.ease_out.clone(),
+                                    ..Default::default()
+                                };
                                 self.execute_executor_cmd(
                                     &id,
                                     exec.priority,
                                     off_cmd,
+                                    &exec_timing,
                                     now,
                                     current_beat,
                                     bpm,
@@ -1501,15 +1761,56 @@ impl CommandProcessor {
                                 if ease_out.is_zero() {
                                     self.finish_executor_release(&id, now, current_beat, bpm);
                                 } else {
-                                    self.set_executor_master_ease(
-                                        &id,
-                                        None,
-                                        0.0,
-                                        &ease_out,
-                                        now,
-                                        current_beat,
-                                        bpm,
-                                    );
+                                    let origin = Origin::Executor(id.clone());
+                                    let release_timing = TimingSpec {
+                                        ease_out: Some(ease_out.clone()),
+                                        ..Default::default()
+                                    };
+                                    let owned_lists = self.playback_manager.lists_for_origin(&origin);
+                                    if !owned_lists.is_empty() {
+                                        for list_name in owned_lists {
+                                            let actions = self.playback_manager.stop_list_action(
+                                                &list_name,
+                                                None,
+                                                &release_timing,
+                                                now,
+                                                current_beat,
+                                            );
+                                            for action in actions {
+                                                self.execute_sequence_action(
+                                                    action,
+                                                    now,
+                                                    current_beat,
+                                                    bpm,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        self.release_timed_effects_for_origins(
+                                            |o| o.is_or_child_of(&origin),
+                                            None,
+                                            CancelScheduled::MatchingOrigins,
+                                            &release_timing,
+                                            now,
+                                            current_beat,
+                                            bpm,
+                                        );
+                                        let update = self.live_workspace.release_origin(
+                                            &origin,
+                                            None,
+                                            CancelScheduled::MatchingOrigins,
+                                            &release_timing,
+                                            now,
+                                            current_beat,
+                                            bpm,
+                                        );
+                                        self.apply_workspace_updates(
+                                            update,
+                                            now,
+                                            current_beat,
+                                            bpm,
+                                        );
+                                    }
                                     let dl =
                                         Deadline::from_duration(&ease_out, now, current_beat);
                                     if let Some(ae) = self.active_executors.get_mut(&id) {
@@ -1934,7 +2235,119 @@ impl CommandProcessor {
                         }
                     }
                 }
-                SystemCommand::SetTransient { target, value } => {
+                SystemCommand::SetTransient {
+                    target,
+                    value,
+                    ease,
+                } => {
+                    if let crate::input::SyncTarget::GlobalParam { ref name } = target {
+                        if name.eq_ignore_ascii_case("quantize") {
+                            if ease.as_ref().is_some_and(|d| !d.is_zero()) {
+                                let msg = "Quantize cannot be eased".to_string();
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                                continue;
+                            }
+                            let Some(grid) = crate::settings::QuantizeGrid::from_beats_f32(value)
+                            else {
+                                let msg = format!("Invalid quantize value '{}'", value);
+                                log::warn!("{}", msg);
+                                self.emit_warn(msg);
+                                continue;
+                            };
+                            self.set_quantize(grid);
+                            if let Some(ref stx) = self.sync_tx {
+                                let _ = stx.send(crate::input::SyncEvent {
+                                    target: crate::input::SyncTarget::GlobalParam {
+                                        name: "quantize".to_string(),
+                                    },
+                                    value: grid.to_beats_f32(),
+                                    source: crate::input::InputTriggerSource::Cli,
+                                });
+                            }
+                            continue;
+                        }
+                        let Some((canonical, min, max)) =
+                            crate::engine::resolve_global_param_meta(&self.show, name)
+                        else {
+                            let msg = format!("Unknown global parameter '{}'", name);
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                            continue;
+                        };
+                        let clamped = crate::engine::clamp_opt(value, min, max);
+                        if let Some(dur) = ease {
+                            if !dur.is_zero() {
+                                if canonical == "tempo" {
+                                    let msg = "Tempo cannot be eased; set directly (e.g. //tempo=128)"
+                                        .to_string();
+                                    log::warn!("{}", msg);
+                                    self.emit_warn(msg);
+                                    continue;
+                                }
+                                let key = format!("global.{}", canonical);
+                                let found = {
+                                    let mut ee = self.effect_engine.write().unwrap();
+                                    if let Some(pid) = ee.registry.lookup(&key) {
+                                        let start = ee.current_slot0_val(pid);
+                                        ee.clear_eases_for(pid);
+                                        ee.add_effect_at(
+                                            pid,
+                                            EffectFn::Ease {
+                                                from_val: Some(start),
+                                                to_val: clamped,
+                                                duration: dur,
+                                                easing: self.default_easing,
+                                            },
+                                            MathOp::Replace,
+                                            0.0,
+                                            Origin::Cue("__global__".to_string()),
+                                            current_beat,
+                                            false,
+                                            now,
+                                        );
+                                        ee.recompute_param_fx(pid, bpm);
+                                        if let Some(p) = ee.registry.get_param(pid) {
+                                            p.store(clamped);
+                                        }
+                                        ee.recompute_followers_of(pid, bpm);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if found {
+                                    if let Some(ref stx) = self.sync_tx {
+                                        let _ = stx.send(crate::input::SyncEvent {
+                                            target: crate::input::SyncTarget::GlobalParam {
+                                                name: canonical,
+                                            },
+                                            value: clamped,
+                                            source: crate::input::InputTriggerSource::Cli,
+                                        });
+                                    }
+                                } else {
+                                    let msg =
+                                        format!("Global parameter '{}' is not registered", key);
+                                    log::warn!("{}", msg);
+                                    self.emit_warn(msg);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(ref tx) = self.input_tx {
+                            let _ = tx.send(crate::input::InputCommand::Direct {
+                                target: crate::input::SyncTarget::GlobalParam { name: canonical },
+                                value: clamped,
+                                source: crate::input::InputTriggerSource::Cli,
+                            });
+                        } else {
+                            let msg = "Input bus is not connected".to_string();
+                            log::warn!("{}", msg);
+                            self.emit_warn(msg);
+                        }
+                        continue;
+                    }
                     if let Some(ref tx) = self.input_tx {
                         let _ = tx.send(crate::input::InputCommand::Direct {
                             target,
@@ -1962,6 +2375,7 @@ impl CommandProcessor {
                         self.emit_warn(e);
                     }
                 },
+                SystemCommand::SetQuantize(_) | SystemCommand::Immediate(_) => unreachable!(),
             }
             self.reconcile_lifecycle();
             if pgm_touched {
@@ -1984,20 +2398,6 @@ impl CommandProcessor {
         (pid, param)
     }
 
-    fn ensure_executor_master(&self, exec_id: &str) -> (ParamId, Arc<FloatParam>) {
-        let key = format!("exec.{}.master", exec_id);
-        let mut ee = self.effect_engine.write().unwrap();
-        if let Some(pid) = ee.registry.lookup(&key) {
-            let param = ee.registry.get_param(pid).unwrap().clone();
-            return (pid, param);
-        }
-        let param = Arc::new(FloatParam::new(1.0));
-        let pid = ee
-            .registry
-            .register(key, param.clone(), ParamCategory::Global);
-        (pid, param)
-    }
-
     fn active_origin_masters(&self) -> HashMap<Origin, Vec<ParamId>> {
         let mut map: HashMap<Origin, Vec<ParamId>> = HashMap::new();
         let ee = self.effect_engine.read().unwrap();
@@ -2005,14 +2405,6 @@ impl CommandProcessor {
             let key = format!("cl.{}.master", list_name);
             if let Some(pid) = ee.registry.lookup(&key) {
                 map.entry(active.origin()).or_default().push(pid);
-            }
-        }
-        for exec_id in self.active_executors.keys() {
-            let key = format!("exec.{}.master", exec_id);
-            if let Some(pid) = ee.registry.lookup(&key) {
-                map.entry(Origin::Executor(exec_id.clone()))
-                    .or_default()
-                    .push(pid);
             }
         }
         map
@@ -2057,56 +2449,13 @@ impl CommandProcessor {
         ee.recompute_followers_of(pid, bpm);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn set_executor_master_ease(
-        &self,
-        exec_id: &str,
-        from: Option<f32>,
-        to: f32,
-        duration: &EffectDuration,
-        now: Instant,
-        current_beat: f32,
-        bpm: f32,
-    ) {
-        let (pid, param) = self.ensure_executor_master(exec_id);
-        let mut ee = self.effect_engine.write().unwrap();
-        if duration.is_zero() {
-            ee.clear_eases_for(pid);
-            param.store_without_timestamp(to);
-            ee.recompute_param_fx(pid, bpm);
-        } else {
-            let start = from.unwrap_or_else(|| ee.current_slot0_val(pid));
-            ee.add_effect_at(
-                pid,
-                EffectFn::Ease {
-                    from_val: Some(start),
-                    to_val: to,
-                    duration: duration.clone(),
-                    easing: self.default_easing,
-                },
-                MathOp::Replace,
-                0.0,
-                Origin::Executor(exec_id.to_string()),
-                current_beat,
-                false,
-                now,
-            );
-            ee.recompute_param_fx(pid, bpm);
-            param.store_without_timestamp(to);
-        }
-        ee.recompute_followers_of(pid, bpm);
-    }
-
     fn freeze_all_origin_masters(&self, bpm: f32) {
-        let mut keys: Vec<String> = self
+        let keys: Vec<String> = self
             .playback_manager
             .active_lists
             .keys()
             .map(|name| format!("cl.{}.master", name))
             .collect();
-        for exec_id in self.active_executors.keys() {
-            keys.push(format!("exec.{}.master", exec_id));
-        }
         let mut ee = self.effect_engine.write().unwrap();
         for key in keys {
             if let Some(pid) = ee.registry.lookup(&key) {
@@ -2122,9 +2471,15 @@ impl CommandProcessor {
     }
 
     fn parse_executor_cmd(&self, cmd_str: &str) -> Vec<SystemCommand> {
-        let (saved_effects, default_time_unit) = {
+        let (saved_effects, default_time_unit, fixture_cells, fixtures, universe_count) = {
             let st = self.parser_state.lock().unwrap();
-            (st.saved_effects.clone(), st.default_time_unit)
+            (
+                st.saved_effects.clone(),
+                st.default_time_unit,
+                st.fixture_cells.clone(),
+                st.fixtures.clone(),
+                st.universe_count,
+            )
         };
         let mut local_state = crate::input::parser::ParserState {
             cue_store: Some(self.show.cues.clone()),
@@ -2133,6 +2488,9 @@ impl CommandProcessor {
             effect_store: Some(self.show.effects.clone()),
             saved_effects,
             default_time_unit,
+            fixture_cells,
+            fixtures,
+            universe_count,
             ..Default::default()
         };
         match crate::input::parser::parse_command_line_with_state(cmd_str, &mut local_state) {
@@ -2145,11 +2503,13 @@ impl CommandProcessor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_executor_cmd(
         &mut self,
         exec_id: &str,
         exec_priority: u8,
         cmd_str: &str,
+        exec_timing: &TimingSpec,
         now: Instant,
         current_beat: f32,
         bpm: f32,
@@ -2173,7 +2533,8 @@ impl CommandProcessor {
                         .get(&resolved_id)
                         .cloned();
                     if let Some(cue) = cue_opt {
-                        let effective_cue_timing = cue.timing_spec().overridden(&cli_timing);
+                        let merged_cli = cli_timing.fallback(exec_timing);
+                        let effective_cue_timing = cue.timing_spec().overridden(&merged_cli);
                         let flat = self.flatten_commands(
                             &origin,
                             &cue.parsed_commands,
@@ -2308,7 +2669,10 @@ impl CommandProcessor {
                     timing: cli_timing,
                     ..
                 } => {
-                    let effective_timing = cue.timing_spec().overridden(&cli_timing);
+                    let effective_timing = cue
+                        .timing_spec()
+                        .overridden(&cli_timing)
+                        .fallback(exec_timing);
                     let flat = self.flatten_commands(
                         &origin,
                         &cue.parsed_commands,
@@ -2325,15 +2689,56 @@ impl CommandProcessor {
                     self.apply_workspace_updates(update, now, current_beat, bpm);
                 }
                 SystemCommand::StartCueList { list, timing, .. } => {
+                    let eff_timing = timing.fallback(exec_timing);
                     if let Some(action) = self.playback_manager.start_for_executor(
                         &list,
                         exec_id,
                         now,
                         current_beat,
-                        &timing,
+                        &eff_timing,
                     ) {
                         self.execute_sequence_action(action, now, current_beat, bpm);
                     }
+                }
+                SystemCommand::RemoveCue {
+                    workspace,
+                    cue,
+                    timing,
+                } => {
+                    let eff_timing = timing.fallback(&TimingSpec {
+                        ease_out: exec_timing.ease_out.clone(),
+                        ..Default::default()
+                    });
+                    self.handle(
+                        vec![SystemCommand::RemoveCue {
+                            workspace,
+                            cue,
+                            timing: eff_timing,
+                        }],
+                        now,
+                        current_beat,
+                        bpm,
+                    );
+                }
+                SystemCommand::StopCueList {
+                    list,
+                    playback,
+                    timing,
+                } => {
+                    let eff_timing = timing.fallback(&TimingSpec {
+                        ease_out: exec_timing.ease_out.clone(),
+                        ..Default::default()
+                    });
+                    self.handle(
+                        vec![SystemCommand::StopCueList {
+                            list,
+                            playback,
+                            timing: eff_timing,
+                        }],
+                        now,
+                        current_beat,
+                        bpm,
+                    );
                 }
                 other => {
                     self.handle(vec![other], now, current_beat, bpm);
@@ -2636,12 +3041,17 @@ impl CommandProcessor {
     }
 
     fn executor_priority(&self, exec_id: &str) -> u8 {
+        let key = if crate::store::executor_store::is_system_executor_id(exec_id) {
+            crate::store::executor_store::DBO_EXECUTOR_ID
+        } else {
+            exec_id
+        };
         self.show
             .executors
             .read()
             .unwrap()
             .executors
-            .get(exec_id)
+            .get(key)
             .map(|e| e.priority)
             .unwrap_or(0)
     }
@@ -4250,10 +4660,20 @@ impl CommandProcessor {
                 Some((pid, target_val, false))
             }
             ParamRef::Param(existing_pid) => {
-                let target_val = ee.registry.load(existing_pid);
-                Some((existing_pid, target_val, true))
+                // Only reuse effect-owned sub-effect parameters for cue ease_in/ease_out;
+                // never mutate or zero out shared global.* or pb.* parameters.
+                let is_owned = ee
+                    .registry
+                    .get_entry(existing_pid)
+                    .is_some_and(|e| e.category == ParamCategory::Effect);
+                if is_owned {
+                    let target_val = ee.registry.load(existing_pid);
+                    Some((existing_pid, target_val, true))
+                } else {
+                    None
+                }
             }
-            ParamRef::SubEffect(_) => None,
+            ParamRef::SubEffect(_) | ParamRef::Named(_) => None,
         }
     }
 
@@ -4318,17 +4738,26 @@ impl CommandProcessor {
         let list_masters = self.active_origin_masters();
         let mut ee = self.effect_engine.write().unwrap();
 
+        let mut warnings: Vec<String> = Vec::new();
         let mut owned_params = Vec::new();
         let mut sub_param_ids = Vec::new();
         for sub in &spec.sub_effects {
-            let init_base = match &sub.effect {
+            let mut sub_eff = sub.effect.clone();
+            resolve_effect_param_refs(
+                &mut sub_eff,
+                &sub_param_ids,
+                &self.show,
+                &ee.registry,
+                &mut warnings,
+            );
+            let init_base = match &sub_eff {
                 EffectFn::Ease { to_val, .. } => *to_val,
                 _ => 0.0,
             };
             let (sub_pid, _) = ee.alloc_fx_param("sub", init_base);
             ee.add_effect_at(
                 sub_pid,
-                sub.effect.clone(),
+                sub_eff,
                 sub.op,
                 0.0,
                 origin.clone(),
@@ -4342,7 +4771,13 @@ impl CommandProcessor {
         }
 
         let mut root_effect = spec.effect.clone();
-        resolve_sub_effects(&mut root_effect, &sub_param_ids);
+        resolve_effect_param_refs(
+            &mut root_effect,
+            &sub_param_ids,
+            &self.show,
+            &ee.registry,
+            &mut warnings,
+        );
 
         let envelope_param = if let Some(prop) = spec.effective_ease_param() {
             if let Some((env_pid, target_val, was_existing_sub)) =
@@ -4510,6 +4945,12 @@ impl CommandProcessor {
                 group_eids,
                 target_keys.clone(),
             );
+        }
+
+        drop(ee);
+        for msg in warnings {
+            log::warn!("{}", msg);
+            self.emit_warn(msg);
         }
 
         envelope_param
@@ -5050,7 +5491,7 @@ impl CommandProcessor {
                                 source: pb_pid,
                                 delay: EffectDuration::zero(),
                                 offset: 0.0,
-                                scale: Some(1.0 / 255.0),
+                                scale: Some(1.0 / 100.0),
                             },
                             MathOp::Multiply,
                             0.0,
@@ -5200,7 +5641,31 @@ impl CommandProcessor {
     }
 }
 
-pub fn resolve_sub_effects(effect: &mut EffectFn, sub_param_ids: &[ParamId]) {
+fn resolve_named_param_id(
+    name: &str,
+    show: &Show,
+    registry: &crate::engine::fx::ParamRegistry,
+) -> Option<ParamId> {
+    if let Some(pid) = registry.lookup(name) {
+        return Some(pid);
+    }
+    if name.len() > 7 && name[..7].eq_ignore_ascii_case("global.") {
+        let (canonical, _, _) = crate::engine::resolve_global_param_meta(show, &name[7..])?;
+        return registry.lookup(&format!("global.{}", canonical));
+    }
+    if name.len() > 3 && name[..3].eq_ignore_ascii_case("pb.") {
+        return registry.lookup(&name.to_ascii_lowercase());
+    }
+    None
+}
+
+fn resolve_effect_param_refs(
+    effect: &mut EffectFn,
+    sub_param_ids: &[ParamId],
+    show: &Show,
+    registry: &crate::engine::fx::ParamRegistry,
+    warnings: &mut Vec<String>,
+) {
     match effect {
         EffectFn::Wave {
             height: amp,
@@ -5215,30 +5680,59 @@ pub fn resolve_sub_effects(effect: &mut EffectFn, sub_param_ids: &[ParamId]) {
         | EffectFn::PresetChase {
             mix: amp, periodic, ..
         } => {
-            resolve_param_ref(amp, sub_param_ids);
-            resolve_param_ref(&mut periodic.width, sub_param_ids);
-            resolve_duration_ref(&mut periodic.time, sub_param_ids);
+            resolve_param_ref_full(amp, sub_param_ids, show, registry, warnings);
+            resolve_param_ref_full(&mut periodic.width, sub_param_ids, show, registry, warnings);
+            resolve_duration_ref_full(&mut periodic.time, sub_param_ids, show, registry, warnings);
         }
         EffectFn::Follow { delay, .. } => {
-            resolve_duration_ref(delay, sub_param_ids);
+            resolve_duration_ref_full(delay, sub_param_ids, show, registry, warnings);
         }
         EffectFn::Ease { duration, .. } => {
-            resolve_duration_ref(duration, sub_param_ids);
+            resolve_duration_ref_full(duration, sub_param_ids, show, registry, warnings);
         }
         EffectFn::Static { .. } => {}
     }
 }
 
-fn resolve_param_ref(param: &mut ParamRef, sub_param_ids: &[ParamId]) {
-    if let ParamRef::SubEffect(idx) = param {
-        *param = ParamRef::Param(sub_param_ids[*idx]);
+fn resolve_param_ref_full(
+    param: &mut ParamRef,
+    sub_param_ids: &[ParamId],
+    show: &Show,
+    registry: &crate::engine::fx::ParamRegistry,
+    warnings: &mut Vec<String>,
+) {
+    match param {
+        ParamRef::SubEffect(idx) => {
+            *param = ParamRef::Param(sub_param_ids[*idx]);
+        }
+        ParamRef::Named(name) => {
+            if let Some(pid) = resolve_named_param_id(name, show, registry) {
+                *param = ParamRef::Param(pid);
+            } else {
+                let msg = format!(
+                    "Unknown effect variable '{}' (falling back to 0)",
+                    ParamRef::format_named_cli(name)
+                );
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
+                }
+                *param = ParamRef::Literal(0.0);
+            }
+        }
+        ParamRef::Literal(_) | ParamRef::Param(_) => {}
     }
 }
 
-fn resolve_duration_ref(dur: &mut EffectDuration, sub_param_ids: &[ParamId]) {
+fn resolve_duration_ref_full(
+    dur: &mut EffectDuration,
+    sub_param_ids: &[ParamId],
+    show: &Show,
+    registry: &crate::engine::fx::ParamRegistry,
+    warnings: &mut Vec<String>,
+) {
     match dur {
         EffectDuration::Seconds(p) | EffectDuration::Beats(p) => {
-            resolve_param_ref(p, sub_param_ids);
+            resolve_param_ref_full(p, sub_param_ids, show, registry, warnings);
         }
     }
 }

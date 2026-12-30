@@ -35,6 +35,12 @@ pub fn format_duration(d: &EffectDuration) -> String {
     let (val, unit) = match d {
         EffectDuration::Seconds(ParamRef::Literal(v)) => (*v, "s"),
         EffectDuration::Beats(ParamRef::Literal(v)) => (*v, "b"),
+        EffectDuration::Seconds(ParamRef::Named(n)) => {
+            return format!("{}:s", ParamRef::format_named_cli(n));
+        }
+        EffectDuration::Beats(ParamRef::Named(n)) => {
+            return format!("{}:b", ParamRef::format_named_cli(n));
+        }
         _ => return "0s".to_string(),
     };
     if val.fract().abs() < 1e-5 {
@@ -573,6 +579,8 @@ pub enum SystemCommand {
     SetTransient {
         target: crate::input::SyncTarget,
         value: f32,
+        #[serde(default)]
+        ease: Option<crate::engine::fx::EffectDuration>,
     },
     SetStoreProperty {
         store: crate::store::show::StoreKind,
@@ -580,6 +588,9 @@ pub enum SystemCommand {
         path: Vec<String>,
         value: String,
     },
+    SetQuantize(crate::settings::QuantizeGrid),
+    /// Execute the wrapped command immediately, bypassing global/entity quantization (e.g. PB Flash).
+    Immediate(Box<SystemCommand>),
 }
 
 #[cfg(test)]

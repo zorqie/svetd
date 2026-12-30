@@ -14,6 +14,7 @@ struct TestRig {
     now: Instant,
     beat: f32,
     bpm: f32,
+    gm_priority: u8,
 }
 
 impl TestRig {
@@ -121,12 +122,29 @@ impl TestRig {
             raw_channels.push(rc);
         }
 
-        // Register PB1 for playback fader tests
-        let pb1_param = Arc::new(FloatParam::new(255.0));
+        // Register PB1 for playback fader tests (normalized 0..100%)
+        let pb1_param = Arc::new(FloatParam::new(100.0));
         let pb1_pid = ee
             .registry
             .register("pb.1".to_string(), pb1_param.clone(), ParamCategory::Input);
         ptr_to_param_id.insert(Arc::as_ptr(&pb1_param) as usize, pb1_pid);
+
+        // Register built-in global parameters (matching Engine::new)
+        let tempo_param = Arc::new(FloatParam::new_with_time(120.0, 0));
+        let tempo_pid = ee.registry.register(
+            "global.tempo".to_string(),
+            tempo_param.clone(),
+            ParamCategory::Global,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(&tempo_param) as usize, tempo_pid);
+
+        let master_param = Arc::new(FloatParam::new_with_time(1.0, 0));
+        let master_pid = ee.registry.register(
+            "global.master".to_string(),
+            master_param.clone(),
+            ParamCategory::Global,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(&master_param) as usize, master_pid);
 
         let fixtures = Arc::new(fixtures);
         let raw_channels = Arc::new(raw_channels);
@@ -224,6 +242,7 @@ impl TestRig {
             now: t0,
             beat: 0.0,
             bpm: 120.0,
+            gm_priority: 200,
         }
     }
 
@@ -301,7 +320,30 @@ impl TestRig {
     fn dmx(&self, addr_1_based: usize) -> u8 {
         let u_count = (self.proc.raw_channels.len() / 512).max(1);
         let mut out = vec![[0u8; 512]; u_count];
-        crate::engine::render_frame(&self.proc.fixtures, &self.proc.raw_channels, &mut out);
+        let gm_scale = self
+            .proc
+            .effect_engine
+            .read()
+            .unwrap()
+            .registry
+            .lookup("global.master")
+            .map(|pid| {
+                self.proc
+                    .effect_engine
+                    .read()
+                    .unwrap()
+                    .registry
+                    .load_computed(pid)
+                    .clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0);
+        crate::engine::render_frame(
+            &self.proc.fixtures,
+            &self.proc.raw_channels,
+            gm_scale,
+            self.gm_priority,
+            &mut out,
+        );
         let idx = addr_1_based - 1;
         out[idx / 512][idx % 512]
     }
@@ -577,6 +619,7 @@ fn test_s1_to_s8_cue_lists() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
@@ -681,6 +724,7 @@ fn test_s4_s6_s9_beat_hold_loop_and_playback_fader_master() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
@@ -700,7 +744,7 @@ fn test_s4_s6_s9_beat_hold_loop_and_playback_fader_master() {
         },
     );
 
-    // S9: Set PB1 fader to 50% (127.5) and start `s_auto` under Origin::Playback("1")
+    // S9: Set PB1 fader to 50% (50.0) and start `s_auto` under Origin::Playback("1")
     let pb1_pid = rig.proc.effect_engine.read().unwrap().registry.lookup("pb.1").unwrap();
     rig.proc
         .effect_engine
@@ -709,7 +753,7 @@ fn test_s4_s6_s9_beat_hold_loop_and_playback_fader_master() {
         .registry
         .get_param(pb1_pid)
         .unwrap()
-        .store(127.5);
+        .store(50.0);
 
     rig.proc.handle(
         vec![SystemCommand::StartCueList {
@@ -956,6 +1000,7 @@ fn test_a3_playback_stop_and_clear_live_keep_fader_master_during_release() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![CueListStepConfig::Simple("233".to_string())],
             },
         );
@@ -964,7 +1009,7 @@ fn test_a3_playback_stop_and_clear_live_keep_fader_master_during_release() {
     // 1. PB1 at 50%, stop with out=2s -> monotonic 100 -> 0, never > 100; afterward f1@200 is unscaled (200)
     let mut rig = TestRig::new();
     setup_list(&mut rig);
-    set_pb1(&rig, 127.5);
+    set_pb1(&rig, 50.0);
     rig.exec("f1@white");
     rig.proc.handle(
         vec![SystemCommand::StartCueList {
@@ -1047,7 +1092,7 @@ fn test_a3_playback_stop_and_clear_live_keep_fader_master_during_release() {
     // 3. PB1 at 50%, `clear live` -> eases 100 -> 0 with no flash above 100
     let mut rig_cl = TestRig::new();
     setup_list(&mut rig_cl);
-    set_pb1(&rig_cl, 127.5);
+    set_pb1(&rig_cl, 50.0);
     rig_cl.exec("f1@white");
     rig_cl.proc.handle(
         vec![SystemCommand::StartCueList {
@@ -1094,6 +1139,7 @@ fn test_a4_cue_list_step_effects_released_or_tracked() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![
                     CueListStepConfig::Simple("1".into()),
                     CueListStepConfig::Detailed(CueListStep {
@@ -1174,6 +1220,7 @@ fn test_a6_step_vs_cue_r2_layering() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: Some(EffectDuration::seconds(5.0)),
                 length: None,
@@ -1224,6 +1271,7 @@ fn test_a6_step_vs_cue_r2_layering() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: None,
                 length: None,
@@ -1261,6 +1309,7 @@ fn test_a6_step_vs_cue_r2_layering() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: None,
                 length: None,
@@ -1294,6 +1343,7 @@ fn test_a6_step_vs_cue_r2_layering() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: Some(EffectDuration::seconds(1.0)),
                 length: None,
@@ -1322,7 +1372,7 @@ fn test_a7_ease_start_value_respects_modulators() {
         .registry
         .get_param(pid)
         .unwrap()
-        .store(127.5);
+        .store(50.0);
 
     let mut q1 = Cue::new("1", vec![]);
     q1.commands = vec!["f1@200".into()];
@@ -1341,6 +1391,7 @@ fn test_a7_ease_start_value_respects_modulators() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Simple("1".into()),
                 CueListStepConfig::Detailed(CueListStep {
@@ -1538,6 +1589,7 @@ fn test_a13_step_timers_no_drift_and_beat_only() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
@@ -1585,6 +1637,7 @@ fn test_a13_step_timers_no_drift_and_beat_only() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
@@ -1747,6 +1800,7 @@ fn test_n5_multiple_scheduled_and_cancel_rules() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -1971,7 +2025,7 @@ fn test_k1_to_k5_confirmed_behaviours() {
     pb.set_level(80.0);
     assert!((pb.level() - 80.0).abs() < 1e-3);
     pb.handle_flash(true);
-    assert!((pb.level() - 255.0).abs() < 1e-3);
+    assert!((pb.level() - 100.0).abs() < 1e-3);
     pb.handle_flash(false);
     assert!((pb.level() - 80.0).abs() < 1e-3);
 
@@ -1994,6 +2048,7 @@ fn test_k1_to_k5_confirmed_behaviours() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: None,
@@ -2162,6 +2217,7 @@ fn test_b006_go_list_delay_and_length() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![
                     CueListStepConfig::Detailed(CueListStep {
                         ease_in: Some(EffectDuration::beats(1.0)),
@@ -2608,7 +2664,7 @@ fn test_b025_effect_priority_suppression_and_resume() {
         .registry
         .get_param(pid_pb1)
         .unwrap()
-        .store(127.5);
+        .store(50.0);
     let mut q_pb = Cue::new("224", vec![]);
     q_pb.commands = vec!["f1@white".into(), "f1@200".into()];
     rig7.add_cue("224", q_pb);
@@ -2622,6 +2678,7 @@ fn test_b025_effect_priority_suppression_and_resume() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Simple("224".into())],
         },
     );
@@ -2906,6 +2963,7 @@ fn test_lifecycle_cue_list_release_and_tracking() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: Some(EffectDuration::seconds(0.2)),
@@ -3066,6 +3124,7 @@ fn test_lifecycle_cue_list_release_and_tracking() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Simple("202".into()),
                 CueListStepConfig::Simple("206".into()),
@@ -3139,6 +3198,7 @@ fn test_lifecycle_playback_triggered_cue_list() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: None,
                 length: None,
@@ -3426,6 +3486,7 @@ fn test_p2_3_htp_priority_hierarchy() {
                 ease_in: None,
                 ease_out: None,
                 override_times: false,
+                quantize: None,
                 cues: vec![CueListStepConfig::Simple("217".into())],
             },
         );
@@ -3453,7 +3514,7 @@ fn test_p2_3_htp_priority_hierarchy() {
             .registry
             .get_param(pb1_pid)
             .unwrap()
-            .store(255.0);
+            .store(100.0);
 
         rig
     };
@@ -3588,6 +3649,7 @@ fn test_p2_4_timing_hierarchy_list_master_and_pause() {
             ease_in: None,
             ease_out: None,
             override_times: true,
+            quantize: None,
             cues: vec![
                 // None inherits CueList.override_times (true) -> overrides cue's 4s with 1s!
                 CueListStepConfig::Detailed(CueListStep {
@@ -3636,6 +3698,7 @@ fn test_p2_4_timing_hierarchy_list_master_and_pause() {
             ease_in: Some(EffectDuration::seconds(2.0)),
             ease_out: Some(EffectDuration::seconds(2.0)),
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Simple("249".into())],
         },
     );
@@ -3648,7 +3711,7 @@ fn test_p2_4_timing_hierarchy_list_master_and_pause() {
         .registry
         .get_param(pb1_pid)
         .unwrap()
-        .store(127.5); // 50%
+        .store(50.0); // 50%
 
     rig_m.proc.handle(
         vec![SystemCommand::StartCueList {
@@ -3702,6 +3765,7 @@ fn test_p2_4_timing_hierarchy_list_master_and_pause() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Detailed(CueListStep {
                     ease_in: None,
@@ -3960,6 +4024,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
             ease_in: Some(EffectDuration::seconds(2.0)),
             ease_out: Some(EffectDuration::seconds(2.0)),
             priority: 50,
+            quantize: None,
         },
     );
 
@@ -4006,6 +4071,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
             ease_in: None,
             ease_out: None,
             priority: 50,
+            quantize: None,
         },
     );
     trigger(&mut rig, "305", true);
@@ -4044,6 +4110,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
                 ease_in: Some(EffectDuration::seconds(1.0)),
                 ease_out: Some(EffectDuration::seconds(1.0)),
                 priority: 50,
+                quantize: None,
             },
         );
         st.executors.insert(
@@ -4056,6 +4123,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
                 ease_in: None,
                 ease_out: None,
                 priority: 30,
+                quantize: None,
             },
         );
         st.executors.insert(
@@ -4068,6 +4136,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
                 ease_in: None,
                 ease_out: None,
                 priority: 85,
+                quantize: None,
             },
         );
     }
@@ -4080,8 +4149,10 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
     rig_q.exec("stop q1");
     assert_eq!(rig_q.dmx(1), 255, "stop q1 must NOT release Origin::Executor(x1)");
     trigger(&mut rig_q, "1", false);
-    rig_q.step_to(1.55); // midpoint of 1s ease_out -> ~127
-    assert!((rig_q.dmx(1) as i32 - 127).abs() <= 6);
+    rig_q.step_to(1.55); // midpoint of 1s ease_out -> virtual-dimmer fixture eases Dimmer & Red (~127.5 each => DMX ~64)
+    assert!((rig_q.f1_param("Dimmer") - 127.5).abs() <= 6.0);
+    assert!((rig_q.f1_param("Red") - 127.5).abs() <= 6.0);
+    assert!((rig_q.dmx(1) as i32 - 64).abs() <= 6);
     rig_q.step_to(2.10);
     assert_eq!(rig_q.dmx(1), 0);
 
@@ -4118,6 +4189,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Detailed(CueListStep {
                 ease_in: None,
                 length: Some(EffectDuration::seconds(10.0)),
@@ -4137,6 +4209,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
             ease_in: Some(EffectDuration::seconds(1.0)),
             ease_out: Some(EffectDuration::seconds(1.0)),
             priority: 80,
+            quantize: None,
         },
     );
     rig_s.exec("go q207");
@@ -4168,6 +4241,7 @@ fn test_p2_6_executors_button_toggle_master_and_priority() {
             ease_in: None,
             ease_out: None,
             priority: 50,
+            quantize: None,
         },
     );
     rig_off.exec("go q235");
@@ -4693,7 +4767,7 @@ fn test_b035_matrix_fixture_processor_registration_and_isolation() {
     };
     let render = |proc: &CommandProcessor| {
         let mut out = [[0u8; 512]; 1];
-        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, 1.0, 200, &mut out);
         out[0]
     };
 
@@ -4877,7 +4951,7 @@ fn test_b036_cell_targeting_normalization_sub_and_rgb_chase() {
     };
     let render = |proc: &CommandProcessor| {
         let mut out = [[0u8; 512]; 1];
-        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, 1.0, 200, &mut out);
         out[0]
     };
 
@@ -5103,7 +5177,7 @@ fn test_b037_e2e_stage_wash_and_3in1_pixel_bar() {
 
     let render = |proc: &CommandProcessor| {
         let mut out = [[0u8; 512]; 1];
-        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, &mut out);
+        crate::engine::render_frame(&proc.fixtures, &proc.raw_channels, 1.0, 200, &mut out);
         out[0]
     };
 
@@ -5213,6 +5287,7 @@ fn test_b041_single_path_reboot_guard_and_rehydrate() {
             address: 1,
             profile: "generic_rgb".into(),
             mode: 0,
+            ignore_grand_master: false,
         },
     );
 
@@ -5247,6 +5322,7 @@ fn test_b041_single_path_reboot_guard_and_rehydrate() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Simple("1".into())],
         },
     );
@@ -5323,6 +5399,7 @@ fn test_b041_single_path_reboot_guard_and_rehydrate() {
             address: 20,
             profile: "generic_rgb".into(),
             mode: 0,
+            ignore_grand_master: false,
         },
     );
     rig.proc.show.export_to_zip(&tmp_zip).unwrap();
@@ -5364,6 +5441,7 @@ fn test_b042_e2e_cli_load_and_parallel_isolation() {
             address: 20,
             profile: "generic_rgb".into(),
             mode: 0,
+            ignore_grand_master: false,
         },
     );
     let mut q_zip = Cue::new("ZipCue", vec![]);
@@ -5386,6 +5464,7 @@ fn test_b042_e2e_cli_load_and_parallel_isolation() {
                 address: 1,
                 profile: "generic_rgb".into(),
                 mode: 0,
+                ignore_grand_master: false,
             },
         );
         patch.fixtures.insert(
@@ -5396,6 +5475,7 @@ fn test_b042_e2e_cli_load_and_parallel_isolation() {
                 address: 4,
                 profile: "generic_rgb".into(),
                 mode: 0,
+                ignore_grand_master: false,
             },
         );
     }
@@ -5696,6 +5776,7 @@ fn test_b043_cuelist_master_scales_included_child_cue_and_releases_on_advance() 
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 crate::store::cue_list_store::CueListStepConfig::Simple("3".into()),
                 crate::store::cue_list_store::CueListStepConfig::Simple("4".into()),
@@ -6598,6 +6679,7 @@ fn test_b072_store_mutations_and_transient_forwarding() {
         playbacks: dir.join("playbacks.json").to_string_lossy().into_owned(),
         executors: dir.join("executors.json").to_string_lossy().into_owned(),
         bindings: dir.join("bindings.json").to_string_lossy().into_owned(),
+        globals: dir.join("globals.json").to_string_lossy().into_owned(),
     };
 
     let mut rig = TestRig::new();
@@ -6621,6 +6703,7 @@ fn test_b072_store_mutations_and_transient_forwarding() {
                     address: addr,
                     profile: "generic_rgb".into(),
                     mode: 0,
+                    ignore_grand_master: false,
                 },
             );
         }
@@ -6640,6 +6723,7 @@ fn test_b072_store_mutations_and_transient_forwarding() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![CueListStepConfig::Simple("1".into())],
         },
     );
@@ -6674,6 +6758,7 @@ fn test_b072_store_mutations_and_transient_forwarding() {
             ease_in: None,
             ease_out: None,
             priority: 50,
+            quantize: None,
         },
     );
     rig.proc.show.effects.write().unwrap().effects.insert(
@@ -6717,10 +6802,10 @@ fn test_b072_store_mutations_and_transient_forwarding() {
     assert_eq!(rig.proc.show.cues.read().unwrap().cues["1"].priority, 50);
 
     // Transient forwarding works even while Live is active
-    rig.exec("/pb/1/level=50%");
-    rig.exec("/pb/1/flash=1");
-    rig.exec("/x/1=true");
-    rig.exec("/global/tempo=128");
+    rig.exec("//pb/1/level=50%");
+    rig.exec("//pb/1/flash=1");
+    rig.exec("//x/1=true");
+    rig.exec("//tempo=128");
     assert_eq!(
         in_rx.try_recv().unwrap(),
         InputCommand::Direct {
@@ -6988,6 +7073,136 @@ fn test_b072_store_mutations_and_transient_forwarding() {
 }
 
 #[test]
+fn test_b094_globals_store_mutation_unknown_rejection_and_timed_ease() {
+    use crate::input::{InputCommand, InputTriggerSource, SyncTarget};
+
+    let mut rig = TestRig::new();
+    let (ev_tx, _rx) = tokio::sync::broadcast::channel::<EngineEvent>(64);
+    let mut ev_rx = ev_tx.subscribe();
+    let snap = Arc::new(RwLock::new(EngineSnapshot::default()));
+    rig.proc.attach_event_bus(ev_tx, snap);
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<InputCommand>();
+    rig.proc.attach_input_tx(in_tx);
+    let (sync_tx, _sync_rx) = tokio::sync::broadcast::channel(32);
+    let mut sync_rx = sync_tx.subscribe();
+    rig.proc.attach_sync_tx(sync_tx);
+
+    let drain_warns = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| -> Vec<String> {
+        let mut warns = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Warn(m) = ev {
+                warns.push(m);
+            }
+        }
+        warns
+    };
+
+    // 1. Seed patch so rehydrate keeps fixtures, then create & bound user global via /globals/
+    rig.proc.show.patch.write().unwrap().fixtures.insert(
+        "1".into(),
+        crate::engine::patch::PatchEntry {
+            name: "Wash1".into(),
+            universe: 1,
+            address: 1,
+            profile: "generic_rgb.json".into(),
+            mode: 0,
+            ignore_grand_master: false,
+        },
+    );
+    rig.exec("/globals/fx_size=80");
+    rig.exec("/globals/fx_size/min=0");
+    rig.exec("/globals/fx_size/max=100");
+    assert!(drain_warns(&mut ev_rx).is_empty());
+
+    let fx_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.fx_size")
+        .expect("global.fx_size must be registered after rehydrate");
+    let master_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.master")
+        .expect("global.master must be registered");
+    assert!((rig.proc.effect_engine.read().unwrap().registry.load_computed(fx_pid) - 80.0).abs() < 1e-3);
+
+    // 2. Unknown global typo rejected (no auto-create)
+    rig.exec("//tmepo=128");
+    assert_eq!(drain_warns(&mut ev_rx).len(), 1);
+    assert!(in_rx.try_recv().is_err());
+    assert!(rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.tmepo")
+        .is_none());
+
+    // 3. Reserved global name rejected in persisted /globals/
+    rig.exec("/globals/tempo=100");
+    assert_eq!(drain_warns(&mut ev_rx).len(), 1);
+
+    // 4. Timed ease on user global and built-in master
+    rig.exec("//fx_size=20/2s");
+    rig.exec("//master=0%/2s");
+    assert!(drain_warns(&mut ev_rx).is_empty());
+
+    // Sync events emitted with target values
+    let ev1 = sync_rx.try_recv().unwrap();
+    let ev2 = sync_rx.try_recv().unwrap();
+    assert_eq!(ev1.target, SyncTarget::GlobalParam { name: "fx_size".into() });
+    assert!((ev1.value - 20.0).abs() < 1e-3);
+    assert_eq!(ev2.target, SyncTarget::GlobalParam { name: "master".into() });
+    assert!((ev2.value - 0.0).abs() < 1e-3);
+
+    rig.step_to(1.0);
+    {
+        let ee = rig.proc.effect_engine.read().unwrap();
+        assert!(
+            (ee.registry.load_computed(fx_pid) - 50.0).abs() < 2.0,
+            "fx_size midpoint got {}",
+            ee.registry.load_computed(fx_pid)
+        );
+        assert!(
+            (ee.registry.load_computed(master_pid) - 0.5).abs() < 0.05,
+            "master midpoint got {}",
+            ee.registry.load_computed(master_pid)
+        );
+    }
+
+    rig.step_to(2.05);
+    {
+        let ee = rig.proc.effect_engine.read().unwrap();
+        assert!((ee.registry.load_computed(fx_pid) - 20.0).abs() < 1e-2);
+        assert!((ee.registry.load_computed(master_pid) - 0.0).abs() < 1e-3);
+    }
+
+    // 5. Instant global write clamps & forwards to input_tx (which clears ease in apply_param)
+    rig.exec("//fx_size=250");
+    assert_eq!(
+        in_rx.try_recv().unwrap(),
+        InputCommand::Direct {
+            target: SyncTarget::GlobalParam {
+                name: "fx_size".into(),
+            },
+            value: 100.0,
+            source: InputTriggerSource::Cli,
+        }
+    );
+
+    // 6. Easing tempo is rejected with warning
+    rig.exec("//tempo=140/2s");
+    assert_eq!(drain_warns(&mut ev_rx).len(), 1);
+}
+
+#[test]
 fn test_pb_go_advances_same_as_cli_go() {
     use crate::store::cue_list_store::{CueList, CueListStepConfig};
 
@@ -7013,6 +7228,7 @@ fn test_pb_go_advances_same_as_cli_go() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![
                 CueListStepConfig::Simple("1".into()),
                 CueListStepConfig::Simple("2".into()),
@@ -7027,7 +7243,7 @@ fn test_pb_go_advances_same_as_cli_go() {
         .unwrap()
         .get("5")
         .unwrap()
-        .set_level(255.0);
+        .set_level(100.0);
 
     let pb_go = |rig: &mut TestRig| {
         rig.proc.handle(
@@ -8319,4 +8535,1136 @@ fn test_b092_osc_status_and_reload_commands() {
 
     mgr.lock().unwrap().stop();
     let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+#[test]
+fn test_programmer_dedup_preset_chase_and_layering_effects() {
+    let setup = || {
+        let rig = TestRig::new();
+        {
+            let mut presets = rig.proc.show.presets.write().unwrap();
+            presets.insert(
+                "Red",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".into(), 100.0),
+                        ("Green".into(), 0.0),
+                        ("Blue".into(), 0.0),
+                    ]),
+                ),
+            );
+            presets.insert(
+                "Green",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".into(), 0.0),
+                        ("Green".into(), 100.0),
+                        ("Blue".into(), 0.0),
+                    ]),
+                ),
+            );
+            presets.insert(
+                "Blue",
+                Preset::typed(
+                    PresetKind::Color,
+                    HashMap::from([
+                        ("Red".into(), 0.0),
+                        ("Green".into(), 0.0),
+                        ("Blue".into(), 100.0),
+                    ]),
+                ),
+            );
+            presets.insert(
+                "GoboOne",
+                Preset::typed(PresetKind::Beam, HashMap::from([("Gobo".into(), 20.0)])),
+            );
+            presets.insert(
+                "GoboTwo",
+                Preset::typed(PresetKind::Beam, HashMap::from([("Gobo".into(), 80.0)])),
+            );
+        }
+        {
+            let mut groups = rig.proc.show.groups.write().unwrap();
+            groups.groups.insert(
+                "1".into(),
+                Group {
+                    name: "G1".into(),
+                    fixtures: vec!["1".into()],
+                },
+            );
+            groups.groups.insert(
+                "2".into(),
+                Group {
+                    name: "G2".into(),
+                    fixtures: vec!["2".into()],
+                },
+            );
+        }
+        rig
+    };
+
+    // 1. g1..2@fx(chase,red,blue) then g1..2@full keeps both; save + clear + go reproduces chase at full
+    let mut rig1 = setup();
+    rig1.exec("g1..2@fx(chase,red,blue)");
+    rig1.exec("g1..2@full");
+    assert_eq!(rig1.proc.programmer.commands.len(), 2, "raw={:?}", rig1.proc.programmer.raw_commands);
+    assert!(rig1.proc.programmer.raw_commands[0].contains("chase"));
+    assert_eq!(rig1.proc.programmer.raw_commands[1], "g1,g2@255");
+
+    rig1.exec("save q50=ChaseFull");
+    rig1.exec("clear all");
+    rig1.exec("go q50");
+    rig1.step_to(0.0);
+    assert!((rig1.f1_param("Dimmer") - 255.0).abs() < 1.0);
+    assert!((rig1.f1_param("Red") - 255.0).abs() < 1.0);
+    assert!(rig1.f1_param("Blue").abs() < 1.0);
+
+    // 2. Reverse order: g1..2@full then g1..2@fx(chase,red,blue) keeps both
+    let mut rig2 = setup();
+    rig2.exec("g1..2@full");
+    rig2.exec("g1..2@fx(chase,red,blue)");
+    assert_eq!(rig2.proc.programmer.commands.len(), 2, "raw={:?}", rig2.proc.programmer.raw_commands);
+    assert_eq!(rig2.proc.programmer.raw_commands[0], "g1,g2@255");
+    assert!(rig2.proc.programmer.raw_commands[1].contains("chase"));
+
+    // 3. Updating dimmer replaces @full only; entering @green replaces RGB chase only
+    rig2.exec("g1..2@50");
+    assert_eq!(rig2.proc.programmer.commands.len(), 2, "raw={:?}", rig2.proc.programmer.raw_commands);
+    assert!(rig2.proc.programmer.raw_commands[0].contains("chase"));
+    assert_eq!(rig2.proc.programmer.raw_commands[1], "g1,g2@50");
+    rig2.exec("g1..2@green");
+    assert_eq!(rig2.proc.programmer.commands.len(), 2, "raw={:?}", rig2.proc.programmer.raw_commands);
+    assert_eq!(rig2.proc.programmer.raw_commands[0], "g1,g2@50");
+    assert_eq!(rig2.proc.programmer.raw_commands[1], "g1,g2@green");
+
+    // 4. Disjoint chases both stay; `sub g1..2.dimmer` removes only @full
+    let mut rig4 = setup();
+    rig4.exec("g1..2@fx(chase,red,blue)");
+    rig4.exec("g1..2@fx(chase,GoboOne,GoboTwo)");
+    rig4.exec("g1..2@full");
+    assert_eq!(rig4.proc.programmer.commands.len(), 3, "raw={:?}", rig4.proc.programmer.raw_commands);
+    rig4.exec("sub g1..2.dimmer");
+    assert_eq!(rig4.proc.programmer.commands.len(), 2, "raw={:?}", rig4.proc.programmer.raw_commands);
+    assert!(rig4.proc.programmer.raw_commands.iter().all(|c| c.contains("chase")));
+
+    // 5. Layering wave (op=add) preserves static base; second wave replaces wave; static evicts both;
+    //    op=abs wave still replaces static base
+    let mut rig5 = setup();
+    rig5.exec("f1@50");
+    rig5.exec("f1@fx(sine,h=50%,t=2s)");
+    assert_eq!(rig5.proc.programmer.commands.len(), 2, "raw={:?}", rig5.proc.programmer.raw_commands);
+    assert_eq!(rig5.proc.programmer.raw_commands[0], "f1@50");
+    assert!(rig5.proc.programmer.raw_commands[1].contains("sine"));
+    rig5.exec("f1@fx(bell,h=30%,t=2s)");
+    assert_eq!(rig5.proc.programmer.commands.len(), 2, "raw={:?}", rig5.proc.programmer.raw_commands);
+    assert_eq!(rig5.proc.programmer.raw_commands[0], "f1@50");
+    assert!(rig5.proc.programmer.raw_commands[1].contains("bell"));
+    rig5.exec("f1@80");
+    assert_eq!(rig5.proc.programmer.raw_commands, vec!["f1@80"]);
+
+    rig5.exec("clear");
+    rig5.exec("f1@50");
+    rig5.exec("f1@fx(sine,h=50%,t=2s,op=abs)");
+    assert_eq!(rig5.proc.programmer.commands.len(), 1, "raw={:?}", rig5.proc.programmer.raw_commands);
+    assert!(rig5.proc.programmer.raw_commands[0].contains("sine"));
+
+    // 6. Raw channel layering: default op=add keeps base level; op=abs replaces it
+    let mut rig6 = setup();
+    rig6.exec("1..4@128");
+    rig6.exec("1..4@fx(sine,h=50%,t=2s)");
+    assert_eq!(rig6.proc.programmer.commands.len(), 2, "raw={:?}", rig6.proc.programmer.raw_commands);
+    assert_eq!(rig6.proc.programmer.raw_commands[0], "1..4@128");
+    assert!(rig6.proc.programmer.raw_commands[1].contains("sine"));
+    rig6.exec("clear");
+    rig6.exec("1..4@128");
+    rig6.exec("1..4@fx(sine,h=50%,t=2s,op=abs)");
+    assert_eq!(rig6.proc.programmer.commands.len(), 1, "raw={:?}", rig6.proc.programmer.raw_commands);
+    assert!(rig6.proc.programmer.raw_commands[0].contains("sine"));
+
+    // 7. PresetChase with mix=50% preserves base preset; default mix=100% replaces it
+    let mut rig7 = setup();
+    rig7.exec("f1@green");
+    rig7.exec("f1@fx(chase,red,blue,mix=50%)");
+    assert_eq!(rig7.proc.programmer.commands.len(), 2, "raw={:?}", rig7.proc.programmer.raw_commands);
+    assert_eq!(rig7.proc.programmer.raw_commands[0], "f1@green");
+    assert!(rig7.proc.programmer.raw_commands[1].contains("mix=50%"));
+    rig7.exec("clear");
+    rig7.exec("f1@green");
+    rig7.exec("f1@fx(chase,red,blue)");
+    assert_eq!(rig7.proc.programmer.commands.len(), 1, "raw={:?}", rig7.proc.programmer.raw_commands);
+    assert!(rig7.proc.programmer.raw_commands[0].contains("chase"));
+}
+
+#[test]
+fn test_b095_fx_named_vars_playbacks_and_reload() {
+    let mut rig = TestRig::new();
+    let (ev_tx, _rx) = tokio::sync::broadcast::channel::<EngineEvent>(64);
+    let mut ev_rx = ev_tx.subscribe();
+    let snap = Arc::new(RwLock::new(EngineSnapshot::default()));
+    rig.proc.attach_event_bus(ev_tx, snap);
+
+    let drain_warns = |rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>| -> Vec<String> {
+        let mut warns = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Warn(m) = ev {
+                warns.push(m);
+            }
+        }
+        warns
+    };
+
+    // Seed patch + globals + custom pb.3 (min=0.5, max=4.0) and rehydrate
+    rig.proc.show.patch.write().unwrap().fixtures.insert(
+        "1".into(),
+        crate::engine::patch::PatchEntry {
+            name: "Wash1".into(),
+            universe: 1,
+            address: 1,
+            profile: "generic_rgb".into(),
+            mode: 0,
+            ignore_grand_master: false,
+        },
+    );
+    {
+        let mut gs = rig.proc.show.globals.write().unwrap();
+        gs.globals.insert(
+            "fx_size".into(),
+            crate::store::global_store::GlobalParamConfig {
+                default: 100.0,
+                min: Some(0.0),
+                max: Some(200.0),
+            },
+        );
+        gs.globals.insert(
+            "fx_width".into(),
+            crate::store::global_store::GlobalParamConfig {
+                default: 100.0,
+                min: Some(1.0),
+                max: Some(200.0),
+            },
+        );
+        gs.globals.insert(
+            "fx_time".into(),
+            crate::store::global_store::GlobalParamConfig {
+                default: 2.0,
+                min: Some(0.0),
+                max: Some(10.0),
+            },
+        );
+    }
+    rig.proc.show.playbacks.write().unwrap().playbacks.insert(
+        "3".into(),
+        crate::store::playback_store::PlaybackConfig {
+            name: "PB3".into(),
+            cue_list: None,
+            priority: 50,
+            min: 0.5,
+            max: 4.0,
+            at_min: None,
+            above_min: None,
+            at_max: None,
+            below_max: None,
+        },
+    );
+    rig.proc.rehydrate_runtime();
+
+    let fx_size_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.fx_size")
+        .unwrap();
+    let fx_time_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.fx_time")
+        .unwrap();
+
+    // 1. Uncapped >100% height via $fx_size, live update, timed //fx_size=100/2s, and $fx_time change + 0 guard
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(fx_size_pid)
+        .unwrap()
+        .store(150.0);
+    rig.exec("f1@100");
+    rig.exec("f1@fx(sine, h=$fx_size, w=$fx_width, t=$fx_time:s, op=abs)");
+    assert!(drain_warns(&mut ev_rx).is_empty());
+
+    // t=0.5s of 2.0s sine => sin(pi/2) = 1.0 => (150/100)*255 = 382.5
+    rig.step_to(0.5);
+    let peak_150 = rig.f1_param("Dimmer");
+    assert!(
+        peak_150 > 370.0 && peak_150 < 395.0,
+        "Expected uncapped ~382.5, got {}",
+        peak_150
+    );
+
+    // Lower fx_size to 50.0; wave updates live on next tick (sin(pi) ≈ 0, so advance to next peak at 2.5s)
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(fx_size_pid)
+        .unwrap()
+        .store(50.0);
+    rig.step_to(2.5);
+    let peak_50 = rig.f1_param("Dimmer");
+    assert!(
+        peak_50 > 115.0 && peak_50 < 140.0,
+        "Expected ~127.5, got {}",
+        peak_50
+    );
+
+    // Timed //fx_size=100/2s smoothly ramps global.fx_size from 50 -> 100
+    rig.exec("//fx_size=100/2s");
+    rig.step_to(3.5);
+    {
+        let ee = rig.proc.effect_engine.read().unwrap();
+        let mid = ee.registry.load_computed(fx_size_pid);
+        assert!(
+            (mid - 75.0).abs() < 3.0,
+            "Expected fx_size ~75.0 mid-ease, got {}",
+            mid
+        );
+    }
+    rig.step_to(4.6);
+    {
+        let ee = rig.proc.effect_engine.read().unwrap();
+        let end = ee.registry.load_computed(fx_size_pid);
+        assert!((end - 100.0).abs() < 1.0, "Expected fx_size ~100.0, got {}", end);
+    }
+
+    // Live fx_time change (2.0 -> 4.0) keeps phase continuous, and 0.0 causes no NaN/panic
+    let before_val = rig.f1_param("Dimmer");
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(fx_time_pid)
+        .unwrap()
+        .store(4.0);
+    rig.step_to(4.62);
+    let after_val = rig.f1_param("Dimmer");
+    assert!(
+        after_val.is_finite() && (after_val - before_val).abs() < 25.0,
+        "Phase jumped on fx_time change: {} -> {}",
+        before_val,
+        after_val
+    );
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(fx_time_pid)
+        .unwrap()
+        .store(0.0);
+    rig.step_to(4.7);
+    assert!(rig.f1_param("Dimmer").is_finite());
+
+    // 2. Live FxControl (h=25%, h=2x) must NOT mutate global.fx_size
+    rig.exec("f1@fx(h=25%)");
+    rig.exec("f1@fx(h=2x)");
+    assert!(
+        (rig.proc
+            .effect_engine
+            .read()
+            .unwrap()
+            .registry
+            .load_computed(fx_size_pid)
+            - 100.0)
+            .abs()
+            < 1e-2,
+        "FxControl must not overwrite shared global.fx_size"
+    );
+
+    // 3. Normalized pb.1 (0..100) and pb.3.value (min=0.5, max=4.0)
+    let pb1 = rig.proc.playbacks.read().unwrap().get("1").unwrap().clone();
+    pb1.set_level(50.0);
+    assert!((pb1.level() - 50.0).abs() < 1e-3);
+    pb1.handle_flash(true);
+    assert!((pb1.level() - 100.0).abs() < 1e-3);
+    pb1.handle_flash(false);
+    assert!((pb1.level() - 50.0).abs() < 1e-3);
+
+    let pb3 = rig.proc.playbacks.read().unwrap().get("3").unwrap().clone();
+    assert!((pb3.value() - 0.5).abs() < 1e-3, "pb.3.value should init at min");
+    pb3.set_level(50.0);
+    assert!((pb3.value() - 2.25).abs() < 1e-3);
+
+    rig.exec("clear all");
+    rig.exec("f1@fx(sine, h=pb.1, t=pb.3.value:s, op=abs)");
+    assert!(drain_warns(&mut ev_rx).is_empty());
+    // Quarter period of 2.25s = 0.5625s -> sin(pi/2)=1.0 => (50/100)*255 = 127.5
+    rig.step_to(5.2625);
+    let pb_peak = rig.f1_param("Dimmer");
+    assert!(
+        pb_peak > 115.0 && pb_peak < 135.0,
+        "Expected pb.1 peak ~127.5, got {}",
+        pb_peak
+    );
+
+    // 4. Missing variable warns and safely falls back to 0
+    rig.exec("clear all");
+    rig.exec("f1@fx(sine, h=$missing_var, t=1s, op=abs)");
+    let warns = drain_warns(&mut ev_rx);
+    assert!(
+        warns.iter().any(|w| w.contains("$missing_var")),
+        "Expected warning for $missing_var, got {:?}",
+        warns
+    );
+    rig.step_to(5.55);
+    assert!(rig.f1_param("Dimmer").abs() < 1e-2);
+
+    // 5. Cue ease_out=1s with h=$fx_size must NOT zero out global.fx_size
+    rig.exec("clear all");
+    let mut q_env = Cue::new("950", vec![]);
+    q_env.commands = vec!["f1@fx(sine, h=$fx_size, t=2s, op=abs)///1s".into()];
+    rig.add_cue("950", q_env);
+    rig.exec("go q950");
+    rig.step_to(5.8);
+    rig.exec("stop q950");
+    rig.step_to(6.9);
+    let fx_size_after = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .load_computed(fx_size_pid);
+    assert!(
+        (fx_size_after - 100.0).abs() < 1e-2,
+        "Stopping cue must not zero global.fx_size, got {}",
+        fx_size_after
+    );
+
+    // 6. Reload safety: cue persists symbolic $fx_size / $fx_time:b and resolves after rehydrate
+    let mut q_reload = Cue::new("951", vec![]);
+    q_reload.commands = vec!["f1@fx(sine, h=$fx_size, t=$fx_time:b, op=abs)".into()];
+    rig.add_cue("951", q_reload);
+    rig.exec("clear all");
+    rig.proc.rehydrate_runtime();
+    // Set fx_size=80 and fx_time=2.0 on the brand-new registry
+    let new_fx_size_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.fx_size")
+        .unwrap();
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(new_fx_size_pid)
+        .unwrap()
+        .store(80.0);
+    rig.exec("go q951");
+    assert!(drain_warns(&mut ev_rx).is_empty());
+    // 120 BPM => 2b = 1.0s; quarter period = 0.25s => peak (80/100)*255 = 204
+    rig.step_to(7.15);
+    let reloaded = rig.f1_param("Dimmer");
+    assert!(
+        reloaded > 10.0 && reloaded.is_finite(),
+        "Expected active wave after rehydrate, got {}",
+        reloaded
+    );
+}
+
+#[test]
+fn test_b096_grand_master_priority_punch_through_raw_dmx_and_timed_fade() {
+    let mut rig = TestRig::new();
+    let master_pid = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.master")
+        .unwrap();
+    let set_gm = |r: &TestRig, val: f32| {
+        r.proc
+            .effect_engine
+            .read()
+            .unwrap()
+            .registry
+            .get_param(master_pid)
+            .unwrap()
+            .store(val);
+    };
+
+    // Normal cue (prio 50) on virtual-dimmer F1 (addr 1..=3) and physical-dimmer F3 (addr 104..=108)
+    let mut q_norm = Cue::new("100", vec![]);
+    q_norm.priority = 50;
+    q_norm.commands = vec![
+        "f1@red".into(),
+        "f1@200".into(),
+        "f3@red".into(),
+        "f3@200".into(),
+        "f3.gobo@120".into(),
+    ];
+    rig.add_cue("100", q_norm);
+    rig.exec("go q100");
+    rig.exec("10@200");
+
+    // Full GM: baseline values
+    assert_eq!(rig.dmx(1), 200); // F1 Red * (Dimmer 200/255) = 200
+    assert_eq!(rig.dmx(104), 200); // F3 Dimmer
+    assert_eq!(rig.dmx(105), 255); // F3 Red
+    assert_eq!(rig.dmx(108), 120); // F3 Gobo
+    assert_eq!(rig.dmx(10), 200); // Raw DMX ch 10
+
+    // GM = 50%: F1 virtual dimmer and F3 physical dimmer halve; F3 Red, Gobo, and raw ch 10 stay untouched
+    set_gm(&rig, 0.5);
+    assert_eq!(rig.dmx(1), 100);
+    assert_eq!(rig.dmx(104), 100);
+    assert_eq!(rig.dmx(105), 255);
+    assert_eq!(rig.dmx(108), 120);
+    assert_eq!(rig.dmx(10), 200);
+
+    // High-priority override cue (prio 220 > default gm_priority 200) punches through GM = 0
+    set_gm(&rig, 0.0);
+    assert_eq!(rig.dmx(1), 0);
+    assert_eq!(rig.dmx(104), 0);
+
+    let mut q_hi = Cue::new("220", vec![]);
+    q_hi.priority = 220;
+    q_hi.commands = vec!["f3@200".into()];
+    rig.add_cue("220", q_hi);
+    rig.exec("go q220");
+    assert_eq!(rig.dmx(104), 200, "prio 220 cue must punch through GM=0");
+
+    // Programmer (prio 255 > 200) punches through GM = 0 (both F3 and virtual-dimmer F1)
+    rig.exec("f1@200");
+    assert_eq!(rig.dmx(1), 200, "Programmer must punch through GM=0");
+
+    // Strict safety mode (gm_priority = 255): Programmer now scales with GM
+    rig.gm_priority = 255;
+    set_gm(&rig, 0.5);
+    assert_eq!(rig.dmx(1), 100);
+    assert_eq!(rig.dmx(104), 100);
+
+    // PatchEntry.ignore_grand_master = true bypasses GM even at gm_priority = 255
+    {
+        let mut patch = rig.proc.show.patch.write().unwrap();
+        patch.fixtures.insert(
+            "1".into(),
+            crate::engine::patch::PatchEntry {
+                name: "SafeWash".into(),
+                universe: 1,
+                address: 1,
+                profile: "generic_rgb".into(),
+                mode: 0,
+                ignore_grand_master: true,
+            },
+        );
+    }
+    rig.exec("clear all");
+    rig.proc.rehydrate_runtime();
+    assert!(rig.proc.fixtures["1"].ignore_grand_master);
+    let master_pid2 = rig
+        .proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .lookup("global.master")
+        .unwrap();
+    rig.proc
+        .effect_engine
+        .read()
+        .unwrap()
+        .registry
+        .get_param(master_pid2)
+        .unwrap()
+        .store(0.0);
+    rig.exec("f1@red");
+    rig.exec("f1@200");
+    assert_eq!(
+        rig.dmx(1),
+        200,
+        "ignore_grand_master=true fixture must bypass GM=0 even at gm_priority=255"
+    );
+
+    // Timed //master=0%/1s fades prio-50 cue smoothly while prio-220 cue stays at 200
+    let mut rig_t = TestRig::new();
+    let mut q_lo = Cue::new("50", vec![]);
+    q_lo.priority = 50;
+    q_lo.commands = vec!["f1@red".into(), "f1@200".into()];
+    rig_t.add_cue("50", q_lo);
+    let mut q_hi2 = Cue::new("221", vec![]);
+    q_hi2.priority = 220;
+    q_hi2.commands = vec!["f3@200".into()];
+    rig_t.add_cue("221", q_hi2);
+    rig_t.exec("go q50");
+    rig_t.exec("go q221");
+    assert_eq!(rig_t.dmx(1), 200);
+    assert_eq!(rig_t.dmx(104), 200);
+
+    rig_t.exec("//master=0%/1s");
+    rig_t.step_to(0.5);
+    assert!(
+        (rig_t.dmx(1) as i32 - 100).abs() <= 10,
+        "Expected ~100 at t=0.5s, got {}",
+        rig_t.dmx(1)
+    );
+    assert_eq!(rig_t.dmx(104), 200, "prio 220 cue stays 200 during GM fade");
+    rig_t.step_to(1.05);
+    assert_eq!(rig_t.dmx(1), 0);
+    assert_eq!(rig_t.dmx(104), 200);
+}
+
+#[test]
+fn test_b097_dbo_system_executor_and_unified_executor_easing() {
+    use crate::param::executor::{Executor, ExecutorType};
+    use crate::store::executor_store::ExecutorStore;
+
+    let trigger = |rig: &mut TestRig, id: &str, pressed: bool| {
+        rig.proc.handle(
+            vec![SystemCommand::TriggerExecutor {
+                id: id.into(),
+                pressed,
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+    };
+
+    // 1. Auto-seed, non-deletable guard, and /x/dbo/... field editing
+    let mut rig_cfg = TestRig::new();
+    rig_cfg.proc.show.executors.write().unwrap().ensure_system_executors();
+    assert!(rig_cfg
+        .proc
+        .show
+        .executors
+        .write()
+        .unwrap()
+        .remove_executor("dbo")
+        .is_err());
+    assert!(rig_cfg
+        .proc
+        .show
+        .executors
+        .write()
+        .unwrap()
+        .remove_executor("DBO")
+        .is_err());
+    let loaded_empty = ExecutorStore::from_json_str(r#"{"executors":{}}"#).unwrap();
+    assert_eq!(loaded_empty.executors["dbo"].priority, 255);
+    assert_eq!(loaded_empty.executors["dbo"].exec_type, ExecutorType::Toggle);
+    assert_eq!(
+        loaded_empty.executors["dbo"].on_cmd.as_deref(),
+        Some("gAll@0")
+    );
+
+    rig_cfg.exec("/x/dbo/name=Blackout");
+    rig_cfg.exec("/x/dbo/in=1s");
+    rig_cfg.exec("/x/dbo/out=1s");
+    rig_cfg.exec("/x/dbo/priority=240");
+    {
+        let exs = rig_cfg.proc.show.executors.read().unwrap();
+        let dbo = &exs.executors["dbo"];
+        assert_eq!(dbo.name, "Blackout");
+        assert_eq!(dbo.ease_in, Some(EffectDuration::seconds(1.0)));
+        assert_eq!(dbo.ease_out, Some(EffectDuration::seconds(1.0)));
+        assert_eq!(dbo.priority, 240);
+    }
+
+    // 2. DBO blacks out cues, effects (resuming in phase), and earlier Programmer;
+    //    post-DBO Programmer punches through; toggle OFF restores state.
+    let mut rig = TestRig::new();
+    rig.proc.show.executors.write().unwrap().ensure_system_executors();
+    let mut q_base = Cue::new("100", vec![]);
+    q_base.priority = 50;
+    q_base.commands = vec![
+        "f1@red".into(),
+        "f1@200".into(),
+        "f2@white".into(),
+        "f2@fx(sine, h=100%, t=2s, op=abs)".into(),
+    ];
+    rig.add_cue("100", q_base);
+    rig.exec("go q100");
+    rig.exec("f3@180"); // earlier Programmer (seq < DBO)
+    rig.step_to(0.5); // F2 sine wave at peak (~255)
+    assert_eq!(rig.dmx(1), 200);
+    assert!(rig.dmx(4) > 240, "F2 wave should be near peak, got {}", rig.dmx(4));
+    assert_eq!(rig.dmx(104), 180);
+
+    trigger(&mut rig, "dbo", true);
+    assert_eq!(rig.dmx(1), 0);
+    assert_eq!(rig.dmx(4), 0);
+    assert_eq!(rig.dmx(104), 0);
+
+    // Post-DBO Programmer (prio 255, newer seq) punches through DBO
+    rig.exec("f1@255");
+    assert_eq!(rig.dmx(1), 255);
+    assert_eq!(rig.dmx(4), 0);
+    assert_eq!(rig.dmx(104), 0);
+
+    // Toggle DBO OFF -> F3 returns to 180, F2 wave resumes in phase at t=2.5s (next peak)
+    trigger(&mut rig, "dbo", true);
+    rig.step_to(2.5);
+    assert_eq!(rig.dmx(104), 180);
+    assert!(rig.dmx(4) > 240, "F2 wave should resume in phase, got {}", rig.dmx(4));
+
+    // 3. gAll-gHouse@0 exclusion on "dbo"
+    let mut rig_ex = TestRig::new();
+    rig_ex.proc.show.executors.write().unwrap().ensure_system_executors();
+    rig_ex.proc.show.groups.write().unwrap().groups.insert(
+        "1".into(),
+        Group {
+            name: "House".into(),
+            fixtures: vec!["3".into()],
+        },
+    );
+    rig_ex.proc.show.executors.write().unwrap().executors.get_mut("dbo").unwrap().on_cmd =
+        Some("gAll-gHouse@0".into());
+    rig_ex.exec("f1@red");
+    rig_ex.exec("f1@200");
+    rig_ex.exec("f3@200");
+    trigger(&mut rig_ex, "dbo", true);
+    assert_eq!(rig_ex.dmx(1), 0);
+    assert_eq!(rig_ex.dmx(104), 200, "gHouse must stay lit under gAll-gHouse@0");
+
+    // 4. Soft DBO (ease_in=1s, ease_out=1s) fades smoothly 200 -> 0 -> 200
+    let mut rig_soft = TestRig::new();
+    rig_soft.proc.show.executors.write().unwrap().ensure_system_executors();
+    {
+        let mut exs = rig_soft.proc.show.executors.write().unwrap();
+        let dbo = exs.executors.get_mut("dbo").unwrap();
+        dbo.ease_in = Some(EffectDuration::seconds(1.0));
+        dbo.ease_out = Some(EffectDuration::seconds(1.0));
+    }
+    let mut q_soft = Cue::new("101", vec![]);
+    q_soft.priority = 50;
+    q_soft.commands = vec!["f3@200".into()];
+    rig_soft.add_cue("101", q_soft);
+    rig_soft.exec("go q101");
+    assert_eq!(rig_soft.dmx(104), 200);
+
+    trigger(&mut rig_soft, "dbo", true);
+    assert_eq!(rig_soft.dmx(104), 200, "Frame 0 of soft DBO must not dip");
+    rig_soft.step_to(0.5);
+    assert!(
+        (rig_soft.dmx(104) as i32 - 100).abs() <= 10,
+        "Soft DBO fade-in midpoint expected ~100, got {}",
+        rig_soft.dmx(104)
+    );
+    rig_soft.step_to(1.05);
+    assert_eq!(rig_soft.dmx(104), 0);
+
+    trigger(&mut rig_soft, "dbo", true);
+    rig_soft.step_to(1.55);
+    assert!(
+        (rig_soft.dmx(104) as i32 - 100).abs() <= 10,
+        "Soft DBO fade-out midpoint expected ~100, got {}",
+        rig_soft.dmx(104)
+    );
+    rig_soft.step_to(2.10);
+    assert_eq!(rig_soft.dmx(104), 200);
+
+    // 5. Dim-down executor (200 -> 100 -> 200) eases directly with ZERO dip to zero
+    let mut rig_dim = TestRig::new();
+    let mut q_base2 = Cue::new("102", vec![]);
+    q_base2.priority = 50;
+    q_base2.commands = vec!["f3@200".into()];
+    rig_dim.add_cue("102", q_base2);
+    rig_dim.proc.show.executors.write().unwrap().executors.insert(
+        "10".into(),
+        Executor {
+            name: "DimDown".into(),
+            exec_type: ExecutorType::Button,
+            on_cmd: Some("f3@100".into()),
+            off_cmd: None,
+            ease_in: Some(EffectDuration::seconds(1.0)),
+            ease_out: Some(EffectDuration::seconds(1.0)),
+            priority: 80,
+            quantize: None,
+        },
+    );
+    rig_dim.exec("go q102");
+    assert_eq!(rig_dim.dmx(104), 200);
+
+    trigger(&mut rig_dim, "10", true);
+    assert_eq!(rig_dim.dmx(104), 200, "Dim-down executor must start from 200, not 0");
+    rig_dim.step_to(0.5);
+    assert!(
+        (rig_dim.dmx(104) as i32 - 150).abs() <= 10,
+        "Dim-down midpoint expected ~150, got {}",
+        rig_dim.dmx(104)
+    );
+    rig_dim.step_to(1.05);
+    assert_eq!(rig_dim.dmx(104), 100);
+
+    trigger(&mut rig_dim, "10", false);
+    rig_dim.step_to(1.55);
+    assert!(
+        (rig_dim.dmx(104) as i32 - 150).abs() <= 10,
+        "Dim-down release midpoint expected ~150, got {}",
+        rig_dim.dmx(104)
+    );
+    rig_dim.step_to(2.10);
+    assert_eq!(rig_dim.dmx(104), 200);
+
+    // 6. Explicit off_cmd inherits ease_out as its activation ease_in
+    let mut rig_off = TestRig::new();
+    rig_off.proc.show.executors.write().unwrap().executors.insert(
+        "11".into(),
+        Executor {
+            name: "OffEase".into(),
+            exec_type: ExecutorType::Button,
+            on_cmd: Some("f3@200".into()),
+            off_cmd: Some("f3@50".into()),
+            ease_in: None,
+            ease_out: Some(EffectDuration::seconds(1.0)),
+            priority: 80,
+            quantize: None,
+        },
+    );
+    trigger(&mut rig_off, "11", true);
+    assert_eq!(rig_off.dmx(104), 200);
+    trigger(&mut rig_off, "11", false);
+    rig_off.step_to(0.5);
+    assert!(
+        (rig_off.dmx(104) as i32 - 125).abs() <= 10,
+        "off_cmd ease_out midpoint expected ~125, got {}",
+        rig_off.dmx(104)
+    );
+    rig_off.step_to(1.05);
+    assert_eq!(rig_off.dmx(104), 50);
+}
+
+#[test]
+fn test_b099_quantized_triggering_grace_dedup_and_bypasses() {
+    use crate::param::executor::{Executor, ExecutorType};
+    use crate::settings::QuantizeGrid;
+    use crate::store::cue_list_store::{CueList, CueListStepConfig};
+
+    let trigger_exec = |rig: &mut TestRig, id: &str, pressed: bool| {
+        rig.proc.handle(
+            vec![SystemCommand::TriggerExecutor {
+                id: id.into(),
+                pressed,
+            }],
+            rig.now,
+            rig.beat,
+            rig.bpm,
+        );
+    };
+
+    let mut rig = TestRig::new();
+    let snap = Arc::new(RwLock::new(EngineSnapshot::default()));
+    let (ev_tx, _ev_rx) = tokio::sync::broadcast::channel::<EngineEvent>(64);
+    rig.proc.attach_event_bus(ev_tx, snap.clone());
+    rig.proc.show.executors.write().unwrap().ensure_system_executors();
+
+    let mut q1 = Cue::new("1", vec![]);
+    q1.commands = vec!["f3@200".into()];
+    rig.add_cue("1", q1);
+    let mut q2 = Cue::new("2", vec![]);
+    q2.commands = vec!["f3@100".into()];
+    rig.add_cue("2", q2);
+    let mut q_free = Cue::new("3", vec![]);
+    q_free.quantize = Some(QuantizeGrid::Off);
+    q_free.commands = vec!["f1@red".into(), "f1@200".into()];
+    rig.add_cue("3", q_free);
+    let mut q_bar = Cue::new("4", vec![]);
+    q_bar.quantize = Some(QuantizeGrid::Beats(4.0));
+    q_bar.commands = vec!["f2@red".into(), "f2@200".into()];
+    rig.add_cue("4", q_bar);
+
+    rig.proc.show.cuelists.write().unwrap().lists.insert(
+        "1".into(),
+        CueList {
+            name: "Seq1".into(),
+            priority: 60,
+            release_on_advance: true,
+            loop_list: true,
+            ease_in: None,
+            ease_out: None,
+            override_times: false,
+            quantize: None,
+            cues: vec![
+                CueListStepConfig::Simple("1".into()),
+                CueListStepConfig::Simple("2".into()),
+            ],
+        },
+    );
+    rig.proc.show.executors.write().unwrap().executors.insert(
+        "1".into(),
+        Executor {
+            name: "Exec1".into(),
+            exec_type: ExecutorType::Toggle,
+            on_cmd: Some("f3@150".into()),
+            off_cmd: None,
+            ease_in: None,
+            ease_out: None,
+            priority: 80,
+            quantize: None,
+        },
+    );
+
+    // 1. Live //quantize=1b updates runtime & snapshot
+    rig.exec("//quantize=1b");
+    assert_eq!(rig.proc.quantize, QuantizeGrid::Beats(1.0));
+    assert_eq!(snap.read().unwrap().quantize, QuantizeGrid::Beats(1.0));
+
+    // 2. At beat 0.5 (120 BPM => t=0.25s), `go q1` waits until beat 1.0 (t=0.5s)
+    rig.step_to(0.25);
+    assert!((rig.beat - 0.5).abs() < 1e-3);
+    rig.exec("go q1");
+    assert_eq!(rig.dmx(104), 0, "go q1 must wait for beat 1.0");
+    assert!(!rig.proc.is_live_empty(), "pending quantized trigger counts as live");
+
+    // Wake cap tightens to <= 5ms when within 25ms of beat 1.0
+    let near_now = rig.t0 + Duration::from_millis(490);
+    let near_beat = 0.98;
+    let wake = rig
+        .proc
+        .next_wake_duration(near_now, near_beat, rig.bpm)
+        .expect("should have wake duration");
+    assert!(
+        wake <= Duration::from_millis(5),
+        "Expected <=5ms wake cap near beat boundary, got {:?}",
+        wake
+    );
+
+    // At t=0.45s (beat 0.9) still dark; at t=0.50s (beat 1.0) fires!
+    rig.step_to(0.45);
+    assert_eq!(rig.dmx(104), 0);
+    rig.step_to(0.51);
+    assert_eq!(rig.dmx(104), 200);
+
+    // 3. stop q1 also quantizes to next beat
+    rig.step_to(0.75); // beat 1.5
+    rig.exec("stop q1");
+    assert_eq!(rig.dmx(104), 200);
+    rig.step_to(1.01); // beat 2.02
+    assert_eq!(rig.dmx(104), 0);
+
+    // 4. Grace window (<= 0.04 beats after boundary) fires immediately!
+    // Currently at beat 2.02 (within 0.04 of beat 2.0)
+    rig.exec("go q1");
+    assert_eq!(rig.dmx(104), 200, "Late press within 0.04b grace window fires immediately");
+
+    // 5. Per-entity overrides: q3 (Off) fires immediately; q4 (4b) waits until beat 4.0
+    rig.step_to(1.25); // beat 2.5
+    rig.exec("go q3");
+    assert_eq!(rig.dmx(1), 200, "quantize=Off cue overrides global 1b");
+    rig.exec("go q4");
+    assert_eq!(rig.dmx(4), 0, "quantize=4b cue waits until beat 4.0");
+    rig.step_to(1.75); // beat 3.5
+    assert_eq!(rig.dmx(4), 0);
+    rig.step_to(2.01); // beat 4.02
+    assert_eq!(rig.dmx(4), 200);
+
+    // 6. Double-tap dedup on go q1 + stop q1 before beat cancels activation
+    rig.exec("clear all");
+    rig.step_to(2.25); // beat 4.5
+    rig.exec("go q1");
+    rig.exec("stop q1");
+    rig.step_to(2.55); // beat 5.1
+    assert_eq!(rig.dmx(104), 0, "stop q1 before boundary replaces pending go q1");
+
+    // 7. Rapid double-tap `next s1` advances only 1 step; `go s1`/`prev s1`/`stop s1` quantize
+    rig.exec("go s1");
+    assert!(!rig.proc.playback_manager.is_running("1"));
+    rig.step_to(3.01); // beat 6.02
+    assert!(rig.proc.playback_manager.is_running("1"));
+    assert_eq!(rig.proc.playback_manager.active_lists["1"].step_index, 0);
+    rig.step_to(3.25); // beat 6.5
+    rig.exec("next s1");
+    rig.exec("next s1");
+    assert_eq!(rig.proc.playback_manager.active_lists["1"].step_index, 0);
+    rig.step_to(3.52); // beat 7.04
+    assert_eq!(
+        rig.proc.playback_manager.active_lists["1"].step_index,
+        1,
+        "double-tap next s1 must dedup to 1 step advance"
+    );
+    rig.step_to(3.75); // beat 7.5
+    rig.exec("prev s1");
+    assert_eq!(rig.proc.playback_manager.active_lists["1"].step_index, 1);
+    rig.step_to(4.02); // beat 8.04
+    assert_eq!(rig.proc.playback_manager.active_lists["1"].step_index, 0);
+    rig.step_to(4.25); // beat 8.5
+    rig.exec("stop s1");
+    assert!(rig.proc.playback_manager.is_running("1"));
+    rig.step_to(4.52); // beat 9.04
+    assert!(!rig.proc.playback_manager.is_running("1"));
+
+    // 8. Normal Toggle executor quantizes, and button-up does not clobber pending press
+    rig.step_to(4.75); // beat 9.5
+    trigger_exec(&mut rig, "1", true);
+    trigger_exec(&mut rig, "1", false);
+    assert_eq!(rig.dmx(104), 0);
+    rig.step_to(5.02); // beat 10.04
+    assert_eq!(rig.dmx(104), 150, "Toggle button-up must not cancel pending press");
+
+    // 9. Bypasses: DBO, PB Flash (Immediate), Programmer, clear live/all fire immediately
+    trigger_exec(&mut rig, "dbo", true);
+    assert_eq!(rig.dmx(104), 0, "DBO must bypass quantization");
+    rig.exec("f1@red");
+    rig.exec("f1@255");
+    assert_eq!(rig.dmx(1), 255, "Programmer must bypass quantization");
+
+    rig.proc.handle(
+        vec![SystemCommand::Immediate(Box::new(SystemCommand::StartCueList {
+            list: "1".into(),
+            playback: Some("1".into()),
+            timing: TimingSpec::default(),
+        }))],
+        rig.now,
+        rig.beat + 0.5,
+        rig.bpm,
+    );
+    assert!(rig.proc.playback_manager.is_running("1"), "Immediate (PB Flash) must bypass quantization");
+
+    // clear live cancels pending quantized triggers
+    rig.step_to(5.25); // beat 10.5
+    rig.exec("go q4");
+    assert!(!rig.proc.pending_quantized.is_empty());
+    rig.exec("clear live");
+    assert!(rig.proc.pending_quantized.is_empty());
+    assert_eq!(rig.dmx(1), 255, "clear live leaves Programmer intact");
+    rig.exec("clear all");
+    assert_eq!(rig.dmx(1), 0);
+
+    // //quantize=off returns to immediate triggers
+    rig.exec("//quantize=off");
+    assert_eq!(rig.proc.quantize, QuantizeGrid::Off);
+    assert_eq!(snap.read().unwrap().quantize, QuantizeGrid::Off);
+}
+
+#[test]
+fn test_di001_set_store_property_respects_universe_count() {
+    use crate::engine::command::Command;
+    use crate::engine::target::ChannelList;
+    use crate::param::executor::{Executor, ExecutorType};
+    use crate::store::show::{LoadTarget, StoreKind};
+    use std::fs;
+
+    let mut rig = TestRig::new();
+    let mut q1 = Cue::new("1", vec![]);
+    q1.commands = vec!["1@255".into()];
+    rig.add_cue("1", q1);
+    rig.proc.show.executors.write().unwrap().executors.insert(
+        "1".into(),
+        Executor {
+            name: "Exec1".into(),
+            exec_type: ExecutorType::Toggle,
+            on_cmd: Some("1@255".into()),
+            off_cmd: None,
+            ease_in: None,
+            ease_out: None,
+            priority: 80,
+            quantize: None,
+        },
+    );
+
+    rig.proc.parser_state.lock().unwrap().universe_count = 6;
+    assert!(rig
+        .proc
+        .set_store_property(StoreKind::Executors, "1", &["on_cmd".into()], "6u1@255")
+        .is_ok());
+    assert!(rig
+        .proc
+        .set_store_property(
+            StoreKind::Cues,
+            "1",
+            &["commands".into(), "1".into()],
+            "6u1@255"
+        )
+        .is_ok());
+    assert!(rig
+        .proc
+        .set_store_property(StoreKind::Executors, "1", &["on_cmd".into()], "7u1@255")
+        .is_err());
+    assert!(rig
+        .proc
+        .set_store_property(
+            StoreKind::Cues,
+            "1",
+            &["commands".into(), "1".into()],
+            "7u1@255"
+        )
+        .is_err());
+
+    rig.proc.parser_state.lock().unwrap().universe_count = 2;
+    assert!(rig
+        .proc
+        .set_store_property(StoreKind::Executors, "1", &["on_cmd".into()], "3u1@255")
+        .is_err());
+    assert!(rig
+        .proc
+        .set_store_property(
+            StoreKind::Cues,
+            "1",
+            &["commands".into(), "1".into()],
+            "3u1@255"
+        )
+        .is_err());
+    assert!(rig
+        .proc
+        .set_store_property(StoreKind::Executors, "1", &["on_cmd".into()], "2u512@255")
+        .is_ok());
+    assert!(rig
+        .proc
+        .set_store_property(
+            StoreKind::Cues,
+            "1",
+            &["commands".into(), "1".into()],
+            "2u512@255"
+        )
+        .is_ok());
+
+    // reload(LoadTarget::Store(StoreKind::Cues), ...) also honors active universe_count
+    rig.proc.parser_state.lock().unwrap().universe_count = 6;
+    let cues_path = std::env::temp_dir().join(format!("svetd_di001_{}.json", uuid::Uuid::new_v4()));
+    fs::write(
+        &cues_path,
+        r#"{
+            "cues": {
+                "1": {
+                    "name": "U6",
+                    "commands": ["6u1@255"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let reload_res = rig
+        .proc
+        .reload(LoadTarget::Store(StoreKind::Cues), Some(&cues_path));
+    let _ = fs::remove_file(&cues_path);
+    assert!(reload_res.is_ok(), "reload failed: {:?}", reload_res);
+
+    let cues = rig.proc.show.cues.read().unwrap();
+    let cue = cues.cues.get("1").expect("reloaded cue 1 missing");
+    assert!(
+        cue.parsed_commands.iter().any(|tc| matches!(
+            &tc.cmd,
+            Command::Channel {
+                channels: ChannelList(chs),
+                ..
+            } if chs == &[2561]
+        )),
+        "expected ChannelList([2561]) for 6u1, got {:?}",
+        cue.parsed_commands
+    );
 }

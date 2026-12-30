@@ -33,6 +33,8 @@ use crate::{
 pub fn render_frame(
     fixtures: &HashMap<String, Arc<Fixture>>,
     raw_channels: &[Arc<FloatParam>],
+    gm_scale: f32,
+    gm_priority: u8,
     out: &mut [[u8; 512]],
 ) {
     let num_universes = out.len();
@@ -42,7 +44,12 @@ pub fn render_frame(
     for f in fixtures.values() {
         if f.universe >= 1 && (f.universe as usize) <= num_universes {
             let u_idx = (f.universe - 1) as usize;
-            f.render(&mut fixture_data[u_idx], &mut fixture_times[u_idx]);
+            f.render(
+                &mut fixture_data[u_idx],
+                &mut fixture_times[u_idx],
+                gm_scale,
+                gm_priority,
+            );
         }
     }
 
@@ -136,7 +143,7 @@ fn apply_playback_level(
     let exists = {
         let playbacks = ctx.playbacks.read().unwrap();
         if let Some(pb) = playbacks.get(pb_id) {
-            let scaled_level = value * 255.0;
+            let scaled_level = value * 100.0;
             if let Some(play_cmd) = pb.set_level(scaled_level) {
                 let sys_cmds = route_playback(pb_id, play_cmd, &pb.cue_list);
                 if !sys_cmds.is_empty() {
@@ -177,7 +184,10 @@ fn apply_playback_button(
         };
         if action == PlaybackButtonAction::Flash {
             if let Some(play_cmd) = pb.handle_flash(pressed) {
-                let sys_cmds = route_playback(pb_id, play_cmd, &pb.cue_list);
+                let sys_cmds: Vec<SystemCommand> = route_playback(pb_id, play_cmd, &pb.cue_list)
+                    .into_iter()
+                    .map(|c| SystemCommand::Immediate(Box::new(c)))
+                    .collect();
                 if !sys_cmds.is_empty() {
                     let _ = ctx.sys_tx.send(sys_cmds);
                 }
@@ -264,6 +274,33 @@ fn apply_executor(
     });
 }
 
+pub(crate) fn resolve_global_param_meta(
+    show: &Show,
+    name: &str,
+) -> Option<(String, Option<f32>, Option<f32>)> {
+    if name.eq_ignore_ascii_case("tempo") {
+        return Some(("tempo".to_string(), Some(20.0), Some(300.0)));
+    }
+    if name.eq_ignore_ascii_case("master") {
+        return Some(("master".to_string(), Some(0.0), Some(1.0)));
+    }
+    let globals = show.globals.read().unwrap();
+    globals
+        .get(name)
+        .map(|(canon, cfg)| (canon.to_string(), cfg.min, cfg.max))
+}
+
+pub(crate) fn clamp_opt(v: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    let mut out = v;
+    if let Some(lo) = min {
+        out = out.max(lo);
+    }
+    if let Some(hi) = max {
+        out = out.min(hi);
+    }
+    out
+}
+
 fn apply_param(
     param_target: &str,
     value: f32,
@@ -277,17 +314,62 @@ fn apply_param(
         None
     };
 
-    if param_target.eq_ignore_ascii_case("global.tempo") {
-        if let Some(ref timing) = ctx.timing {
-            timing.write().unwrap().change_beats_per_minute = value;
+    if let Some(raw_name) = global_name {
+        let Some((canonical, min, max)) = resolve_global_param_meta(&ctx.show, raw_name) else {
+            log::warn!("Unknown global parameter '{}'", raw_name);
+            return;
+        };
+        let clamped = clamp_opt(value, min, max);
+        let bpm = ctx
+            .timing
+            .as_ref()
+            .map(|t| t.read().unwrap().beats_per_minute())
+            .unwrap_or(120.0);
+
+        if canonical == "tempo" {
+            if let Some(ref timing) = ctx.timing {
+                timing.write().unwrap().set_tempo(clamped);
+            }
+            let mut ee = ctx.effect_engine.write().unwrap();
+            if let Some(pid) = ee.registry.lookup("global.tempo") {
+                ee.clear_eases_for(pid);
+                if let Some(p) = ee.registry.get_param(pid) {
+                    p.store(clamped);
+                }
+                ee.recompute_param_fx(pid, clamped);
+                ee.recompute_followers_of(pid, clamped);
+            }
+            let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+                target: crate::input::SyncTarget::GlobalParam { name: canonical },
+                value: clamped,
+                source,
+            });
+            return;
         }
-        let _ = ctx.sync_tx.send(crate::input::SyncEvent {
-            target: crate::input::SyncTarget::GlobalParam {
-                name: "tempo".to_string(),
-            },
-            value,
-            source,
-        });
+
+        let key = format!("global.{}", canonical);
+        let applied = {
+            let mut ee = ctx.effect_engine.write().unwrap();
+            if let Some(pid) = ee.registry.lookup(&key) {
+                ee.clear_eases_for(pid);
+                if let Some(entry) = ee.registry.get_entry(pid) {
+                    entry.param.store(clamped);
+                }
+                ee.recompute_param_fx(pid, bpm);
+                ee.recompute_followers_of(pid, bpm);
+                true
+            } else {
+                log::warn!("Global parameter '{}' is not registered", key);
+                false
+            }
+        };
+        if applied {
+            let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+                target: crate::input::SyncTarget::GlobalParam { name: canonical },
+                value: clamped,
+                source,
+            });
+        }
         return;
     }
 
@@ -326,17 +408,34 @@ fn apply_param(
         }
     };
 
-    if applied {
-        if let Some(name) = global_name {
-            let _ = ctx.sync_tx.send(crate::input::SyncEvent {
-                target: crate::input::SyncTarget::GlobalParam {
-                    name: name.to_string(),
-                },
-                value,
-                source,
-            });
+    let _ = applied;
+}
+
+fn apply_global_tap(ctx: &InputRouterContext) {
+    let Some(ref timing) = ctx.timing else {
+        return;
+    };
+    let Some(new_bpm) = timing.write().unwrap().record_tap() else {
+        return;
+    };
+    {
+        let mut ee = ctx.effect_engine.write().unwrap();
+        if let Some(pid) = ee.registry.lookup("global.tempo") {
+            ee.clear_eases_for(pid);
+            if let Some(p) = ee.registry.get_param(pid) {
+                p.store(new_bpm);
+            }
+            ee.recompute_param_fx(pid, new_bpm);
+            ee.recompute_followers_of(pid, new_bpm);
         }
     }
+    let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+        target: crate::input::SyncTarget::GlobalParam {
+            name: "tempo".to_string(),
+        },
+        value: new_bpm,
+        source: crate::input::InputTriggerSource::Link,
+    });
 }
 
 pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRouterContext) {
@@ -392,6 +491,11 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                         }
                     }
                 }
+                Some(ButtonBinding::GlobalTap) => {
+                    if pressed {
+                        apply_global_tap(ctx);
+                    }
+                }
                 None => {}
             }
         }
@@ -422,7 +526,26 @@ pub(crate) fn route_input_command(cmd: crate::input::InputCommand, ctx: &InputRo
                 apply_executor(&id, value >= 0.5, source, ctx);
             }
             SyncTarget::GlobalParam { name } => {
-                apply_param(&format!("global.{}", name), value, source, ctx);
+                if name.eq_ignore_ascii_case("tap") {
+                    if value >= 0.5 {
+                        apply_global_tap(ctx);
+                    }
+                } else if name.eq_ignore_ascii_case("quantize") {
+                    if let Some(grid) = crate::settings::QuantizeGrid::from_beats_f32(value) {
+                        let _ = ctx.sys_tx.send(vec![SystemCommand::SetQuantize(grid)]);
+                        let _ = ctx.sync_tx.send(crate::input::SyncEvent {
+                            target: SyncTarget::GlobalParam {
+                                name: "quantize".to_string(),
+                            },
+                            value: grid.to_beats_f32(),
+                            source,
+                        });
+                    } else {
+                        log::warn!("Invalid quantize value '{}'", value);
+                    }
+                } else {
+                    apply_param(&format!("global.{}", name), value, source, ctx);
+                }
             }
         },
         crate::input::InputCommand::Grid {
@@ -509,13 +632,14 @@ pub(crate) fn hydrate_fixtures(
             continue;
         };
 
-        let fixture = Fixture::new_in_universe(
+        let mut fixture = Fixture::new_in_universe(
             &entry.name,
             entry.universe,
             entry.address,
             profile,
             entry.mode,
         );
+        fixture.ignore_grand_master = entry.ignore_grand_master;
 
         if entry.universe == 0 || (entry.universe as usize) > universe_count {
             log::warn!(
@@ -548,6 +672,8 @@ pub(crate) fn build_effect_engine_and_ptrs(
     fixtures: &HashMap<String, Arc<Fixture>>,
     raw_channels: &[Arc<FloatParam>],
     playbacks: &HashMap<String, Arc<crate::param::playback::Playback>>,
+    globals: &crate::store::global_store::GlobalStore,
+    initial_tempo: f32,
 ) -> (EffectEngine, HashMap<usize, crate::engine::fx::ParamId>) {
     let mut effect_engine = EffectEngine::new();
     let mut ptr_to_param_id = HashMap::new();
@@ -603,6 +729,38 @@ pub(crate) fn build_effect_engine_and_ptrs(
             crate::engine::fx::ParamCategory::Input,
         );
         ptr_to_param_id.insert(Arc::as_ptr(&pb.value_param) as usize, value_pid);
+    }
+
+    // Register built-in global parameters
+    let tempo_param = Arc::new(FloatParam::new_with_time(initial_tempo.clamp(20.0, 300.0), 0));
+    let tempo_pid = effect_engine.registry.register(
+        "global.tempo".to_string(),
+        tempo_param.clone(),
+        crate::engine::fx::ParamCategory::Global,
+    );
+    ptr_to_param_id.insert(Arc::as_ptr(&tempo_param) as usize, tempo_pid);
+
+    let master_param = Arc::new(FloatParam::new_with_time(1.0, 0));
+    let master_pid = effect_engine.registry.register(
+        "global.master".to_string(),
+        master_param.clone(),
+        crate::engine::fx::ParamCategory::Global,
+    );
+    ptr_to_param_id.insert(Arc::as_ptr(&master_param) as usize, master_pid);
+
+    // Register user-defined global parameters from GlobalStore
+    for (name, cfg) in &globals.globals {
+        if crate::store::global_store::is_reserved_global_name(name) {
+            log::warn!("Skipping reserved global '{}' during registration", name);
+            continue;
+        }
+        let param = Arc::new(FloatParam::new_with_time(cfg.clamp(cfg.default), 0));
+        let pid = effect_engine.registry.register(
+            format!("global.{}", name),
+            param.clone(),
+            crate::engine::fx::ParamCategory::Global,
+        );
+        ptr_to_param_id.insert(Arc::as_ptr(&param) as usize, pid);
     }
 
     (effect_engine, ptr_to_param_id)
@@ -751,7 +909,14 @@ impl Engine {
         // Build the unified EffectEngine and register all fixture params, raw channels, and playbacks
         let (effect_engine, ptr_to_param_id) = {
             let playbacks_lock = playbacks.read().unwrap();
-            build_effect_engine_and_ptrs(&fixtures, &raw_channels, &playbacks_lock)
+            let globals_lock = show.globals.read().unwrap();
+            build_effect_engine_and_ptrs(
+                &fixtures,
+                &raw_channels,
+                &playbacks_lock,
+                &globals_lock,
+                120.0,
+            )
         };
 
         Self {
@@ -793,6 +958,8 @@ impl Engine {
         let timing = self.timing.clone();
         let raw_channels = self.raw_channels.clone();
         let universe_count = self.universe_count;
+        let gm_priority = self.settings.default.gm_priority;
+        let sync_tx_render = bus.sync.clone();
         let shutdown_render = shutdown_rx.clone();
 
         // Render thread (~50 Hz)
@@ -814,17 +981,47 @@ impl Engine {
                     if is_shutdown(&shutdown_render) {
                         break;
                     }
-                    let (beat_progression, tempo) = {
+                    let (beat_progression, tempo, external_bpm) = {
                         let mut t = timing.write().unwrap();
-                        t.tick(&mut link_session);
-                        (t.beat_progression(), t.beats_per_minute())
+                        let ext = t.tick(&mut link_session);
+                        (t.beat_progression(), t.beats_per_minute(), ext)
                     };
 
                     {
                         let current_fixtures = fixtures.read().unwrap().clone();
                         let mut ee = effect_engine_render.write().unwrap();
+                        if let Some(ext_bpm) = external_bpm {
+                            let clamped = ext_bpm
+                                .clamp(crate::timing::MIN_BPM, crate::timing::MAX_BPM);
+                            if let Some(pid) = ee.registry.lookup("global.tempo") {
+                                ee.clear_eases_for(pid);
+                                if let Some(p) = ee.registry.get_param(pid) {
+                                    p.store(clamped);
+                                }
+                                ee.recompute_param_fx(pid, clamped);
+                                ee.recompute_followers_of(pid, clamped);
+                            }
+                            let _ = sync_tx_render.send(crate::input::SyncEvent {
+                                target: crate::input::SyncTarget::GlobalParam {
+                                    name: "tempo".to_string(),
+                                },
+                                value: clamped,
+                                source: crate::input::InputTriggerSource::Link,
+                            });
+                        }
                         ee.tick(beat_progression, tempo);
-                        render_frame(&current_fixtures, &raw_channels, &mut local_buf);
+                        let gm_scale = ee
+                            .registry
+                            .lookup("global.master")
+                            .map(|pid| ee.registry.load_computed(pid).clamp(0.0, 1.0))
+                            .unwrap_or(1.0);
+                        render_frame(
+                            &current_fixtures,
+                            &raw_channels,
+                            gm_scale,
+                            gm_priority,
+                            &mut local_buf,
+                        );
                     }
                     {
                         let mut writable_data = data_clone.write().unwrap();
@@ -930,11 +1127,13 @@ impl Engine {
             self.parser_state.clone(),
             self.settings.store.profiles_dir.clone(),
         );
+        processor.set_quantize(self.settings.default.quantize);
         processor.attach_event_bus(bus.events.clone(), bus.state.clone());
         processor.attach_midi_manager(midi_manager.clone());
         processor.attach_output_manager(output_manager.clone());
         processor.attach_osc_manager(osc_manager.clone());
         processor.attach_input_tx(bus.inputs.clone());
+        processor.attach_sync_tx(bus.sync.clone());
 
         let timing_exec = self.timing.clone();
         let mut shutdown_cmd = shutdown_rx.clone();
@@ -959,16 +1158,7 @@ impl Engine {
                         let now = Instant::now();
                         processor.advance(now, beat, bpm);
 
-                        let (dl_opt, has_beat) = processor.next_deadline(now, beat, bpm);
-                        let wait_dur = match (dl_opt, has_beat) {
-                            (Some(dl), true) => Some(
-                                dl.saturating_duration_since(Instant::now())
-                                    .min(Duration::from_millis(20)),
-                            ),
-                            (Some(dl), false) => Some(dl.saturating_duration_since(Instant::now())),
-                            (None, true) => Some(Duration::from_millis(20)),
-                            (None, false) => None,
-                        };
+                        let wait_dur = processor.next_wake_duration(now, beat, bpm);
 
                         enum RecvOutcome {
                             Cmds(Vec<SystemCommand>),
@@ -1059,6 +1249,7 @@ mod tests {
                 address: 1,
                 profile: "generic_rgb".into(),
                 mode: 0,
+                ignore_grand_master: false,
             },
         );
         patch.fixtures.insert(
@@ -1069,6 +1260,7 @@ mod tests {
                 address: 10,
                 profile: "corrupt".into(),
                 mode: 0,
+                ignore_grand_master: false,
             },
         );
         patch.fixtures.insert(
@@ -1079,6 +1271,7 @@ mod tests {
                 address: 20,
                 profile: "does_not_exist".into(),
                 mode: 0,
+                ignore_grand_master: false,
             },
         );
 
@@ -1166,6 +1359,7 @@ mod tests {
                     ease_in: None,
                     ease_out: None,
                     priority: 50,
+                    quantize: None,
                 },
             );
             show.layouts.write().unwrap().executors.push(
@@ -1256,7 +1450,7 @@ mod tests {
             },
             &ctx,
         );
-        assert!((pb1.fader_param.load_base() - 127.5).abs() < 1e-2);
+        assert!((pb1.fader_param.load_base() - 50.0).abs() < 1e-2);
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
             SystemCommand::StartCueList { ref list, ref playback, .. }
@@ -1306,7 +1500,7 @@ mod tests {
             },
             &ctx,
         );
-        assert!((timing.read().unwrap().change_beats_per_minute - 120.0).abs() < 1e-3);
+        assert!((timing.read().unwrap().beats_per_minute() - 120.0).abs() < 1e-3);
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
@@ -1325,7 +1519,7 @@ mod tests {
             },
             &ctx,
         );
-        assert!((timing.read().unwrap().change_beats_per_minute - 180.0).abs() < 1e-3);
+        assert!((timing.read().unwrap().beats_per_minute() - 180.0).abs() < 1e-3);
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
@@ -1388,10 +1582,11 @@ mod tests {
             },
             &ctx,
         );
-        assert!((pb1.fader_param.load_base() - 255.0).abs() < 1e-2);
+        assert!((pb1.fader_param.load_base() - 100.0).abs() < 1e-2);
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
-            SystemCommand::StartCueList { ref list, .. } if list == "1"
+            SystemCommand::Immediate(ref inner)
+                if matches!(inner.as_ref(), SystemCommand::StartCueList { list, .. } if list == "1")
         ));
         assert_eq!(
             sync_rx.try_recv().unwrap(),
@@ -1492,7 +1687,7 @@ mod tests {
             },
             &ctx,
         );
-        assert!((pb2.fader_param.load_base() - 255.0).abs() < 1e-2);
+        assert!((pb2.fader_param.load_base() - 100.0).abs() < 1e-2);
         assert!(matches!(
             sys_rx.try_recv().unwrap()[0],
             SystemCommand::StartCueList { ref list, ref playback, .. }
@@ -1628,7 +1823,7 @@ mod tests {
             },
             &ctx,
         );
-        assert!((timing.read().unwrap().change_beats_per_minute - 135.0).abs() < 1e-3);
+        assert!((timing.read().unwrap().beats_per_minute() - 135.0).abs() < 1e-3);
         assert_eq!(
             sync_rx.try_recv().unwrap(),
             SyncEvent {
@@ -1811,7 +2006,7 @@ mod tests {
             .collect();
 
         let mut out = [[0u8; 512]; 4];
-        render_frame(&fixtures, &raw_channels, &mut out);
+        render_frame(&fixtures, &raw_channels, 1.0, 200, &mut out);
 
         assert_eq!(out[0][0], 11);
         assert_eq!(out[1][0], 22);
@@ -1829,10 +2024,124 @@ mod tests {
 
         // Raw channel in universe 3, ch 217 -> flat 1-based 1241 (index 1240)
         raw_channels[1240].store(188.0);
-        render_frame(&fixtures, &raw_channels, &mut out);
+        render_frame(&fixtures, &raw_channels, 1.0, 200, &mut out);
         assert_eq!(out[2][216], 188);
         assert_eq!(out[0][216], 0);
         assert_eq!(out[1][216], 0);
         assert_eq!(out[3][216], 0);
+    }
+
+    #[test]
+    fn test_b098_global_tap_via_direct_and_midi_binding() {
+        use crate::input::{InputCommand, InputTriggerSource, SyncTarget};
+        use crate::store::binding_store::ButtonBinding;
+
+        let show = Arc::new(Show::default());
+        show.bindings
+            .write()
+            .unwrap()
+            .buttons
+            .insert("ch1.btn.tap".into(), ButtonBinding::GlobalTap);
+        let playbacks = Arc::new(RwLock::new(HashMap::new()));
+        let mut ee = EffectEngine::new();
+        let tempo_param = Arc::new(FloatParam::new_with_time(120.0, 0));
+        let tempo_pid = ee.registry.register(
+            "global.tempo".into(),
+            tempo_param.clone(),
+            crate::engine::fx::ParamCategory::Global,
+        );
+        let effect_engine = Arc::new(RwLock::new(ee));
+        let timing = Arc::new(RwLock::new(Timer::default()));
+        let parser_state = Arc::new(Mutex::new(crate::input::parser::ParserState::default()));
+        let (sys_tx, _sys_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sync_tx, mut sync_rx) = tokio::sync::broadcast::channel(32);
+        let ctx = InputRouterContext {
+            show,
+            playbacks,
+            timing: Some(timing.clone()),
+            effect_engine: effect_engine.clone(),
+            parser_state,
+            sys_tx,
+            sync_tx,
+        };
+
+        // Release (<0.5) ignored
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::GlobalParam { name: "tap".into() },
+                value: 0.0,
+                source: InputTriggerSource::Osc,
+            },
+            &ctx,
+        );
+        // First 3 presses do not commit tempo yet
+        for i in 0..3 {
+            if i > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+            route_input_command(
+                InputCommand::Direct {
+                    target: SyncTarget::GlobalParam { name: "tap".into() },
+                    value: 1.0,
+                    source: InputTriggerSource::Osc,
+                },
+                &ctx,
+            );
+            assert!(sync_rx.try_recv().is_err(), "tap {} must not commit yet", i + 1);
+        }
+
+        // 4th press commits (~240 BPM for 250ms intervals) and emits /Global/tempo with Link source
+        thread::sleep(Duration::from_millis(250));
+        route_input_command(
+            InputCommand::Direct {
+                target: SyncTarget::GlobalParam { name: "tap".into() },
+                value: 1.0,
+                source: InputTriggerSource::WebSocket(Some("sid-1".into())),
+            },
+            &ctx,
+        );
+        let ev1 = sync_rx.try_recv().expect("4th tap must emit /Global/tempo");
+        assert_eq!(ev1.target, SyncTarget::GlobalParam { name: "tempo".into() });
+        assert_eq!(ev1.source, InputTriggerSource::Link);
+        assert!(
+            (180.0..=280.0).contains(&ev1.value),
+            "Expected ~240 BPM, got {}",
+            ev1.value
+        );
+        assert!(
+            (effect_engine.read().unwrap().registry.load_computed(tempo_pid) - ev1.value).abs()
+                < 1e-2
+        );
+
+        // MIDI button release ignored
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.tap".into(),
+                pressed: false,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        assert!(sync_rx.try_recv().is_err());
+
+        // MIDI button press (5th tap) refines & emits /Global/tempo
+        thread::sleep(Duration::from_millis(250));
+        route_input_command(
+            InputCommand::SetButton {
+                target: "ch1.btn.tap".into(),
+                pressed: true,
+                source: InputTriggerSource::Midi,
+            },
+            &ctx,
+        );
+        let ev2 = sync_rx.try_recv().expect("5th tap via MIDI must emit /Global/tempo");
+        assert_eq!(ev2.target, SyncTarget::GlobalParam { name: "tempo".into() });
+        assert_eq!(ev2.source, InputTriggerSource::Link);
+        assert!(
+            (effect_engine.read().unwrap().registry.load_computed(tempo_pid) - ev2.value).abs()
+                < 1e-2
+        );
+
+        timing.write().unwrap().shutdown();
     }
 }

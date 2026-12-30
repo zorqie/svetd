@@ -1528,6 +1528,7 @@ fn test_b064_sigils_numeric_ids_quoted_names_and_decimal_cues() {
             ease_in: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             cues: vec![],
         },
     );
@@ -2274,6 +2275,7 @@ fn test_b070_parse_save_group_and_cue_aliases() {
 
 #[test]
 fn test_b071_parse_path_commands() {
+    use crate::engine::fx::{EffectDuration, ParamRef};
     use crate::input::{PlaybackSyncAction, SyncTarget};
     use crate::store::show::StoreKind;
 
@@ -2287,12 +2289,13 @@ fn test_b071_parse_path_commands() {
             .unwrap()
     };
 
-    // Transient playback levels (0..1 and %)
+    // Transient playback levels (0..1 and %) via // and /live/
     for (line, expected_val) in [
-        ("/pb/1/level=0.5", 0.5_f32),
-        ("/playbacks/2/level=50%", 0.5_f32),
-        ("/PB/1/Level=100%", 1.0_f32),
-        ("/pb/1/level=0", 0.0_f32),
+        ("//pb/1/level=0.5", 0.5_f32),
+        ("/live/pb/1/level=0.5", 0.5_f32),
+        ("//playbacks/2/level=50%", 0.5_f32),
+        ("/LIVE/PB/1/Level=100%", 1.0_f32),
+        ("//pb/1/level=0", 0.0_f32),
     ] {
         match parse_one(line, &mut st) {
             SystemCommand::SetTransient {
@@ -2302,69 +2305,94 @@ fn test_b071_parse_path_commands() {
                         ..
                     },
                 value,
-            } => assert!(
-                (value - expected_val).abs() < 1e-5,
-                "{}: got {}, expected {}",
-                line,
-                value,
-                expected_val
-            ),
+                ease,
+            } => {
+                assert!(
+                    (value - expected_val).abs() < 1e-5,
+                    "{}: got {}, expected {}",
+                    line,
+                    value,
+                    expected_val
+                );
+                assert!(ease.is_none(), "{}", line);
+            }
             other => panic!("{}: unexpected {:?}", line, other),
         }
     }
 
     // Transient playback buttons
     for (line, expected_action, expected_val) in [
-        ("/pb/1/flash=1", PlaybackSyncAction::Flash, 1.0_f32),
-        ("/pb/1/go=true", PlaybackSyncAction::Go, 1.0_f32),
-        ("/pb/1/stop=on", PlaybackSyncAction::Stop, 1.0_f32),
-        ("/pb/1/pause=off", PlaybackSyncAction::Pause, 0.0_f32),
-        ("/pb/1/next=false", PlaybackSyncAction::Next, 0.0_f32),
-        ("/pb/1/prev=0", PlaybackSyncAction::Prev, 0.0_f32),
+        ("//pb/1/flash=1", PlaybackSyncAction::Flash, 1.0_f32),
+        ("/live/pb/1/go=true", PlaybackSyncAction::Go, 1.0_f32),
+        ("//pb/1/stop=on", PlaybackSyncAction::Stop, 1.0_f32),
+        ("//pb/1/pause=off", PlaybackSyncAction::Pause, 0.0_f32),
+        ("//pb/1/next=false", PlaybackSyncAction::Next, 0.0_f32),
+        ("//pb/1/prev=0", PlaybackSyncAction::Prev, 0.0_f32),
     ] {
         match parse_one(line, &mut st) {
             SystemCommand::SetTransient {
                 target: SyncTarget::Playback { id, action },
                 value,
+                ease,
             } => {
                 assert_eq!(id, "1", "{}", line);
                 assert_eq!(action, expected_action, "{}", line);
                 assert!((value - expected_val).abs() < 1e-5, "{}", line);
+                assert!(ease.is_none(), "{}", line);
             }
             other => panic!("{}: unexpected {:?}", line, other),
         }
     }
 
-    // Transient executors (all 3 aliases)
+    // Transient executors (all 3 aliases) via // and /live/
     for (line, expected_id, expected_val) in [
-        ("/x/1=1", "1", 1.0_f32),
-        ("/exec/2=true", "2", 1.0_f32),
-        ("/executors/3=off", "3", 0.0_f32),
+        ("//x/1=1", "1", 1.0_f32),
+        ("/live/x/dbo=1", "dbo", 1.0_f32),
+        ("//exec/2=true", "2", 1.0_f32),
+        ("//executors/3=off", "3", 0.0_f32),
     ] {
         match parse_one(line, &mut st) {
             SystemCommand::SetTransient {
                 target: SyncTarget::Executor { id },
                 value,
+                ease,
             } => {
                 assert_eq!(id, expected_id, "{}", line);
                 assert!((value - expected_val).abs() < 1e-5, "{}", line);
+                assert!(ease.is_none(), "{}", line);
             }
             other => panic!("{}: unexpected {:?}", line, other),
         }
     }
 
-    // Transient global
-    for (line, expected_name, expected_val) in [
-        ("/global/tempo=128", "tempo", 128.0_f32),
-        ("/Global/master=0.75", "master", 0.75_f32),
+    // Transient globals (short //name, /live/name, //global/name, optional /dur ease, % for master)
+    for (line, expected_name, expected_val, expected_ease) in [
+        ("//tempo=128", "tempo", 128.0_f32, None),
+        ("/live/tempo=128", "tempo", 128.0_f32, None),
+        ("//global/tempo=120", "tempo", 120.0_f32, None),
+        ("//master=0.75", "master", 0.75_f32, None),
+        (
+            "//master=50%/3s",
+            "master",
+            0.5_f32,
+            Some(EffectDuration::Seconds(ParamRef::Literal(3.0))),
+        ),
+        (
+            "//fx_size=80%/2b",
+            "fx_size",
+            80.0_f32,
+            Some(EffectDuration::Beats(ParamRef::Literal(2.0))),
+        ),
     ] {
         match parse_one(line, &mut st) {
             SystemCommand::SetTransient {
                 target: SyncTarget::GlobalParam { name },
                 value,
+                ease,
             } => {
                 assert_eq!(name, expected_name, "{}", line);
                 assert!((value - expected_val).abs() < 1e-5, "{}", line);
+                assert_eq!(ease, expected_ease, "{}", line);
             }
             other => panic!("{}: unexpected {:?}", line, other),
         }
@@ -2473,6 +2501,20 @@ fn test_b071_parse_path_commands() {
             &["kind"],
             "Color",
         ),
+        (
+            "/globals/fx_size=100",
+            StoreKind::Globals,
+            "fx_size",
+            &["default"],
+            "100",
+        ),
+        (
+            "/globals/fx_size/min=0",
+            StoreKind::Globals,
+            "fx_size",
+            &["min"],
+            "0",
+        ),
     ];
 
     for (line, exp_store, exp_id, exp_path, exp_val) in cases {
@@ -2497,23 +2539,44 @@ fn test_b071_parse_path_commands() {
         }
     }
 
-    // Invalid paths & values
+    // Single-slash /pb/1/level is treated strictly as a persisted store field (rejected by store_mut as unknown field), not transient
+    assert!(matches!(
+        parse_one("/pb/1/level=0.5", &mut st),
+        SystemCommand::SetStoreProperty {
+            store: StoreKind::Playbacks,
+            id,
+            path,
+            value,
+        } if id == "1" && path == vec!["level"] && value == "0.5"
+    ));
+
+    // Invalid paths & values (no special legacy treatment)
     for bad in [
         "/q/1/priority",
         "/",
+        "//",
         "//q/1/name=x",
         "/q//name=x",
         "/q/1/=x",
         "/q/1=foo",
         "/pb/1=0.5",
+        "/x/1=1",
+        "/global/tempo=128",
         "/global=128",
         "/global/a/b=1",
-        "/pb/1/level=1.5",
-        "/pb/1/level=-0.1",
-        "/pb/1/level=120%",
-        "/pb/1/level=abc",
-        "/pb/1/flash=2",
-        "/x/1=maybe",
+        "//global=128",
+        "//global/a/b=1",
+        "//pb/1/level=1.5",
+        "//pb/1/level=-0.1",
+        "//pb/1/level=120%",
+        "//pb/1/level=abc",
+        "//pb/1/flash=2",
+        "//x/1=maybe",
+        "//master=120%",
+        "//master=1.5",
+        "//fx_size=80/1s/2s",
+        "//fx_size=80/bad",
+        "/globals=10",
         "/f/1/name=x",
         "/patch/1/name=x",
         "/layouts/cues=x",
@@ -2531,6 +2594,7 @@ fn test_b071_parse_path_commands() {
     let mut resolver = |_p: &str, n: &str| n.to_string();
     assert!(parse_command("/q/1/priority=80", &mut st, &mut resolver).is_err());
     assert!(parse_command("/x/1/on_cmd=f1@50", &mut st, &mut resolver).is_err());
+    assert!(parse_command("//master=0", &mut st, &mut resolver).is_err());
 }
 
 #[test]
@@ -3371,4 +3435,194 @@ fn test_b092_parse_osc_commands() {
     let mut resolver = |_: &str, s: &str| s.to_string();
     assert!(parse_command("osc status", &mut st, &mut resolver).is_err());
     assert!(parse_command("osc reload", &mut st, &mut resolver).is_err());
+}
+
+#[test]
+fn test_b095_parse_named_fx_refs_and_roundtrip() {
+    use crate::engine::fx::{Easing, EffectDuration, EffectFn, MathOp, ParamRef, WaveShape};
+    use crate::settings::TimeUnit;
+
+    let parse_fx = |line: &str, unit: TimeUnit| -> (EffectSpec, String) {
+        let mut st = ParserState::default();
+        st.default_time_unit = unit;
+        let cmds = parse_command_line_with_state(line, &mut st)
+            .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+            .unwrap();
+        match &cmds[0] {
+            SystemCommand::AddCue {
+                cue: crate::engine::command::CueOrId::Cue(c),
+                ..
+            } => match &c.parsed_commands[0].cmd {
+                Command::At {
+                    value: AtValue::Effect(spec),
+                    ..
+                } => (spec.clone(), c.commands[0].clone()),
+                other => panic!("Expected At::Effect for `{}`, got {:?}", line, other),
+            },
+            other => panic!("Expected AddCue for `{}`, got {:?}", line, other),
+        }
+    };
+
+    // 1. Named $var refs under Beats default
+    let (spec, raw) = parse_fx(
+        "f1@fx(sine, h=$fx_size, w=$fx_width, t=$fx_time)",
+        TimeUnit::Beats,
+    );
+    assert_eq!(raw, "f1@fx(sine,h=$fx_size,w=$fx_width,t=$fx_time:b)");
+    assert_eq!(
+        spec.format_cli(),
+        "fx(sine,h=$fx_size,t=$fx_time:b,w=$fx_width)"
+    );
+    match spec.effect {
+        EffectFn::Wave {
+            shape,
+            height,
+            periodic,
+        } => {
+            assert_eq!(shape, WaveShape::Sine);
+            assert_eq!(height, ParamRef::Named("global.fx_size".into()));
+            assert_eq!(periodic.width, ParamRef::Named("global.fx_width".into()));
+            assert_eq!(
+                periodic.time,
+                EffectDuration::Beats(ParamRef::Named("global.fx_time".into()))
+            );
+        }
+        other => panic!("Expected Wave, got {:?}", other),
+    }
+
+    // 2. Default Seconds + explicit :b / :s overrides + explicit dotted global.* / pb.*
+    let (spec_s, raw_s) = parse_fx(
+        "f1@fx(sine, h=global.fx_size, w=pb.1, t=pb.3.value:b)",
+        TimeUnit::Seconds,
+    );
+    assert_eq!(raw_s, "f1@fx(sine,h=global.fx_size,w=pb.1,t=pb.3.value:b)");
+    assert_eq!(
+        spec_s.format_cli(),
+        "fx(sine,h=$fx_size,t=pb.3.value:b,w=pb.1)"
+    );
+    match spec_s.effect {
+        EffectFn::Wave {
+            height, periodic, ..
+        } => {
+            assert_eq!(height, ParamRef::Named("global.fx_size".into()));
+            assert_eq!(periodic.width, ParamRef::Named("pb.1".into()));
+            assert_eq!(
+                periodic.time,
+                EffectDuration::Beats(ParamRef::Named("pb.3.value".into()))
+            );
+        }
+        other => panic!("Expected Wave, got {:?}", other),
+    }
+
+    let (spec_def_s, raw_def_s) = parse_fx("f1@fx(sine, h=$fx_size, t=$fx_time)", TimeUnit::Seconds);
+    assert_eq!(raw_def_s, "f1@fx(sine,h=$fx_size,t=$fx_time:s)");
+    assert_eq!(
+        spec_def_s.effect.periodic().unwrap().time,
+        EffectDuration::Seconds(ParamRef::Named("global.fx_time".into()))
+    );
+
+    // 3. Positional shorthand + explicit :b before height
+    let (spec_pos, raw_pos) = parse_fx("f1@fx(sine, $fx_size, $fx_time)", TimeUnit::Beats);
+    assert_eq!(raw_pos, "f1@fx(sine,$fx_size,$fx_time:b)");
+    assert_eq!(spec_pos.format_cli(), "fx(sine,h=$fx_size,t=$fx_time:b)");
+
+    let (spec_exp, raw_exp) = parse_fx("f1@fx(sine, $fx_time:b, $fx_size)", TimeUnit::Seconds);
+    assert_eq!(raw_exp, "f1@fx(sine,$fx_time:b,$fx_size)");
+    assert_eq!(spec_exp.format_cli(), "fx(sine,h=$fx_size,t=$fx_time:b)");
+
+    // 4. Random and PresetChase with named refs + uncapped height/width > 100%
+    let (spec_rnd, raw_rnd) = parse_fx("f1@fx(rnd, h=$fx_size, t=$fx_time:s)", TimeUnit::Beats);
+    assert_eq!(raw_rnd, "f1@fx(rnd,h=$fx_size,t=$fx_time:s)");
+    assert!(matches!(
+        spec_rnd.effect,
+        EffectFn::Random {
+            ref height,
+            easing: Easing::Linear,
+            ..
+        } if *height == ParamRef::Named("global.fx_size".into())
+    ));
+
+    let (spec_chase, raw_chase) = parse_fx(
+        "f1@fx(chase, Red, Blue, mix=$fx_mix, w=pb.1, $fx_time)",
+        TimeUnit::Beats,
+    );
+    assert_eq!(raw_chase, "f1@fx(chase,Red,Blue,mix=$fx_mix,w=pb.1,$fx_time:b)");
+    assert_eq!(
+        spec_chase.format_cli(),
+        "fx(chase,Red,Blue,mix=$fx_mix,t=$fx_time:b,w=pb.1)"
+    );
+    assert_eq!(spec_chase.op, MathOp::Replace);
+
+    let (spec_over, _) = parse_fx("f1@fx(sine, h=150%, w=200%, t=2s)", TimeUnit::Beats);
+    match spec_over.effect {
+        EffectFn::Wave {
+            height, periodic, ..
+        } => {
+            assert_eq!(height, ParamRef::Literal(150.0));
+            assert_eq!(periodic.width, ParamRef::Literal(200.0));
+        }
+        other => panic!("Expected Wave, got {:?}", other),
+    }
+
+    // 5. Reject malformed named refs
+    let mut st = ParserState::default();
+    for bad in [
+        "f1@fx(sine, h=$123, t=1s)",
+        "f1@fx(sine, h=$, t=1s)",
+        "f1@fx(sine, h=pb.abc, t=1s)",
+        "f1@fx(sine, h=pb., t=1s)",
+        "f1@fx(sine, h=global., t=1s)",
+        "f1@fx(sine, h=50%, t=$x:q)",
+    ] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
+}
+
+#[test]
+fn test_b099_parse_quantize_transient_commands() {
+    use crate::input::SyncTarget;
+    let mut st = ParserState::default();
+    let parse_one = |line: &str, state: &mut ParserState| {
+        parse_command_line_with_state(line, state)
+            .unwrap_or_else(|e| panic!("Expected ok for `{}`: {}", line, e))
+            .unwrap()
+            .remove(0)
+    };
+
+    for (line, expected) in [
+        ("//quantize=off", 0.0_f32),
+        ("//quantize=0", 0.0),
+        ("//quantize=false", 0.0),
+        ("//quantize=1:2b", 0.5),
+        ("//quantize=1b", 1.0),
+        ("//quantize=true", 1.0),
+        ("//quantize=2b", 2.0),
+        ("//quantize=4b", 4.0),
+        ("/live/quantize=1b", 1.0),
+    ] {
+        assert_eq!(
+            parse_one(line, &mut st),
+            SystemCommand::SetTransient {
+                target: SyncTarget::GlobalParam {
+                    name: "quantize".to_string(),
+                },
+                value: expected,
+                ease: None,
+            },
+            "line={}",
+            line
+        );
+    }
+
+    for bad in ["//quantize=1b/2s", "//quantize=2s", "//quantize=-1b", "//quantize=bogus"] {
+        assert!(
+            parse_command_line_with_state(bad, &mut st).is_err(),
+            "Expected error for `{}`",
+            bad
+        );
+    }
 }

@@ -703,51 +703,73 @@ impl EffectEngine {
                                         }
                                     }
                                     FxParamPatch::Height(FxPatchValue::Absolute(v)) => {
-                                        match *amp {
-                                            ParamRef::Param(pid) => {
+                                        let is_owned = matches!(*amp, ParamRef::Param(pid) if self.registry.get_entry(pid).is_some_and(|en| en.category == super::registry::ParamCategory::Effect));
+                                        if is_owned {
+                                            if let ParamRef::Param(pid) = *amp {
                                                 if let Some(p) = self.registry.get_param(pid) {
                                                     p.store_without_timestamp(*v);
                                                 }
                                             }
-                                            _ => *amp = ParamRef::Literal(*v),
+                                        } else {
+                                            *amp = ParamRef::Literal(*v);
                                         }
                                     }
                                     FxParamPatch::Height(FxPatchValue::Multiply(m)) => {
                                         match amp {
                                             ParamRef::Literal(v) => *v *= *m,
                                             ParamRef::Param(pid) => {
-                                                if scaled_fx_params.insert(*pid) {
-                                                    if let Some(p) = self.registry.get_param(*pid) {
-                                                        let cur = p.load_base();
-                                                        p.store_without_timestamp(cur * *m);
+                                                let is_owned = self
+                                                    .registry
+                                                    .get_entry(*pid)
+                                                    .is_some_and(|en| en.category == super::registry::ParamCategory::Effect);
+                                                if is_owned {
+                                                    if scaled_fx_params.insert(*pid) {
+                                                        if let Some(p) = self.registry.get_param(*pid) {
+                                                            let cur = p.load_base();
+                                                            p.store_without_timestamp(cur * *m);
+                                                        }
                                                     }
+                                                } else {
+                                                    let cur = self.registry.load_computed(*pid);
+                                                    *amp = ParamRef::Literal(cur * *m);
                                                 }
                                             }
-                                            ParamRef::SubEffect(_) => {}
+                                            ParamRef::SubEffect(_) | ParamRef::Named(_) => {}
                                         }
                                     }
                                     FxParamPatch::Mix(FxPatchValue::Absolute(v)) if is_chase => {
-                                        match *amp {
-                                            ParamRef::Param(pid) => {
+                                        let is_owned = matches!(*amp, ParamRef::Param(pid) if self.registry.get_entry(pid).is_some_and(|en| en.category == super::registry::ParamCategory::Effect));
+                                        if is_owned {
+                                            if let ParamRef::Param(pid) = *amp {
                                                 if let Some(p) = self.registry.get_param(pid) {
                                                     p.store_without_timestamp(*v);
                                                 }
                                             }
-                                            _ => *amp = ParamRef::Literal(*v),
+                                        } else {
+                                            *amp = ParamRef::Literal(*v);
                                         }
                                     }
                                     FxParamPatch::Mix(FxPatchValue::Multiply(m)) if is_chase => {
                                         match amp {
                                             ParamRef::Literal(v) => *v *= *m,
                                             ParamRef::Param(pid) => {
-                                                if scaled_fx_params.insert(*pid) {
-                                                    if let Some(p) = self.registry.get_param(*pid) {
-                                                        let cur = p.load_base();
-                                                        p.store_without_timestamp(cur * *m);
+                                                let is_owned = self
+                                                    .registry
+                                                    .get_entry(*pid)
+                                                    .is_some_and(|en| en.category == super::registry::ParamCategory::Effect);
+                                                if is_owned {
+                                                    if scaled_fx_params.insert(*pid) {
+                                                        if let Some(p) = self.registry.get_param(*pid) {
+                                                            let cur = p.load_base();
+                                                            p.store_without_timestamp(cur * *m);
+                                                        }
                                                     }
+                                                } else {
+                                                    let cur = self.registry.load_computed(*pid);
+                                                    *amp = ParamRef::Literal(cur * *m);
                                                 }
                                             }
-                                            ParamRef::SubEffect(_) => {}
+                                            ParamRef::SubEffect(_) | ParamRef::Named(_) => {}
                                         }
                                     }
                                     FxParamPatch::Mix(_) => {}
@@ -761,14 +783,25 @@ impl EffectEngine {
                                             | EffectDuration::Beats(ParamRef::Literal(v)) => {
                                                 *v = (*v * *m).max(1e-4);
                                             }
-                                            EffectDuration::Seconds(ParamRef::Param(pid))
-                                            | EffectDuration::Beats(ParamRef::Param(pid)) => {
-                                                if scaled_fx_params.insert(*pid) {
-                                                    if let Some(p) = self.registry.get_param(*pid) {
-                                                        let cur = p.load_base();
-                                                        p.store_without_timestamp(
-                                                            (cur * *m).max(1e-4),
-                                                        );
+                                            EffectDuration::Seconds(p_ref @ ParamRef::Param(_))
+                                            | EffectDuration::Beats(p_ref @ ParamRef::Param(_)) => {
+                                                if let ParamRef::Param(pid) = *p_ref {
+                                                    let is_owned = self
+                                                        .registry
+                                                        .get_entry(pid)
+                                                        .is_some_and(|en| en.category == super::registry::ParamCategory::Effect);
+                                                    if is_owned {
+                                                        if scaled_fx_params.insert(pid) {
+                                                            if let Some(p) = self.registry.get_param(pid) {
+                                                                let cur = p.load_base();
+                                                                p.store_without_timestamp(
+                                                                    (cur * *m).max(1e-4),
+                                                                );
+                                                            }
+                                                        }
+                                                    } else {
+                                                        let cur = self.registry.load_computed(pid);
+                                                        *p_ref = ParamRef::Literal((cur * *m).max(1e-4));
                                                     }
                                                 }
                                             }
@@ -777,27 +810,38 @@ impl EffectEngine {
                                         reanchor_needed = true;
                                     }
                                     FxParamPatch::Width(FxPatchValue::Absolute(v)) => {
-                                        match periodic.width {
-                                            ParamRef::Param(pid) => {
+                                        let is_owned = matches!(periodic.width, ParamRef::Param(pid) if self.registry.get_entry(pid).is_some_and(|en| en.category == super::registry::ParamCategory::Effect));
+                                        if is_owned {
+                                            if let ParamRef::Param(pid) = periodic.width {
                                                 if let Some(p) = self.registry.get_param(pid) {
                                                     p.store_without_timestamp(*v);
                                                 }
                                             }
-                                            _ => periodic.width = ParamRef::Literal(*v),
+                                        } else {
+                                            periodic.width = ParamRef::Literal(*v);
                                         }
                                     }
                                     FxParamPatch::Width(FxPatchValue::Multiply(m)) => {
                                         match &mut periodic.width {
                                             ParamRef::Literal(v) => *v *= *m,
                                             ParamRef::Param(pid) => {
-                                                if scaled_fx_params.insert(*pid) {
-                                                    if let Some(p) = self.registry.get_param(*pid) {
-                                                        let cur = p.load_base();
-                                                        p.store_without_timestamp(cur * *m);
+                                                let is_owned = self
+                                                    .registry
+                                                    .get_entry(*pid)
+                                                    .is_some_and(|en| en.category == super::registry::ParamCategory::Effect);
+                                                if is_owned {
+                                                    if scaled_fx_params.insert(*pid) {
+                                                        if let Some(p) = self.registry.get_param(*pid) {
+                                                            let cur = p.load_base();
+                                                            p.store_without_timestamp(cur * *m);
+                                                        }
                                                     }
+                                                } else {
+                                                    let cur = self.registry.load_computed(*pid);
+                                                    periodic.width = ParamRef::Literal(cur * *m);
                                                 }
                                             }
-                                            ParamRef::SubEffect(_) => {}
+                                            ParamRef::SubEffect(_) | ParamRef::Named(_) => {}
                                         }
                                     }
                                     FxParamPatch::Phase(FxPatchValue::Absolute(p)) => {

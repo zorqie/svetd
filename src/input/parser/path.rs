@@ -1,5 +1,7 @@
 use crate::engine::command::SystemCommand;
+use crate::engine::fx::EffectDuration;
 use crate::input::{PlaybackSyncAction, SyncTarget};
+use crate::settings::TimeUnit;
 use crate::store::show::StoreKind;
 
 fn parse_finite_f32(s: &str) -> Result<f32, String> {
@@ -62,7 +64,56 @@ fn parse_playback_action(s: &str) -> Option<PlaybackSyncAction> {
     }
 }
 
-fn store_prop(store: StoreKind, segs: &[&str], value_raw: &str, usage: &str) -> Result<SystemCommand, String> {
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_global_value_and_ease(
+    name: &str,
+    value_raw: &str,
+    default_unit: TimeUnit,
+) -> Result<(f32, Option<EffectDuration>), String> {
+    let (val_str, ease) = if let Some((v, d)) = value_raw.split_once('/') {
+        if d.contains('/') {
+            return Err(format!("Invalid value/ease '{}'", value_raw));
+        }
+        let dur = EffectDuration::parse_str_with_default(d.trim(), default_unit)
+            .ok_or_else(|| format!("Invalid ease duration '{}'", d.trim()))?;
+        (v.trim(), Some(dur))
+    } else {
+        (value_raw.trim(), None)
+    };
+
+    let value = if name.eq_ignore_ascii_case("master") {
+        parse_level_01(val_str)?
+    } else if name.eq_ignore_ascii_case("quantize") {
+        if ease.is_some() {
+            return Err("Quantize cannot be eased".to_string());
+        }
+        let grid = crate::settings::QuantizeGrid::parse_str(val_str).ok_or_else(|| {
+            format!(
+                "Invalid quantize grid '{}' (expected off, 1:2b, 1b, 2b, 4b, ...)",
+                val_str
+            )
+        })?;
+        grid.to_beats_f32()
+    } else {
+        let num_str = val_str.strip_suffix('%').map(str::trim).unwrap_or(val_str);
+        parse_finite_f32(num_str)?
+    };
+    Ok((value, ease))
+}
+
+fn store_prop(
+    store: StoreKind,
+    segs: &[&str],
+    value_raw: &str,
+    usage: &str,
+) -> Result<SystemCommand, String> {
     if segs.len() < 3 {
         return Err(usage.to_string());
     }
@@ -74,12 +125,98 @@ fn store_prop(store: StoreKind, segs: &[&str], value_raw: &str, usage: &str) -> 
     })
 }
 
-pub(super) fn parse_path_command(line: &str) -> Result<SystemCommand, String> {
+fn parse_transient_path(
+    rest: &str,
+    lhs_trim: &str,
+    value_raw: &str,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
+    let segs: Vec<&str> = rest.split('/').map(str::trim).collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(format!("Invalid transient path '{}'", lhs_trim));
+    }
+
+    match segs[0].to_ascii_lowercase().as_str() {
+        "pb" | "playbacks" => {
+            if segs.len() != 3 {
+                return Err("Usage: //pb/<id>/<action>=<value>".to_string());
+            }
+            let Some(action) = parse_playback_action(segs[2]) else {
+                return Err(format!("Unknown playback action '{}'", segs[2]));
+            };
+            let value = if action == PlaybackSyncAction::Level {
+                parse_level_01(value_raw)?
+            } else {
+                parse_button_value(value_raw)?
+            };
+            Ok(SystemCommand::SetTransient {
+                target: SyncTarget::Playback {
+                    id: segs[1].to_string(),
+                    action,
+                },
+                value,
+                ease: None,
+            })
+        }
+        "x" | "exec" | "executors" => {
+            if segs.len() != 2 {
+                return Err("Usage: //x/<id>=<0|1>".to_string());
+            }
+            let value = parse_button_value(value_raw)?;
+            Ok(SystemCommand::SetTransient {
+                target: SyncTarget::Executor {
+                    id: segs[1].to_string(),
+                },
+                value,
+                ease: None,
+            })
+        }
+        "global" => {
+            if segs.len() != 2 {
+                return Err("Usage: //<name>=<value>[/<dur>]".to_string());
+            }
+            let (value, ease) = parse_global_value_and_ease(segs[1], value_raw, default_unit)?;
+            Ok(SystemCommand::SetTransient {
+                target: SyncTarget::GlobalParam {
+                    name: segs[1].to_string(),
+                },
+                value,
+                ease,
+            })
+        }
+        "live" | "globals" => Err(format!("Unknown transient path '{}'", lhs_trim)),
+        _ if segs.len() == 1 => {
+            let (value, ease) = parse_global_value_and_ease(segs[0], value_raw, default_unit)?;
+            Ok(SystemCommand::SetTransient {
+                target: SyncTarget::GlobalParam {
+                    name: segs[0].to_string(),
+                },
+                value,
+                ease,
+            })
+        }
+        _ => Err(format!("Unknown transient path '{}'", lhs_trim)),
+    }
+}
+
+pub(super) fn parse_path_command(
+    line: &str,
+    default_unit: TimeUnit,
+) -> Result<SystemCommand, String> {
     let Some((lhs, rhs)) = line.split_once('=') else {
         return Err("Path command requires '=value' (e.g. /q/1/priority=80)".to_string());
     };
 
     let lhs_trim = lhs.trim();
+    let value_raw = rhs.trim();
+
+    if let Some(rest) = lhs_trim
+        .strip_prefix("//")
+        .or_else(|| strip_prefix_ignore_ascii_case(lhs_trim, "/live/"))
+    {
+        return parse_transient_path(rest, lhs_trim, value_raw, default_unit);
+    }
+
     let Some(rest) = lhs_trim.strip_prefix('/') else {
         return Err(format!("Invalid path '{}'", lhs_trim));
     };
@@ -88,68 +225,19 @@ pub(super) fn parse_path_command(line: &str) -> Result<SystemCommand, String> {
         return Err(format!("Invalid path '{}'", lhs_trim));
     }
 
-    let value_raw = rhs.trim();
-
     match segs[0].to_ascii_lowercase().as_str() {
-        "global" => {
-            if segs.len() != 2 {
-                return Err("Usage: /global/<name>=<value>".to_string());
-            }
-            let value = parse_finite_f32(value_raw)?;
-            Ok(SystemCommand::SetTransient {
-                target: SyncTarget::GlobalParam {
-                    name: segs[1].to_string(),
-                },
-                value,
-            })
-        }
-        "pb" | "playbacks" => {
-            if segs.len() < 3 {
-                return Err("Usage: /pb/<id>/<field>=<value>".to_string());
-            }
-            if segs.len() == 3 {
-                if let Some(action) = parse_playback_action(segs[2]) {
-                    let value = if action == PlaybackSyncAction::Level {
-                        parse_level_01(value_raw)?
-                    } else {
-                        parse_button_value(value_raw)?
-                    };
-                    return Ok(SystemCommand::SetTransient {
-                        target: SyncTarget::Playback {
-                            id: segs[1].to_string(),
-                            action,
-                        },
-                        value,
-                    });
-                }
-            }
-            store_prop(
-                StoreKind::Playbacks,
-                &segs,
-                value_raw,
-                "Usage: /pb/<id>/<field>=<value>",
-            )
-        }
-        "x" | "exec" | "executors" => {
-            if segs.len() == 2 {
-                let value = parse_button_value(value_raw)?;
-                Ok(SystemCommand::SetTransient {
-                    target: SyncTarget::Executor {
-                        id: segs[1].to_string(),
-                    },
-                    value,
-                })
-            } else if segs.len() >= 3 {
-                store_prop(
-                    StoreKind::Executors,
-                    &segs,
-                    value_raw,
-                    "Usage: /x/<id>=<0|1> or /x/<id>/<field>=<value>",
-                )
-            } else {
-                Err("Usage: /x/<id>=<0|1> or /x/<id>/<field>=<value>".to_string())
-            }
-        }
+        "pb" | "playbacks" => store_prop(
+            StoreKind::Playbacks,
+            &segs,
+            value_raw,
+            "Usage: /pb/<id>/<field>=<value>",
+        ),
+        "x" | "exec" | "executors" => store_prop(
+            StoreKind::Executors,
+            &segs,
+            value_raw,
+            "Usage: /x/<id>/<field>=<value>",
+        ),
         "q" | "cues" => store_prop(
             StoreKind::Cues,
             &segs,
@@ -180,6 +268,23 @@ pub(super) fn parse_path_command(line: &str) -> Result<SystemCommand, String> {
             value_raw,
             "Usage: /p/<name>/<field>=<value>",
         ),
+        "globals" => {
+            if segs.len() == 2 {
+                Ok(SystemCommand::SetStoreProperty {
+                    store: StoreKind::Globals,
+                    id: segs[1].to_string(),
+                    path: vec!["default".to_string()],
+                    value: value_raw.to_string(),
+                })
+            } else {
+                store_prop(
+                    StoreKind::Globals,
+                    &segs,
+                    value_raw,
+                    "Usage: /globals/<name>[/<field>]=<value>",
+                )
+            }
+        }
         "f" | "patch" | "layouts" | "bindings" => Err(format!(
             "Store '/{}' is read-only via path commands in v1",
             segs[0]

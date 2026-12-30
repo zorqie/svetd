@@ -1,7 +1,7 @@
 use crate::engine::command::{FxControl, FxParamPatch, FxPatchValue};
 use crate::engine::fx::{
-    Easing, EffectDuration, EffectFn, EffectSpec, MathOp, ParamRef, PeriodicParams, PhaseSpread,
-    SubEffectSpec, WaveDirection, WaveShape,
+    parse_named_duration_ref, parse_named_param_ref, Easing, EffectDuration, EffectFn, EffectSpec,
+    MathOp, ParamRef, PeriodicParams, PhaseSpread, SubEffectSpec, WaveDirection, WaveShape,
 };
 use crate::settings::TimeUnit;
 
@@ -116,11 +116,30 @@ fn parse_phase_spread(s: &str) -> Option<PhaseSpread> {
 
 fn is_explicit_duration_token(s: &str, default_unit: TimeUnit) -> bool {
     let t = s.trim();
-    !t.is_empty()
-        && !starts_with_fx_open(t)
-        && !t.contains('/')
-        && (t.ends_with(['s', 'S', 'b', 'B']) || t.contains(':'))
+    if t.is_empty() || starts_with_fx_open(t) || t.contains('/') {
+        return false;
+    }
+    if (t.ends_with(['s', 'S', 'b', 'B']) || t.contains(':'))
         && EffectDuration::parse_str_with_default(t, default_unit).is_some()
+    {
+        return true;
+    }
+    (t.ends_with(":b") || t.ends_with(":B") || t.ends_with(":s") || t.ends_with(":S"))
+        && parse_named_duration_ref(t, default_unit).is_some()
+}
+
+fn normalize_fx_duration_token(val: &str, default_unit: TimeUnit) -> String {
+    let t = val.trim();
+    if let Some(dur) = parse_named_duration_ref(t, default_unit) {
+        if t.ends_with(":b") || t.ends_with(":B") || t.ends_with(":s") || t.ends_with(":S") {
+            return t.to_string();
+        }
+        return match dur {
+            EffectDuration::Beats(_) => format!("{}:b", t),
+            EffectDuration::Seconds(_) => format!("{}:s", t),
+        };
+    }
+    normalize_duration_token(t, default_unit)
 }
 
 fn normalize_fx_param_token(val: &str, default_unit: TimeUnit) -> String {
@@ -177,7 +196,7 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 if parse_multiplier(v).is_some() {
                     out_args.push(arg.clone());
                 } else {
-                    out_args.push(format!("{}={}", k, normalize_duration_token(v, default_unit)));
+                    out_args.push(format!("{}={}", k, normalize_fx_duration_token(v, default_unit)));
                 }
             } else if matches!(kl.as_str(), "h" | "height" | "w" | "width" | "m" | "mix") {
                 if parse_multiplier(v).is_some() {
@@ -202,15 +221,16 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 out_args.push(arg.clone());
             } else if is_explicit_duration_token(arg, default_unit) && !seen_dur {
                 seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
+                out_args.push(normalize_fx_duration_token(arg, default_unit));
             } else if preset_count >= 2
                 && !seen_dur
                 && !arg.contains('/')
                 && !starts_with_fx_open(arg)
-                && EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+                && (EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+                    || parse_named_duration_ref(arg, default_unit).is_some())
             {
                 seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
+                out_args.push(normalize_fx_duration_token(arg, default_unit));
             } else {
                 preset_count += 1;
                 out_args.push(arg.clone());
@@ -224,14 +244,14 @@ pub(super) fn normalize_fx_call(input: &str, default_unit: TimeUnit) -> String {
                 out_args.push(arg.clone());
             } else if is_explicit_duration_token(arg, default_unit) && !seen_dur {
                 seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
+                out_args.push(normalize_fx_duration_token(arg, default_unit));
             } else if pos_num_count >= 1
                 && !arg.contains('/')
                 && !starts_with_fx_open(arg)
                 && !seen_dur
             {
                 seen_dur = true;
-                out_args.push(normalize_duration_token(arg, default_unit));
+                out_args.push(normalize_fx_duration_token(arg, default_unit));
             } else {
                 pos_num_count += 1;
                 out_args.push(normalize_fx_param_token(arg, default_unit));
@@ -382,6 +402,9 @@ fn parse_param_ref(
         });
         return Some(ParamRef::SubEffect(subs.len() - 1));
     }
+    if let Some(named) = parse_named_param_ref(val) {
+        return Some(ParamRef::Named(named));
+    }
     val.replace('%', "").trim().parse::<f32>().ok().map(ParamRef::Literal)
 }
 
@@ -401,6 +424,9 @@ fn parse_duration_param(
         return Some(EffectDuration::Seconds(ParamRef::SubEffect(
             subs.len() - 1,
         )));
+    }
+    if let Some(dur) = parse_named_duration_ref(val, default_unit) {
+        return Some(dur);
     }
     EffectDuration::parse_str_with_default(val, default_unit)
 }
@@ -845,7 +871,8 @@ fn parse_chase_spec(args: &[String], default_unit: TimeUnit) -> Option<EffectSpe
                 && acc.time.is_none()
                 && !arg.contains('/')
                 && !starts_with_fx_open(arg)
-                && EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+                && (EffectDuration::parse_str_with_default(arg, default_unit).is_some()
+                    || parse_named_duration_ref(arg, default_unit).is_some())
             {
                 acc.time = Some(parse_duration_param(arg, default_unit, &mut sub_effects)?);
             } else {

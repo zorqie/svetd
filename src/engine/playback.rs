@@ -157,6 +157,14 @@ impl PlaybackManager {
         )
     }
 
+    pub fn lists_for_origin(&self, origin: &Origin) -> Vec<String> {
+        self.active_lists
+            .iter()
+            .filter(|(_, a)| &a.origin() == origin)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     pub fn stop_lists_for_origin(&mut self, origin: &Origin) {
         self.pending_triggers
             .retain(|p| p.origin_override.as_ref() != Some(origin));

@@ -64,6 +64,21 @@ fn parse_opt_duration(
     }
 }
 
+fn parse_opt_quantize(s: &str) -> Result<Option<crate::settings::QuantizeGrid>, String> {
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        crate::settings::QuantizeGrid::parse_str(s)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "Invalid quantize grid '{}' (expected off, 1:2b, 1b, 2b, 4b, ...)",
+                    s
+                )
+            })
+    }
+}
+
 fn parse_1based_index(s: &str, len: usize, label: &str) -> Result<usize, String> {
     let idx = s
         .parse::<usize>()
@@ -171,6 +186,7 @@ fn validate_exec_cmd_opt(s: &str, parse_ctx: &ParserState) -> Result<Option<Stri
         default_time_unit: parse_ctx.default_time_unit,
         fixture_cells: parse_ctx.fixture_cells.clone(),
         fixtures: parse_ctx.fixtures.clone(),
+        universe_count: parse_ctx.universe_count,
         ..Default::default()
     };
     match parse_command_line_with_state(s, &mut local_state)? {
@@ -241,6 +257,7 @@ pub(crate) fn apply_store_property(
         StoreKind::Executors => apply_executor(show, parse_ctx, id, path, value, default_unit),
         StoreKind::Effects => apply_effect(show, id, path, value, default_unit),
         StoreKind::Presets => apply_preset(show, id, path, value),
+        StoreKind::Globals => apply_global(show, id, path, value),
         StoreKind::Patch | StoreKind::Layouts | StoreKind::Bindings => Err(format!(
             "Store '{}' is read-only via path commands in v1",
             store.filename()
@@ -314,6 +331,15 @@ fn apply_cue(
                         .ok_or_else(|| format!("Cue '{}' not found", id))?;
                     cue.override_times = v;
                 }
+                "quantize" => {
+                    let v = parse_opt_quantize(value)?;
+                    let mut store = show.cues.write().unwrap();
+                    let cue = store
+                        .cues
+                        .get_mut(id)
+                        .ok_or_else(|| format!("Cue '{}' not found", id))?;
+                    cue.quantize = v;
+                }
                 _ => return Err(format!("Unknown cue field '{}'", field)),
             }
             Ok(())
@@ -328,6 +354,7 @@ fn apply_cue(
                 effect_store: parse_ctx.effect_store.clone(),
                 default_time_unit: default_unit,
                 fixture_cells: parse_ctx.fixture_cells.clone(),
+                universe_count: parse_ctx.universe_count,
                 ..Default::default()
             };
             let mut dummy_resolver = |p: &str, n: &str| {
@@ -431,6 +458,15 @@ fn apply_cuelist(
                         .get_mut(id)
                         .ok_or_else(|| format!("CueList '{}' not found", id))?;
                     list.override_times = v;
+                }
+                "quantize" => {
+                    let v = parse_opt_quantize(value)?;
+                    let mut store = show.cuelists.write().unwrap();
+                    let list = store
+                        .lists
+                        .get_mut(id)
+                        .ok_or_else(|| format!("CueList '{}' not found", id))?;
+                    list.quantize = v;
                 }
                 _ => return Err(format!("Unknown cuelist field '{}'", field)),
             }
@@ -672,6 +708,11 @@ fn apply_executor(
     value: &str,
     default_unit: TimeUnit,
 ) -> Result<(), String> {
+    let id = if crate::store::executor_store::is_system_executor_id(id) {
+        crate::store::executor_store::DBO_EXECUTOR_ID
+    } else {
+        id
+    };
     let [field] = path.iter().map(String::as_str).collect::<Vec<_>>()[..] else {
         return Err(format!(
             "Invalid executor path '/x/{}/{}'",
@@ -743,6 +784,15 @@ fn apply_executor(
                 .get_mut(id)
                 .ok_or_else(|| format!("Executor '{}' not found", id))?;
             exec.priority = v;
+        }
+        "quantize" => {
+            let v = parse_opt_quantize(value)?;
+            let mut store = show.executors.write().unwrap();
+            let exec = store
+                .executors
+                .get_mut(id)
+                .ok_or_else(|| format!("Executor '{}' not found", id))?;
+            exec.quantize = v;
         }
         _ => return Err(format!("Unknown executor field '{}'", field)),
     }
@@ -836,5 +886,99 @@ fn apply_preset(show: &Show, id: &str, path: &[String], value: &str) -> Result<(
             id,
             path.join("/")
         )),
+    }
+}
+
+fn apply_global(show: &Show, id: &str, path: &[String], value: &str) -> Result<(), String> {
+    crate::store::global_store::validate_user_global_name(id)?;
+    let [field] = path.iter().map(String::as_str).collect::<Vec<_>>()[..] else {
+        return Err(format!(
+            "Invalid global path '/globals/{}/{}'",
+            id,
+            path.join("/")
+        ));
+    };
+    let mut store = show.globals.write().unwrap();
+    match field.to_ascii_lowercase().as_str() {
+        "default" => {
+            let v = parse_finite_f32(value, "default")?;
+            if let Some(existing_key) = store.resolve_name(id).map(str::to_string) {
+                let cfg = store.globals.get_mut(&existing_key).unwrap();
+                if let Some(lo) = cfg.min {
+                    if v < lo {
+                        return Err(format!(
+                            "Global '{}' default ({}) is below min ({})",
+                            existing_key, v, lo
+                        ));
+                    }
+                }
+                if let Some(hi) = cfg.max {
+                    if v > hi {
+                        return Err(format!(
+                            "Global '{}' default ({}) is above max ({})",
+                            existing_key, v, hi
+                        ));
+                    }
+                }
+                cfg.default = v;
+            } else {
+                store.globals.insert(
+                    id.to_string(),
+                    crate::store::global_store::GlobalParamConfig {
+                        default: v,
+                        min: None,
+                        max: None,
+                    },
+                );
+            }
+            Ok(())
+        }
+        "min" => {
+            let existing_key = store
+                .resolve_name(id)
+                .map(str::to_string)
+                .ok_or_else(|| format!("Global '{}' not found", id))?;
+            let new_min = if value.is_empty() {
+                None
+            } else {
+                Some(parse_finite_f32(value, "min")?)
+            };
+            let cfg = store.globals.get_mut(&existing_key).unwrap();
+            if let (Some(lo), Some(hi)) = (new_min, cfg.max) {
+                if lo > hi {
+                    return Err(format!(
+                        "Global '{}' min ({}) cannot exceed max ({})",
+                        existing_key, lo, hi
+                    ));
+                }
+            }
+            cfg.min = new_min;
+            cfg.default = cfg.clamp(cfg.default);
+            Ok(())
+        }
+        "max" => {
+            let existing_key = store
+                .resolve_name(id)
+                .map(str::to_string)
+                .ok_or_else(|| format!("Global '{}' not found", id))?;
+            let new_max = if value.is_empty() {
+                None
+            } else {
+                Some(parse_finite_f32(value, "max")?)
+            };
+            let cfg = store.globals.get_mut(&existing_key).unwrap();
+            if let (Some(lo), Some(hi)) = (cfg.min, new_max) {
+                if lo > hi {
+                    return Err(format!(
+                        "Global '{}' max ({}) cannot be less than min ({})",
+                        existing_key, hi, lo
+                    ));
+                }
+            }
+            cfg.max = new_max;
+            cfg.default = cfg.clamp(cfg.default);
+            Ok(())
+        }
+        _ => Err(format!("Unknown global field '{}'", field)),
     }
 }

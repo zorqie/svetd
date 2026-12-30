@@ -41,6 +41,8 @@ pub struct Cue {
     pub ease_out: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub override_times: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<crate::settings::QuantizeGrid>,
     #[serde(default, alias = "raw_commands", skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// Interpreted at load time from `commands`. Never serialized.
@@ -61,6 +63,7 @@ impl Cue {
             hold: None,
             ease_out: None,
             override_times: false,
+            quantize: None,
             commands: Vec::new(),
             parsed_commands,
         }

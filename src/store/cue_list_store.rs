@@ -92,6 +92,8 @@ pub struct CueList {
     pub ease_out: Option<EffectDuration>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub override_times: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<crate::settings::QuantizeGrid>,
     pub cues: Vec<CueListStepConfig>,
 }
 

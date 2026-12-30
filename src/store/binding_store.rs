@@ -50,6 +50,7 @@ pub enum ButtonBinding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_release: Option<String>,
     },
+    GlobalTap,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -137,8 +138,12 @@ mod tests {
                 on_release: Some("stop q88".into()),
             },
         );
+        store
+            .buttons
+            .insert("ch1.btn.4".into(), ButtonBinding::GlobalTap);
 
         let json = store.to_json_string().unwrap();
+        assert!(json.contains("\"global_tap\""));
         let reloaded = BindingStore::from_json_str(&json).unwrap();
         assert_eq!(reloaded, store);
 
@@ -152,7 +157,7 @@ mod tests {
         );
         assert_eq!(
             buttons,
-            ["ch1.btn.1", "ch1.btn.2", "ch1.btn.3"]
+            ["ch1.btn.1", "ch1.btn.2", "ch1.btn.3", "ch1.btn.4"]
                 .into_iter()
                 .map(String::from)
                 .collect::<HashSet<_>>()

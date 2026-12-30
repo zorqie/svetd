@@ -68,3 +68,9 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+
+## 5. Discovered Issues
+
+See [knowledge/discovered_issues.md](knowledge/discovered_issues.md):
+- **Non-blocking bugs** discovered during unrelated work: log them in `knowledge/discovered_issues.md` instead of expanding the current diff; address them after the current sprint finishes, and block starting the next sprint until every `Open` entry is `Resolved` or `Deferred`.
+- **Blocking bugs** discovered during the current work item: stop immediately, ask for confirmation, and add the fix to the current work item's scope before continuing.

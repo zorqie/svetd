@@ -23,6 +23,8 @@ pub struct Executor {
 
     #[serde(default = "default_priority")]
     pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantize: Option<crate::settings::QuantizeGrid>,
 
 }
 

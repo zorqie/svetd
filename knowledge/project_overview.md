@@ -1,6 +1,7 @@
 # svetd + svet-i — Project Overview & Development Plan
 
-> **Goal**: Headless, standards-based DMX lighting control engine for small-scale rigs (up to 4 Art-Net universes). Scriptable, OSC/MIDI/WebSocket controllable, with a companion web UI.
+> **Updated:** 2026-12-30  
+> **Goal:** Headless, cross-platform (Windows / Linux / Raspberry Pi) standards-based DMX lighting control engine for small-scale rigs (4 universes default, up to 32). Scriptable and WebSocket/MIDI/OSC controllable, with a companion `svet-i` web UI.
 
 ---
 
@@ -11,8 +12,8 @@
 3. [Implementation Status](#3-implementation-status)
 4. [Comparison with Professional Consoles](#4-comparison-with-professional-consoles)
 5. [Named Parameter System — Current State](#5-named-parameter-system--current-state)
-6. [Forward Plan: Where to Go Next](#6-forward-plan-where-to-go-next)
-7. [Proposed Feature: Named Global Parameters & Palettes](#7-proposed-feature-named-global-parameters--palettes)
+6. [Revised Forward Plan (Roadmap)](#6-revised-forward-plan-roadmap)
+7. [Design Notes for Upcoming Sprint Topics](#7-design-notes-for-upcoming-sprint-topics)
 
 ---
 
@@ -21,499 +22,430 @@
 ```mermaid
 graph TD
     subgraph Input
-        CLI[CLI / stdin<br/>cli.rs]
-        Web[Web Server<br/>web.rs · axum + socket.io]
-        OSC[OSC Listener<br/>osc.rs · UDP]
-        MIDI[MIDI Listener<br/>midi.rs · midir]
+        CLI["CLI / stdin<br/>cli.rs"]
+        Web["Web Server<br/>web.rs · axum + socket.io :7838"]
+        OSC["OSC Listener<br/>osc/ · config/osc.json :8001"]
+        MIDI["MIDI Listener<br/>midi/ · config/midi.json + surfaces/"]
     end
 
-    subgraph "Command Bus"
-        SysTx[SystemCommand channel]
-        InputTx[InputCommand channel<br/>SetLevel / SetButton]
+    subgraph "EngineBus (bus.rs)"
+        CmdTx["commands channel<br/>Vec&lt;SystemCommand&gt;"]
+        InputTx["inputs channel<br/>InputCommand"]
+        EventsTx["events broadcast<br/>EngineEvent"]
+        SyncTx["sync broadcast<br/>SyncEvent"]
+        DmxBuf["dmx RwLock<br/>Vec&lt;[u8; 512]&gt; (4 universes)"]
+        StateSnap["state RwLock<br/>LiveSnapshot"]
     end
 
-    subgraph "Engine Thread (mod.rs)"
-        Exec[Command Executor<br/>cue / workspace logic]
-        LW[LiveWorkspace<br/>priority + LTP merge]
-        PGM[Programmer Workspace]
-        BLIND[Blind Workspace]
+    subgraph "Engine Core (engine/)"
+        Router["Input Router (mod.rs)<br/>bindings + Direct + Grid"]
+        Proc["CommandProcessor<br/>processor.rs"]
+        StoreMut["Store Mutator<br/>store_mut.rs ( /...=... )"]
+        LW["LiveWorkspace<br/>priority + LTP + seq"]
+        PGM["Programmer / Blind<br/>Workspaces"]
     end
 
-    subgraph Stores
-        CueStore[CueStore · cues.json]
-        CueListStore[CueListStore · cue_lists.json]
-        PresetStore[PresetStore · presets.json]
-        GroupStore[GroupStore · groups.json]
-        LayoutStore[LayoutStore · layout.json]
-        PlaybackStore[PlaybackStore · playbacks.json]
-        ExecutorStore[ExecutorStore · executors.json]
+    subgraph "Show Stores (store/show.rs · .zip / dir reload)"
+        ShowCfg["config/show/*<br/>patch · cues · cuelists · presets · groups<br/>effects · playbacks · executors · bindings<br/>layouts/*.json"]
     end
 
-    subgraph "Effects Engine (fx/)"
-        EE[EffectEngine<br/>slot-major evaluation]
-        PR[ParamRegistry<br/>flat O(1) lookup]
-        FxTypes["EffectFn: Static, Fade,<br/>Cycle, Random, Follow"]
+    subgraph "Effects Engine (engine/fx/)"
+        EE["EffectEngine<br/>slot-major evaluation"]
+        PR["ParamRegistry<br/>flat O(1) lookup"]
+        FxTypes["EffectFn: Static · Ease · Wave<br/>Random/Rnd0 · PresetChase · Follow"]
     end
 
-    subgraph "Parameter Layer (param/)"
-        FP[FloatParam<br/>atomic f32 base + fx]
-        PB[Playback Params<br/>PB1..30 faders]
+    subgraph "Parameter & Timing Layer"
+        FP["FloatParam<br/>atomic f32 + (priority, seq) key"]
+        PB["Playbacks (1..N)<br/>fader + boundary triggers"]
+        Timer["Timer (timing.rs)<br/>Ableton Link (cross-platform)"]
     end
 
     subgraph "Output (output/)"
-        ArtNet[Art-Net Sender<br/>artnet.rs · ~40Hz UDP]
+        OutMgr["OutputManager<br/>config/outputs.json"]
+        ArtNet["Art-Net Drivers (~40 Hz UDP)<br/>sACN & Pi dmx_serial planned"]
     end
 
-    subgraph "Timing (timing.rs)"
-        Timer[Timer · Ableton Link<br/>tap tempo · BPM]
-    end
-
-    CLI --> SysTx
-    Web --> SysTx
+    CLI --> CmdTx
+    Web --> CmdTx
     Web --> InputTx
     OSC --> InputTx
     MIDI --> InputTx
 
-    InputTx -->|SetLevel/SetButton| Exec
-    SysTx --> Exec
+    InputTx --> Router
+    Router --> CmdTx
+    Router --> SyncTx
+    Router --> FP
+    Router --> Timer
 
-    Exec --> LW
-    Exec --> PGM
-    Exec --> BLIND
+    CmdTx --> Proc
+    Proc --> StoreMut
+    Proc --> LW
+    Proc --> PGM
+    Proc --> EventsTx
+    Proc --> StateSnap
     LW --> FP
-
-    Exec --> EE
-    EE --> PR
-    PR --> FP
-    FP --> ArtNet
+    Proc --> EE
+    ShowCfg --> Proc
+    ShowCfg --> Router
 
     Timer --> EE
-    Stores --> Exec
+    EE --> PR
+    PR --> FP
+    FP --> DmxBuf
+    DmxBuf --> OutMgr
+    OutMgr --> ArtNet
+
+    EventsTx --> Web
+    SyncTx --> Web
+    DmxBuf --> Web
+    StateSnap --> Web
 
     subgraph "Frontend (svet-i/)"
-        UI[Inferno.js SPA<br/>socket.io client]
+        UI["Inferno.js SPA<br/>socket.io client"]
     end
-    UI <-->|WebSocket + POST /console| Web
+    UI <-->|"WebSocket + POST /console"| Web
 ```
 
-### Threading Model
+### Threading & Lifecycle Model
 
-| Thread | Responsibility | Tick Rate |
+| Thread | Responsibility | Rate / Mode |
 |---|---|---|
-| Main | Init, load config, start all threads | once |
-| Render | `effect_engine.tick()` → fixture `render()` → DMX buffer | ~50 Hz |
-| Art-Net Output | Read DMX buffer → UDP Art-Net packet | ~40 Hz |
-| Engine/Command | Process `SystemCommand` queue — workspace, cue, LTP logic | event-driven |
-| Input Dispatch | Route `InputCommand` (SetLevel/SetButton) to playbacks/sync | event-driven |
-| CLI | Read stdin → parse → `SystemCommand` | blocking read |
-| Web (Tokio) | axum HTTP + socket.io WebSocket | async |
-| OSC | UDP receive → `InputCommand` | blocking recv |
-| MIDI | midir callback → `InputCommand` | callback |
-| Timing | Ableton Link sync → BPM/beat | ~60 Hz |
+| Main | Settings load, `Engine::start()`, Tokio signal handler (`Ctrl-C`, Unix `SIGTERM`, CLI `quit`), graceful join (2nd `Ctrl-C` forces exit) | Lifecycle |
+| Render | Deadline-based `Timer::tick` → `EffectEngine::tick` → `render_frame` (all universes) → `SharedDmx` (no spin-sleep under lock) | 50 Hz (20 ms period) |
+| Art-Net Output(s) | Per-output worker thread reading `[u8; 512]` snapshots from `SharedDmx` | Configurable (~40 Hz) |
+| Command | `CommandProcessor::advance()` + `SystemCommand` queue + deadline scheduling | Event + deadline driven |
+| Input Router | Routes `InputCommand` (`SetLevel`/`SetButton`/`Direct`/`Grid`) via `bindings.json` and `LayoutStore` | Event-driven |
+| CLI | Reads stdin lines → `parse_command_line()` → `SystemCommand` (`quit`/`exit` triggers clean shutdown; EOF keeps headless daemon alive) | Blocking read |
+| Web (Tokio) | `axum` HTTP (`POST /console`) + `socketioxide` (`init`, `live`, `pgm`, `sync`, room-gated `dmx:1..N`, `warn`, `info`) | Async |
+| OSC (`OscManager`) | Single UDP listener with 200 ms read timeout + `config/osc.json` rule mapper | Blocking recv |
+| MIDI (`MidiManager`) | `midir` callbacks per configured device + `config/surfaces/*.json` | Callback |
+
+*Cross-platform note:* Shutdown coordinates via `tokio::sync::watch::channel<bool>`, explicitly disconnects MIDI ports, disables `AblLink`, stops `axum`/Socket.IO/OSC/Art-Net cleanly, and joins all worker threads. On Windows MSVC, [`.cargo/config.toml`](../.cargo/config.toml) sets `/EHsc` for `rusty_link` so C++ stack unwinding closes UDP sockets on failed interface retries (fixing a 43k-handle overnight leak).
 
 ---
 
 ## 2. Module Reference
 
-### `src/` — Root
+### `src/` — Root & Binary
 
 | File | Role | Status |
 |---|---|---|
-| [`main.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/main.rs) | Entry point, settings load, engine init + start | ✅ Complete |
-| [`settings.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/settings.rs) | Config via files + env vars (`SVETD__` prefix) | ✅ Complete |
-| [`timing.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/timing.rs) | `Timer` with Ableton Link integration, tap tempo, fade modes | ✅ Functional — tap/BPM change exposed internally only |
-| [`cpu_meter.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/cpu_meter.rs) | CPU usage utility | ⚠️ Utility, unused |
+| [`src/main.rs`](../src/main.rs) | Entry point, settings load, engine startup, `Ctrl-C`/`SIGTERM`/CLI graceful shutdown | ✅ Complete |
+| [`src/lib.rs`](../src/lib.rs) | Library crate entry | ✅ Complete |
+| [`src/settings.rs`](../src/settings.rs) | Layered config (`config/default`, `config/local`, `SVETD__` env vars) | ✅ Complete |
+| [`src/timing.rs`](../src/timing.rs) | `Timer` wrapping Ableton Link (`SessionState` reused on render thread; `limit_fps` removed) | ✅ Link sync works; Tap Tempo & `global.tempo` sync missing |
+| [`src/bin/list_midi.rs`](../src/bin/list_midi.rs) | Utility binary to list attached MIDI ports | ✅ Complete |
 
----
+*(Removed: `cpu_meter.rs` and `sysinfo` dependency — future lightweight metrics tracked as `G55`.)*
 
 ### `src/param/` — Parameter Layer
 
-The atomic building block. Every controllable value in the system is a `FloatParam`.
-
 | File | Role | Status |
 |---|---|---|
-| [`mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/param/mod.rs) | `FloatParam` (atomic `f32` base+fx), `Params` map, `PARAM_MAP` global | ✅ Complete |
-| [`playback.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/param/playback.rs) | `Playback` struct: fader + value params, boundary events (Go/Stop on level cross), flash | ✅ Complete |
-| [`executor.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/param/executor.rs) | `Executor` and `ExecutorPage` types for grid-based button executors | ✅ Structural |
-
-**Key design**: `FloatParam` stores a `base_val` (set by engine/LTP logic) and an `fx_val` + `fx_method` (set by EffectEngine at 50Hz). The render thread reads `load()` which combines them. The `last_updated` timestamp is used for LTP conflict resolution between raw channels and fixture params — **not** for effect precedence.
-
----
+| [`src/param/mod.rs`](../src/param/mod.rs) | `FloatParam` (atomic `f32` base + fx + packed `(priority, seq)` merge key) | ✅ Complete |
+| [`src/param/playback.rs`](../src/param/playback.rs) | Numeric `Playback` structs: fader + value params, `at_min`/`at_max`/`below_max`/`above_min`, flash | ✅ Complete |
+| [`src/param/executor.rs`](../src/param/executor.rs) | `Executor` definitions (pages moved to `LayoutStore`) | ✅ Complete |
 
 ### `src/engine/` — Core Engine
 
 | File | Role | Status |
 |---|---|---|
-| [`mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/mod.rs) | Main coordination: workspace management, command dispatch, LTP merge, target resolution | ✅ Complete |
-| [`command.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/command.rs) | `Command` enum (SetLevel, SetColor, SetPosition, SetStrobe, StartEffect, StopEffect, IncludeCue, ExcludeCue), `SystemCommand` enum | ✅ Complete |
-| [`fixture.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fixture.rs) | `Fixture`: OFL profile loading, parameter map, `handle_command()`, `render()` to DMX buffer | ✅ Complete |
-| [`profile.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/profile.rs) | OFL-format JSON profile loader | ✅ Complete |
-| [`patch.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/patch.rs) | Loads `patch.json` → fixture address + profile mappings | ✅ Complete |
-| [`target.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/target.rs) | `Target` enum: Channels, Fixtures, Groups, Mixed, WithParameters | ✅ Complete |
-| [`workspace.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/workspace.rs) | `LiveWorkspace` (priority+LTP merge), `ProgrammerWorkspace`, `Origin` enum | ✅ Complete |
-| [`playback.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/playback.rs) | `PlaybackManager`: advances cue lists on beat ticks, holds, step sequencing | ✅ Functional |
+| [`src/engine/mod.rs`](../src/engine/mod.rs) | `Engine`, `EngineHandle`, `render_frame` (multi-universe), input router (`apply_param`, `route_input_command`) | ✅ Complete |
+| [`src/engine/bus.rs`](../src/engine/bus.rs) | `EngineBus` (`commands`, `inputs`, `events`, `sync`, multi-universe `SharedDmx`, `state`) | ✅ Complete |
+| [`src/engine/command.rs`](../src/engine/command.rs) | `Command`, `SystemCommand` (playback, workspace, store, `midi`/`osc`/`output` commands) | ✅ Complete (split tracked as `G1`) |
+| [`src/engine/events.rs`](../src/engine/events.rs) | `EngineEvent`, `LifecycleState`, `LiveSnapshot` | ✅ Complete |
+| [`src/engine/fixture.rs`](../src/engine/fixture.rs) | `Fixture`: pre-compiled OFL profiles, 16-bit (`fineChannelAliases`), `null` slots, matrix `Cell`s, cached `has_physical_dimmer`, `universe` | ✅ OFL Phase 1 complete (Phase 2 in `G2`) |
+| [`src/engine/profile.rs`](../src/engine/profile.rs) | Open Fixture Library JSON loader | ✅ Complete |
+| [`src/engine/patch.rs`](../src/engine/patch.rs) | `PatchStore` (`patch.json`) with 1-based `universe` (default `1`) and boundary warnings | ✅ Complete |
+| [`src/engine/target.rs`](../src/engine/target.rs) | `Target` (left-to-right ordered `Mixed`, `<u1>u<ch>`, cell/group selectors, `*N[+K]`, `-` exclusions) | ✅ Complete |
+| [`src/engine/workspace.rs`](../src/engine/workspace.rs) | `LiveWorkspace` (priority + LTP + `Deadline::AtBeat`), `ProgrammerWorkspace` / `Blind`, effect-preserving dedup | ✅ Complete |
+| [`src/engine/playback.rs`](../src/engine/playback.rs) | `PlaybackManager`: cue-list step sequencing, R2 timing layering, drift-free timers, tracking vs `release_on_advance` | ✅ Complete |
+| [`src/engine/processor.rs`](../src/engine/processor.rs) | `CommandProcessor`: cue/effect scheduling (`TimedEffectEntry`), `FxControl` scoping, reload, store mutations (`processor_tests.rs` holds 77 unit tests) | ✅ Complete |
+| [`src/engine/store_mut.rs`](../src/engine/store_mut.rs) | Typed 1-based `/store/id/field=value` mutations across the 7 hot-mutable stores (live-empty guard) | ✅ Complete |
 
 #### `src/engine/fx/` — Effects Engine
 
-The unified effects engine, designed per `effects_engine_design_final.md`. **All phases implemented.**
-
 | File | Role | Status |
 |---|---|---|
-| [`types.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/types.rs) | `MathOp`, `Easing`, `RandomState`, `ParamRef`, `EffectDuration`, `ParamId`, `EffectId`, `EffectSpec`, `SubEffectSpec` | ✅ Complete |
-| [`registry.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/registry.rs) | `ParamRegistry`: flat Vec of `ParamEntry`, O(1) by `ParamId`, string lookup for CLI | ✅ Complete |
-| [`instance.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/instance.rs) | `EffectFn` (Static/Fade/Cycle/Random/Follow), `EffectInstance`, `EffectState`, `TickContext` | ✅ Complete |
-| [`engine.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/engine.rs) | `EffectEngine`: slot-major evaluation, `add_effect()`, `clear_effects_for()`, `remove_origin()`, cycle detection, Fade retirement, Follow history ring | ✅ Complete |
-| [`mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/mod.rs) | Re-exports | ✅ |
-
----
+| [`src/engine/fx/types.rs`](../src/engine/fx/types.rs) | `MathOp`, `Easing` (+ `apply_periodic`), `WaveShape`, `WaveDirection`, `PhaseSpread`, `PeriodicParams`, `EffectDuration`, `EffectSpec`, `hash_rand` | ✅ Complete |
+| [`src/engine/fx/registry.rs`](../src/engine/fx/registry.rs) | `ParamRegistry`: flat `Vec<ParamEntry>`, O(1) by `ParamId`, string lookup | ✅ Complete |
+| [`src/engine/fx/instance.rs`](../src/engine/fx/instance.rs) | `EffectFn` (`Static`, `Ease`, `Wave`, `Random`, `PresetChase`, `Follow`), `EffectInstance`, `EffectState`, overlapping `phase_offsets` | ✅ Complete |
+| [`src/engine/fx/engine.rs`](../src/engine/fx/engine.rs) | `EffectEngine`: slot-major evaluation, suppression & in-phase resume, `EffectGroup` (`target_keys`), live `FxControl`, Link beat sync | ✅ Complete |
 
 ### `src/input/` — Input Layer
 
-| File | Role | Status |
+| Path | Role | Status |
 |---|---|---|
-| [`mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/mod.rs) | `InputCommand` (SetLevel/SetButton), `SyncEvent`, `InputTriggerSource` | ✅ Complete |
-| [`parser.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/parser.rs) | Text command parser — target syntax, `fx()` spec, fades, groups, cues | ✅ Substantial — see Parser Syntax section |
-| [`cli.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/cli.rs) | Reads stdin → `parse_command_line()` → `SystemCommand` | ✅ Complete |
-| [`web.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/web.rs) | axum server + socket.io: init payload (heads/groups/cues/executors/DMX), `input` events, `/console` POST, sync broadcast | ✅ Functional |
-| [`osc.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/osc.rs) | OSC UDP receiver — `/LS/Level/PBN`, `/LS/PB/N/Flash`, `/LS/Exec/...` | ✅ Functional — **input only**, no OSC output |
-| [`midi.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/midi.rs) | MIDI listener — hardcoded: CC 1–30 → PB1–30 levels, Note 60–89 → PB flash | ✅ Functional — **no configurable mapping** |
-| [`socketio.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/socketio.rs) | (stub) | ❌ Empty |
-
-#### Parser Syntax (current capabilities)
-
-```
-f1..10@full              # fixtures by range → dimmer 100%
-g1@75%                   # group → dimmer 75%
-1..48@0                  # raw DMX channels → 0
-f1.Red@255               # specific parameter
-f1,f3,f5@red             # comma-separated selection
-@full                    # repeat last target
-f1..10@fx(cycle, 0, 100%, 1b, sine)    # effect
-f1..10@fx(rnd, 0, 100%, 2b)            # random effect
-f1..10@100%/2b           # fade to 100% in 2 beats
-fx(cycle, fx(rnd,...), ...) # nested (modulated) effects
-go q3                    # fire cue by id
-add q5                   # add cue to programmer
-save q3=My Cue           # save programmer as cue
-clear / clear live / clear all
-swap                     # swap programmer ↔ blind
-```
-
----
+| [`src/input/mod.rs`](../src/input/mod.rs) | `InputCommand` (`SetLevel`/`SetButton`/`Direct`/`Grid`), `SyncTarget` (`/PB/...`, `/Exec/...`, `/Global/...`), `SyncEvent` | ✅ Complete |
+| [`src/input/parser/`](../src/input/parser/) | Modular parser: `mod.rs`, `target.rs`, `at.rs`, `fx.rs`, `timing.rs`, `commands.rs`, `path.rs`, `tests.rs` | ✅ Complete |
+| [`src/input/cli.rs`](../src/input/cli.rs) | stdin loop → `parse_command_line()` → `SystemCommand`, CLI-only `quit`/`exit` | ✅ Complete |
+| [`src/input/display.rs`](../src/input/display.rs) | Web payloads: `init` (`setup`, `layouts`, `state`, `profiles`, `midi`, `outputs`), flattened `phase`/`duration` strings, numeric ID sorting | ✅ Complete |
+| [`src/input/web.rs`](../src/input/web.rs) | `axum` + `socketioxide` (`:7838`), `POST /console`, room-gated `"dmx:1..N"`, `"live"`, `"pgm"`, `"sync"`, `"input"` | ✅ Complete |
+| [`src/input/midi/`](../src/input/midi/) | `MidiManager`, `config/midi.json`, `config/surfaces/*.json` (e.g. `mc707.json`), `midi status/reload/learn` | ✅ Input complete; MIDI Out feedback missing |
+| [`src/input/osc/`](../src/input/osc/) | `OscManager`, `OscConfig` (`config/osc.json`), rule mapper (`/LS/...` + `/SV/...`, `direct`/`grid`/`level`/`button`), `osc status/reload` | ✅ Input complete (v1 frozen) |
+| [`src/input/socketio.rs`](../src/input/socketio.rs) | Empty stub | ❌ Unused |
 
 ### `src/output/` — Output Layer
 
 | File | Role | Status |
 |---|---|---|
-| [`artnet.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/output/artnet.rs) | Art-Net UDP output, single universe, ~40Hz. Hardcoded bind IP. | ✅ Functional — **single universe only**, hardcoded source IP |
-| [`mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/output/mod.rs) | (stub) | ⚠️ Near-empty |
+| [`src/output/config.rs`](../src/output/config.rs) | `OutputsConfig` (`config/outputs.json`), `universe_count`, per-output routes | ✅ Complete |
+| [`src/output/manager.rs`](../src/output/manager.rs) | `OutputManager`: lifecycle, `output status`/`output reload`, clean zero-output start | ✅ Complete |
+| [`src/output/artnet.rs`](../src/output/artnet.rs) | Multi-universe Art-Net UDP driver (~40 Hz, per-thread socket, graceful shutdown) | ✅ Complete |
 
-**Missing**: OSC output, multi-universe Art-Net, sACN/E1.31.
-
----
-
-### `src/rosc/` — OSC Transport Utilities
-
-| File | Role | Status |
-|---|---|---|
-| [`receiver.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/rosc/receiver.rs) | UDP OSC packet receiver | ✅ |
-| [`receiver_tcp.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/rosc/receiver_tcp.rs) | TCP OSC receiver | ✅ |
-| [`sender.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/rosc/sender.rs) | UDP OSC sender | ✅ (available but unused) |
-| [`sender_tcp.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/rosc/sender_tcp.rs) | TCP OSC sender | ✅ (available but unused) |
-
----
+*(Planned drivers: `sACN` E1.31 `G53`, Raspberry Pi `dmx_serial` `G54`.)*
 
 ### `src/store/` — Persistent Data Stores
 
-All stores load from `config/*.json` on startup and save back on mutation.
+All show stores live under `config/show/` and support `.zip` / directory archive reload (`load <store|show> [file]`). Numeric IDs use `cmp_numeric_id` sorting across all stores (decimal IDs on cues only; `presets` remain named).
 
-| File | Config File | Status |
+| Store | Config Path | Status |
 |---|---|---|
-| [`cue_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/cue_store.rs) | `cues.json` | ✅ |
-| [`cue_list_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/cue_list_store.rs) | `cue_lists.json` | ✅ |
-| [`preset_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/preset_store.rs) | `presets.json` | ✅ |
-| [`group_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/group_store.rs) | `groups.json` | ✅ |
-| [`layout_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/layout_store.rs) | `layout.json` | ✅ |
-| [`playback_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/playback_store.rs) | `playbacks.json` | ✅ |
-| [`executor_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/executor_store.rs) | `executors.json` | ✅ |
+| [`src/store/show.rs`](../src/store/show.rs) | Show orchestrator + `.zip`/dir import | ✅ |
+| [`src/store/id.rs`](../src/store/id.rs) | `cmp_numeric_id`, ID/name validation, sorted map serialization | ✅ |
+| [`src/store/patch`](../src/engine/patch.rs) | `config/show/patch.json` | ✅ |
+| [`src/store/cue_store.rs`](../src/store/cue_store.rs) | `config/show/cues.json` (reparsed on load) | ✅ |
+| [`src/store/cue_list_store.rs`](../src/store/cue_list_store.rs) | `config/show/cuelists.json` (`length`, `override_times`) | ✅ |
+| [`src/store/preset_store.rs`](../src/store/preset_store.rs) | `config/show/presets.json` | ✅ |
+| [`src/store/group_store.rs`](../src/store/group_store.rs) | `config/show/groups.json` | ✅ |
+| [`src/store/layout_store.rs`](../src/store/layout_store.rs) | `config/show/layouts/*.json` (8 categories, 1-based, mixed guard on `executors` only, `row_span`/`col_span`) | ✅ |
+| [`src/store/effect_store.rs`](../src/store/effect_store.rs) | `config/show/effects.json` (reparsed on load) | ✅ |
+| [`src/store/playback_store.rs`](../src/store/playback_store.rs) | `config/show/playbacks.json` (numeric IDs) | ✅ |
+| [`src/store/executor_store.rs`](../src/store/executor_store.rs) | `config/show/executors.json` (pages moved to `layouts/executors.json`) | ✅ |
+| [`src/store/binding_store.rs`](../src/store/binding_store.rs) | `config/show/bindings.json` (Tier 2 mappings) | ✅ |
 
----
+### Config Tree (`config/`)
 
-### `svet-i/` — Frontend Web UI
+```text
+config/
+├── midi.json              # Host-local MIDI device bindings
+├── osc.json               # Host-local OSC listener & /LS/ + /SV/ rules
+├── outputs.json           # Host-local universe count & Art-Net routes
+├── profiles/*.json        # OFL fixture profiles (8 bundled)
+├── surfaces/*.json        # MIDI hardware surface maps (mc707.json)
+└── show/
+    ├── patch.json         # Fixture patch (1-based universe)
+    ├── cues.json
+    ├── cuelists.json
+    ├── presets.json
+    ├── groups.json
+    ├── effects.json
+    ├── playbacks.json
+    ├── executors.json
+    ├── bindings.json
+    └── layouts/           # Multi-page 2D grids per category
+        ├── executors.json
+        └── fixtures.json
+```
 
-> Located at `c:\Stuff\Apps\_work\2026\rust\svet-i\` (separate repo/workspace)
+### Parser Syntax Highlights
 
-Built with **Inferno.js** (React-compatible VDOM library, ~4KB).
+```text
+# Targets, numeric IDs, quoted names, universes, matrices, group algebra
+f1..10@full                           # fixtures range (1-based numeric IDs)
+f'Par 1'@red                          # quoted name lookup (space <-> _ unquoted)
+f301.P1..16@blue                      # OFL matrix cells / cell groups
+3u1..16@128                           # universe 3 channels 1..16 (1..512 = u1)
+g1..4@full                            # group ranges (left-to-right order preserved)
+g1*2+1-f3@red                         # step-before-exclude + group exceptions
 
-**What it does:**
-- Connects via **socket.io** to `svetd`'s web server on port 8080
-- On connect: receives `init` event with heads (fixtures), groups, cues, executors, DMX state
-- Periodically receives `update` event with the full 512-channel DMX buffer (10Hz)
-- Receives `sync` events when playback levels change (for fader feedback)
-- Sends `input` events: `{ path, value }` for fader/button control
-- Sends `/console` POST for text commands
+# 4-slot timing (delay / in / hold / out) & beats
+f1..4@100/1s/2s/4s/1s                 # beats: 4b, 1:2b; default unit from settings
+go q319/0/1b/2b/1b                    # timed cue activation
 
-**What it shows:**
-- Fixture heads grid with current DMX values
-- Group and cue list views
-- Playback faders (PB1–30) with level feedback
-- Executor button grid (multi-page)
+# Effects (Wave, Random, Rnd0, PresetChase) & live FxControl
+f1..16@fx(sine, 100%, 2b, ph=100%, by=2, mirror=true)
+f1..16@fx(rnd, 100%, 1b, ease=sine, w=50%)
+f1..16@fx(rnd0, 100%, 4b, ease=linear)
+f1..16@fx(chase, Red, Green, Blue, 4b, ph=100%)
+f1..16@fx(t=2x, h=50%, pause)         # live effect control
 
-**What's missing in svet-i:**
-- Cue timeline / sequence view
-- Named parameter display / palette browser
-- Tempo/BPM display
-- Effect preview / visualizer
-- "Blind" workspace preview
+# Workspaces, store commands, runtime management
+add q5 / sub f3 / swap / clear / clear blind / clear live / clear all
+save q=My Cue / save g=Front Wash / save g10=Back Truss
+/pb/1/priority=80                     # persisted store edit (requires Live empty)
+/global/tempo=128                     # transient runtime command
+load show myshow.zip / load layouts   # archive or single-store reload
+midi status|reload / osc status|reload / output status|reload
+quit | exit                           # clean CLI-only shutdown
+```
+
+### `svet-i/` — Companion Web UI
+
+- Inferno.js SPA connecting to `svetd` on `:7838` (default).
+- Receives `init` (`setup` maps for all 8 categories, hydrated 2D `layouts`, `state`, `profiles`, `midi`, `outputs`), `live`, `pgm`, `sync`, `warn`, `info`, and room-gated binary `dmx` (`dmx:1..N`).
+- Sends `input` (`{ path, value }`) and `POST /console` commands.
+- **Next UI priorities:** `G47` mixed playback+executor grids with spans, BPM/Tap/Grand Master/DBO bar, Theme switcher, 2D XY & color picker widgets over Socket.IO, Blind preview, remote rig settings (`G57`).
 
 ---
 
 ## 3. Implementation Status
 
-### By Module
-
 | Module | Feature | Status |
 |---|---|---|
-| **Input / CLI** | Text command parsing | ✅ Robust |
-| **Input / CLI** | Tap tempo via CLI | ❌ Not wired to parser |
-| **Input / OSC** | Receive playback fader levels | ✅ |
-| **Input / OSC** | Receive executor buttons | ✅ |
-| **Input / OSC** | Receive arbitrary named param | ❌ Not implemented |
-| **Input / OSC** | OSC output (feedback to controller) | ❌ Not started |
-| **Input / MIDI** | Receive CC → PB faders | ✅ Hardcoded |
-| **Input / MIDI** | Receive Note → PB flash | ✅ Hardcoded |
-| **Input / MIDI** | Configurable MIDI mapping | ❌ Not implemented |
-| **Input / MIDI** | MIDI output (feedback LEDs) | ❌ Not implemented |
-| **Input / Web** | socket.io init/update/sync | ✅ |
-| **Input / Web** | `/console` POST (text command) | ✅ |
-| **Input / Web** | REST API for fixture/cue management | ❌ Not implemented |
-| **Engine / Fixtures** | OFL profile loading | ✅ |
-| **Engine / Fixtures** | Dimmer, RGB, moving head types | ✅ |
-| **Engine / Fixtures** | Multi-universe patching | ❌ Single universe only |
-| **Engine / Workspace** | Programmer / Blind / Live workspaces | ✅ |
-| **Engine / Workspace** | Priority + LTP merge | ✅ |
-| **Engine / Cues** | Cue save/load/fire | ✅ |
-| **Engine / Cues** | Cue lists with step sequencing | ✅ |
-| **Engine / Cues** | Cue-to-cue crossfade | ❌ No crossfade between cue steps |
-| **Engine / Cues** | Include / Exclude cue composition | ✅ |
-| **Engine / Playbacks** | PB1–30 faders with boundary events | ✅ |
-| **Engine / Playbacks** | Executor grid with on/off commands | ✅ |
-| **Engine / Groups** | Group selection in targets | ✅ |
-| **Engine / Presets** | Named presets for color/intensity/position | ✅ |
-| **Engine / Presets** | Preset look-up in `handle_command()` | ✅ |
-| **Effects / Cycle** | Sine/Linear/Step oscillation | ✅ |
-| **Effects / Random** | Interpolated random with zero-return | ✅ |
-| **Effects / Fade** | Timed fade to value (beats or seconds) | ✅ |
-| **Effects / Follow** | Parameter-follows-parameter with delay | ✅ |
-| **Effects / Spread** | Phase offset across fixture group (width) | ✅ |
-| **Effects / Nested** | Sub-effects modulating effect params | ✅ |
-| **Effects / Global** | `global.tempo` as unified BPM source | ✅ (implicit via `timing`) |
-| **Effects / Global** | Named global params (`global.fx_size`, etc.) | ❌ Registry exists, wiring incomplete |
-| **Output / Art-Net** | Single universe DMX output | ✅ |
-| **Output / Art-Net** | Multiple universes | ❌ |
-| **Output / OSC** | OSC send (feedback, state push) | ❌ |
-| **Output / sACN** | E1.31 streaming ACN | ❌ |
-| **Timing** | Ableton Link BPM sync | ✅ |
-| **Timing** | Tap tempo (internal) | ✅ |
-| **Timing** | Tap tempo via CLI/OSC | ❌ Not wired |
-| **Config** | File-based config with env overrides | ✅ |
+| **Input / CLI** | Text parser, sigils, ranges, group algebra, store `/...=...`, `save g` | ✅ Robust |
+| **Input / CLI** | `tap` tempo command | ❌ Missing (`G60`) |
+| **Input / Web** | Socket.IO `init`/`live`/`pgm`/`sync`/`dmx:1..N`/`input` + `/console` | ✅ Complete |
+| **Input / Web** | Remote rig config UI / API (`outputs`/`midi`/`osc`) | ❌ Backlog (`G57`) |
+| **Input / MIDI** | Configurable `config/midi.json` + `surfaces/*.json` + `midi` CLI | ✅ Complete |
+| **Input / MIDI** | Direct fixture/channel param bindings (`Origin::Input`) | ❌ High priority (`G46`) |
+| **Input / MIDI** | MIDI Out feedback (LED pads / motorized faders) | ❌ Missing (planned) |
+| **Input / OSC** | Configurable `config/osc.json` (`/LS/...` + `/SV/...`) + `osc` CLI | ✅ Complete (v1 frozen) |
+| **Input / OSC** | Multi-port listeners | ❌ Low priority (`G59`) |
+| **Input / OSC** | OSC Out feedback / TouchOSC XY | ⏸ Deferred (`G11`, `G56`) |
+| **Engine / Fixtures** | OFL Phase 1: pre-compiled, 16-bit, `null`, matrices, `defaultValue`, `.round()` | ✅ Complete |
+| **Engine / Fixtures** | OFL Phase 2: value units, multi-function capabilities, strobe | ❌ Backlog (`G2`) |
+| **Engine / Fixtures** | Multi-universe patching (1-based, 4 default) | ✅ Complete |
+| **Engine / Workspace** | Programmer / Blind / Live, priority + LTP, unified `(priority, seq)` merge | ✅ Complete |
+| **Engine / Workspace** | HTP for intensity | ❌ Blocked (`G27`) |
+| **Engine / Cues** | Cue save/load/fire, `.zip`/dir reload, reparsing on load | ✅ Complete |
+| **Engine / Cues** | 4-slot cue/command/step easing, R2 layering, `Deadline::AtBeat` | ✅ Complete |
+| **Engine / Cues** | Quantized triggering (`default.quantize`) | ❌ High priority (`G23`) |
+| **Engine / Cues** | Global Master Dimmer & Blackout (DBO) | ❌ High priority (`G58`, `G45`) |
+| **Engine / Groups** | Numeric IDs, group ranges, `*N[+K]`, `-` exclusions, `save g` | ✅ Complete |
+| **Engine / Presets** | Named presets + static lookup | ✅ Complete |
+| **Engine / Presets** | Global Themes / symbolic palette variables | ❌ Upcoming (`G61`) |
+| **Engine / Presets** | Static Gradient Presets / open-ended spatial spread | ❌ Upcoming (`G62`) |
+| **Effects** | `Wave`, `Random`/`Rnd0`, `PresetChase` (C2 ring), `Ease`, `Follow` | ✅ Complete |
+| **Effects** | Element-level phase spread (`E1`), overlapping `phase_offsets`, `FxControl`, Link beat sync, sub-effects | ✅ Complete |
+| **Effects** | 2-preset Wave-on-Background (C1) | ❌ Backlog (`G50`) |
+| **Globals** | `global.tempo` transient write (`/global/tempo=128`) | ⚠️ Special-cased; not registered as `FloatParam` |
+| **Globals** | Registered `global.*` `FloatParam`s + Link→`global.tempo` sync + Tap Tempo | ❌ Next sprint (`G7`, `G60`) |
+| **Output** | Multi-universe Art-Net via `OutputManager` + `output` CLI | ✅ Complete |
+| **Output** | sACN (E1.31) & Raspberry Pi direct DMX (`dmx_serial`) | ❌ Backlog (`G53`, `G54`) |
+| **Stability** | Cross-platform graceful shutdown, deadline render loop, MSVC `/EHsc` fix | ✅ Complete |
 
 ---
 
 ## 4. Comparison with Professional Consoles
 
-Target: **MA2/MA3 and ChamSys MagicQ** — the industry reference for small-to-mid scale rigs.
+Target: **grandMA2/MA3 and ChamSys MagicQ** — industry benchmarks, scoped to small-to-mid scale rigs.
 
-### Core Topology Comparison
-
-| Capability | MA2/MA3 | ChamSys MagicQ | svetd (current) | Gap |
+| Capability | MA2/MA3 | ChamSys MagicQ | svetd (2026-12-30) | Gap / Status |
 |---|---|---|---|---|
-| DMX universes | 256+ (MA3) | 64+ | 1 | Large — but 4 is the stated goal |
-| Fixture profiles | Own format + OFL | Own format | OFL (open-fixture-library) | ✅ Good choice |
-| Programmer / Live merge | ✅ HTP/LTP | ✅ HTP/LTP | ✅ Priority+LTP | ✅ Solid |
-| Blind workspace | ✅ | ✅ | ✅ | ✅ |
-| Cue lists / sequences | ✅ | ✅ | ✅ | ✅ basic |
-| Cue crossfade times | ✅ (in/out/path per attribute) | ✅ | ❌ (hard cut only) | Gap |
-| Fader as master | ✅ | ✅ | ✅ (PB faders) | ✅ |
-| Executor buttons | ✅ | ✅ | ✅ (grid) | ✅ |
-| Groups | ✅ | ✅ | ✅ | ✅ |
-| Presets / palettes | ✅ Named per type | ✅ | ✅ Named per type | Close — see §7 |
-| Effects engine | ✅ Waveforms, fans, chases | ✅ | ✅ Waveforms + fan | Very close |
-| Effects on effects | ✅ (MA3) | Limited | ✅ (sub-effects) | Good |
-| Global speed master | ✅ | ✅ | Partial (BPM drives beats) | Needs named param |
-| MIDI in | ✅ | ✅ | ✅ (hardcoded) | Mapping needed |
-| MIDI out (feedback) | ✅ | ✅ | ❌ | Gap |
-| OSC in | ✅ (via plugin) | ✅ | ✅ | ✅ |
-| OSC out (feedback) | ✅ | ✅ | ❌ | Gap |
-| Ableton Link | MA3 only | ✅ | ✅ | ✅ |
-| Web remote | ✅ (MA remote app) | ✅ (MagicHD) | ✅ svet-i | ✅ |
-| Headless operation | ✅ (MA3 NPU) | ✅ | ✅ | ✅ Core goal |
-| Fixture layout visualization | ✅ | ✅ | Partial (grid) | Gap |
-| Named global parameters | ✅ (MA3: variables) | ✅ | ❌ → Planned | **Key gap** |
-| Palette recall | ✅ | ✅ | Presets only | Gap — see §7 |
+| DMX universes | 256+ (MA3) | 64+ | 4 default (up to 32) | ✅ Meets rig goal |
+| Fixture profiles | Own + OFL | Own format | OFL Phase 1 (16-bit, matrices, `null`) | ⚠️ Phase 2 units/capabilities (`G2`) |
+| Programmer / Live merge | ✅ HTP/LTP | ✅ HTP/LTP | ✅ Priority + LTP (unified `(prio, seq)`) | ⚠️ HTP intensity (`G27`) |
+| Blind workspace | ✅ | ✅ | ✅ | ✅ Parity |
+| Cue lists / sequences | ✅ | ✅ | ✅ (drift-free, tracking / release) | ✅ Parity (basic) |
+| Cue crossfade / 4-slot timing | ✅ | ✅ | ✅ (`delay`/`in`/`hold`/`out`, R2, beat deadlines) | ✅ Major gap closed |
+| Fader as master | ✅ | ✅ | ✅ (numeric playbacks + `Follow`) | ✅ Parity |
+| Executor buttons & layouts | ✅ | ✅ | ✅ (multi-page `layouts/*.json`, mixed guard) | ⚠️ UI spans (`G47`) |
+| Grand Master / Blackout (DBO) | ✅ | ✅ | ❌ Ignored DBO target; no master | **High priority (`G58`, `G45`)** |
+| Groups & selection algebra | ✅ | ✅ | ✅ (ranges, `*N[+K]`, `-` exclusions, `save g`) | ✅ Strong |
+| Presets / palettes | ✅ Named per type | ✅ | ✅ Named presets | ⚠️ Themes (`G61`), gradients (`G62`) |
+| Effects engine | ✅ Wave, fan, chase | ✅ | ✅ `Wave`, `Rnd`/`Rnd0`, `PresetChase`, element spread, live `FxControl` | ⚠️ 2-preset wave (`G50`) |
+| Effects on effects | ✅ (MA3) | Limited | ✅ (sub-effects) | ✅ Strong |
+| Static spatial gradients | ✅ (MAtricks/Align) | ✅ (fan) | ❌ | **Upcoming (`G62`)** |
+| Global speed / Tap Tempo | ✅ | ✅ | ⚠️ Link BPM drives beats; `/global/tempo` write only | **Next sprint (`G60`)** |
+| Quantized triggering | ✅ | ✅ | ❌ | **Next sprint (`G23`)** |
+| Named global parameters / vars | ✅ (MA3 vars) | ✅ | ⚠️ `ParamCategory::Global` exists, unwired | **Next sprint (`G7`)** |
+| Global themes / palette recall | ✅ (presets/macros) | ✅ | ❌ | **Upcoming (`G61`)** |
+| MIDI in | ✅ | ✅ | ✅ Configurable (`midi.json` + `surfaces/`) | ⚠️ Fixture/ch bindings (`G46`) |
+| MIDI out (feedback) | ✅ | ✅ | ❌ | Planned (higher ROI than OSC out) |
+| OSC in | ✅ (plugin) | ✅ | ✅ Configurable (`osc.json`, `/LS/` + `/SV/`) | ✅ v1 done (multi-port `G59` low) |
+| OSC out (feedback) | ✅ | ✅ | ❌ | ⏸ Deferred (`G11`) |
+| Ableton Link | MA3 only | ✅ | ✅ First-class (+ Windows `/EHsc` fixed) | ✅ Parity |
+| Web remote | ✅ | ✅ | ✅ `svet-i` (Inferno + Socket.IO) | ✅ Active focus |
+| Headless / Pi operation | ✅ (MA3 NPU) | ✅ | ✅ Cross-platform daemon + clean shutdown | ⚠️ Pi `dmx_serial` (`G54`) |
+| sACN (E1.31) | ✅ | ✅ | ❌ (Art-Net only) | Backlog (`G53`) |
+| Show archive / hot reload | ✅ | ✅ | ✅ `.zip` / dir + single-store reload | ✅ Parity |
+| Fixture layout visualization | ✅ | ✅ | ⚠️ Multi-page grid data; UI growing | Parallel `svet-i` track |
 
 ### What svetd Does Better
 
-- **Open format profiles** (OFL) vs. proprietary formats
-- **Text/script command interface** — repeatable, version-controllable show files
-- **Open WebSocket protocol** — easy to build custom UIs
-- **Ableton Link** is first-class, not an afterthought
-- **Sub-effect modulation** is architecturally richer than MA2's effect engine
+- **Open fixture profiles (OFL)** and **JSON/ZIP version-controllable shows** instead of opaque proprietary binaries.
+- **Scriptable text CLI** with numeric IDs, quoted names, group algebra, and `/store/id/field=value` mutations.
+- **Open Socket.IO protocol** powering `svet-i` with room-gated DMX streams and zero custom touch-app dependency.
+- **First-class Ableton Link** and **sub-effect modulation**.
+- **Clean multi-driver output & input separation** (ready for sACN and Raspberry Pi direct DMX with zero engine rework).
 
-### Key Missing Features (for small rig parity)
+### Key Remaining Gaps (for live-ready small-rig parity)
 
-1. **Cue crossfade times** — smooth fades between cue steps
-2. **OSC output** — feedback to TouchOSC/Lemur panels
-3. **MIDI mapping** — configurable CC/note → parameter
-4. **Named global parameters** — `global.tempo`, `global.color.background`, etc.
-5. **Multi-universe output** — 4× Art-Net universes for the stated goal
-6. **CLI tap tempo** — wire `tap` command through parser
+1. **Grand Master (`G58`) & Blackout/DBO (`G45`)** — essential live safety/show controls.
+2. **Global parameters (`G7`), Tap Tempo & bidirectional `global.tempo` sync (`G60`)** — unlocks live tempo control and `G23`.
+3. **Quantized triggering (`G23`)** — tight beat-aligned cues/chases with Ableton Link / MC-707.
+4. **Global Themes (`G61`) & Static Gradients (`G62`)** — fast live look/color switching and multi-stop spreads.
+5. **Tier 2 fixture/channel bindings (`G46`)** — lets MIDI knobs, Web XY pads, and OSC faders drive Pan/Tilt/Color directly.
+6. **MIDI Out feedback** — pad LEDs and motorized faders for tactile live operation.
 
 ---
 
 ## 5. Named Parameter System — Current State
 
-The `ParamRegistry` in [`engine/fx/registry.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/fx/registry.rs) already provides a flat, O(1)-lookup store for all parameters. At startup, the following are registered:
+`ParamRegistry` ([`src/engine/fx/registry.rs`](../src/engine/fx/registry.rs)) already provides flat O(1) lookup with categories `Fixture`, `Channel`, `Input`, `Global`, and `Effect`:
 
-- `F1.Dimmer`, `F1.Red`, etc. — fixture parameters (`ParamCategory::Fixture`)
-- `ch.1` through `ch.512` — raw DMX channels (`ParamCategory::Channel`)
-- `PB1`, `PB1.value` — playback fader and scaled value (`ParamCategory::Input`)
-- `_fx_sub_N` — transient sub-effect parameters (`ParamCategory::Effect`)
-
-**What is NOT registered (yet):**
-
-- `global.tempo` — BPM is read from `Timer` directly, not via `ParamRegistry`
-- `global.fx_size`, `global.color.*` — no global parameter namespace exists
-- Named palettes that map to sets of channel values
-
-The design from `effects_engine_design_final.md` explicitly planned for these under "Phase 5: Global & input params."
-
-**How `global.tempo` would work today:** The `EffectDuration::Beats` path already converts beats→seconds using the current BPM from the render loop's `timing` — so effects are implicitly tempo-synced. There is no `global.tempo` `FloatParam` that other effects can read as a `ParamRef::Param(tempo_id)`. To make it explicit and controllable, a `FloatParam` for `global.tempo` would be registered and kept in sync with the Ableton Link BPM.
-
----
-
-## 6. Forward Plan: Where to Go Next
-
-### Priority Ranking (suggested)
-
-```
-Tier 1 — Correctness & Completeness (current architecture)
-  A. OSC output (feedback to TouchOSC etc.)
-  B. Named global parameters (global.tempo as FloatParam)
-  C. MIDI mapping config (JSON-configurable CC→target)
-  D. Tap tempo wired through parser / OSC
-
-Tier 2 — Power features
-  E. Named global parameters + palette expansion (§7)
-  F. Cue crossfade times (fade-in/out per cue step)
-  G. Multi-universe Art-Net (up to 4)
-
-Tier 3 — Polish & UX
-  H. svet-i: BPM / beat display
-  I. svet-i: Named parameter browser
-  J. svet-i: Palette recall buttons
-  K. REST API for show management (save/load cue lists)
-```
+- **Registered today:**
+  - `F1.Dimmer`, `F1.Red`, `F301.P1.Red`, … (`ParamCategory::Fixture`)
+  - `ch.1`..`ch.2048` (`ParamCategory::Channel`, 4 universes × 512)
+  - `1`, `1.value`, … (`ParamCategory::Input`, numeric playback IDs)
+  - `_fx_sub_N` (`ParamCategory::Effect`, transient nested effect params)
+- **Partially wired:**
+  - `apply_param` in [`src/engine/mod.rs`](../src/engine/mod.rs) already recognizes `"global.<name>"`:
+    - `global.tempo` is special-cased to write `timing.change_beats_per_minute` and emit `SyncTarget::GlobalParam { name: "tempo" }`.
+    - Other `global.*` names route to `ParamCategory::Global` entries in `ParamRegistry` and emit `/Global/<name>` sync events.
+- **Still missing:**
+  - No `global.*` `FloatParam`s are registered at startup yet (`global.tempo`, `global.master`, `global.fx_size`, `global.fx_speed`, user globals).
+  - External Ableton Link BPM changes are **not** pushed back to `global.tempo` or Web UI `"sync"`.
+  - No `Timer::tap()` or CLI `tap` / `/Global/tap` trigger.
+  - Parser does not yet accept `global.*` references as `@` values or inside `@fx(...)` specs.
+  - Tier 1 logical controls from `bindings.json` are not yet registered as `ParamCategory::Input`.
 
 ---
 
-## 7. Proposed Feature: Named Global Parameters & Palettes
+## 6. Revised Forward Plan (Roadmap)
 
-### 7a. Extended Named Parameters
+*Strategic shift (2026-12-30):* OSC v1 (`config/osc.json`, `/LS/` + `/SV/`) is frozen as complete for machine-to-machine show control. Focus moves to **core live-show features**, **`svet-i` (Web UI)** for touch surfaces (incl. XY/color/mixed layouts), and **MIDI** for tactile controllers.
 
-**Vision**: Any parameter can be named and referenced by other parameters or commands. This generalizes the existing `PB1` playback fader model.
+### Sprint Next — Live Show Backbone (Globals, Tempo & Quantization)
+1. **`G7` Global parameters foundation** — register `global.*` `FloatParam`s (`ParamCategory::Global`), config/persistence rules, parser lookup for `global.<name>`.
+2. **`G58` Global Grand Master (`global.master`)** — render-time global dimmer scaler, Web/MIDI/OSC (`/LS/Level/GrandMaster`, `/SV/Global/master`).
+3. **`G45` Blackout / DBO** — default non-deletable system executor firing a top-priority blackout cue over `gAll`.
+4. **`G60` Tap Tempo & bidirectional `global.tempo` sync** — `Timer::tap()` averaging, CLI `tap` + `/Global/tap`, external Link BPM → `global.tempo` + `"sync"`.
+5. **`G23` Quantized triggering (`default.quantize`)** — beat-aligned cue/cuelist/executor firing on top of Link/tap tempo.
 
-**Examples:**
-```
-global.tempo          # BPM — currently implicit, make it a registered FloatParam
-global.fx_size        # effect amplitude master (0..255)
-global.fx_speed       # effect rate multiplier (1.0 = BPM-locked, 0.5 = half speed)
-global.master         # grand master dimmer
-f1..10@fx(cycle, 0, global.fx_size, 1b)   # effect reads global.fx_size as ParamRef::Param
-```
+### Sprint After — Themes, Static Gradients & Direct Hardware Control
+1. **`G61` Global Themes & symbolic palette variables** — semantic theme slots (`background`, `foreground`, `accent` / `color1`, `color2`, …) referenced from `@` commands, live-switching active cues.
+2. **`G62` Static Gradient Presets & spatial spread** — open-ended multi-stop spreads (`[Green, White, Red]`) with cue easing and theme-slot stops.
+3. **`G46` Tier 2 fixture/channel bindings (`Origin::Input`)** — enables direct MIDI knobs/encoders, `svet-i` 2D XY pads, and existing OSC faders to drive fixture/channel params.
 
-**Implementation approach:**
-- Register `global.*` params in `ParamRegistry` at startup with `ParamCategory::Global`
-- Add parser rule: when `@` value is a dotted name matching a known `ParamId`, emit `ParamRef::Param(id)` instead of `ParamRef::Literal`
-- MIDI/OSC handlers can write directly to `global.*` FloatParams (already supported architecture)
+### Core Lighting Polish
+- **`G2` OFL Phase 2** — value units, multi-function capabilities, strobe mapping, `"full"` preset.
+- **`G27` HTP for intensity** — standard console dimmer merge alongside LTP.
+- **`G50` 2-preset Wave / Pulse-on-Background (C1)** — complement C2 ring `PresetChase`.
+- **`G1` Command taxonomy split** → unblocks **`G21` step hooks** (`on_start`/`on_end`).
 
-**Status**: The `ParamRegistry` is ready. Parser and MIDI/OSC wiring needed.
+### Hardware, Rig & UI Expansion
+- **`G54` Raspberry Pi direct DMX (`dmx_serial`)** — ENTTEC Pro USB-DMX & UART/RS-485 HAT.
+- **`G53` sACN (E1.31)** output driver.
+- **MIDI Out feedback** — LED pad colors & motorized fader sync (higher ROI than OSC out).
+- **`G57` Remote Web UI rig configuration** (`outputs.json`, `midi.json`, `osc.json`).
+- **`G59` Multi-port OSC input** *(Low priority)* — e.g. Resolume on one port and LightShark on another so visiting operators keep their existing configs.
+- **`svet-i` parallel track:** `G47` mixed playback+executor layouts with spans, BPM/Tap/Grand Master/DBO bar, Theme switcher, 2D XY/color widgets over Socket.IO, Blind preview.
+
+### Deferred
+- **`G11` OSC outbound lifecycle events** — deferred (`svet-i` + Socket.IO covers touch feedback; MIDI Out is higher ROI).
+- **`G56` TouchOSC-specific OSC 2D XY** — deferred (build XY in `svet-i` over Socket.IO first on top of `G46`).
 
 ---
 
-### 7b. Nested Parameters & Palette Groups (new concept)
+## 7. Design Notes for Upcoming Sprint Topics
 
-This is the main new idea for the next development phase.
+### 7a. Numeric Global Parameters (`G7`, `G58`, `G60`)
+- Scalar `FloatParam`s (`global.tempo`, `global.master`, `global.fx_size`, `global.fx_speed`, user globals) fit `ParamRegistry` directly and are writable via `/Global/<name>`, MIDI/OSC bindings, and `ParamRef::Param(id)` inside effects.
+- `global.tempo` needs **bidirectional** sync: local writes (`/global/tempo=128`, tap tempo) push into `Timer`, while external Ableton Link tempo changes update `global.tempo` and emit throttled/on-change `SyncEvent`s to `svet-i`.
+- `global.master` applies at DMX render time (`render_frame`) so it scales everything uniformly without rewriting cue/workspace state.
 
-**Concept**: A named parameter can hold a **set** of key→value pairs (a palette/group), and assigning it sets all sub-parameters atomically.
+### 7b. Global Themes & Symbolic Palette Variables (`G61`)
+- Unlike scalar `FloatParam`s, a color slot like `global.theme.color.background` is **fixture-type-aware** (RGB, RGBW, RGBWAUV, ColorWheel, etc.) and best represented as a **Preset reference**, not a single `f32`.
+- Keep the two layers clean:
+  - **Numeric globals (`FloatParam`):** `global.master`, `global.tempo`, `global.fx_size`, …
+  - **Theme slots (symbolic Preset mapping):** e.g. theme `"Warm"` maps `{ background: "Amber", foreground: "Warm White", accent: "Red" }`. Commands like `f1@theme.bg` (or `f1@"global.theme.color.background"`) store the slot reference so switching the active theme re-resolves and optionally crossfades every active cue tracking that slot.
+- *Exact syntax, storage file (`themes.json` vs section in `presets.json`), and easing behavior to be finalized in the `G61` design pass.*
 
-```
-# Define a palette (stored in config/palettes.json or inline)
-global.color.palette7 = { background: red, foreground: blue, accent: white }
-
-# This effectively sets:
-#   global.color.background = red
-#   global.color.foreground = blue
-#   global.color.accent = white
-
-# A cue references the palette slot, not the color directly:
-g1@global.color.background      # group1 color tracks global.color.background
-g2@global.color.foreground
-
-# Then a command like:
-global.color@palette7            # switches the whole palette at once
-# → all fixtures tracking global.color.background get "red"
-# → all fixtures tracking global.color.foreground get "blue"
-```
-
-**Design decisions needed:**
-
-1. **Storage**: Are palette definitions stored in `config/palettes.json` and loaded at startup, or are they dynamic (settable at runtime)?
-
-2. **Value types**: What can a palette value be? 
-   - A named color (`red`) → resolved through existing `PresetStore`?
-   - A raw float / percent?
-   - A reference to another named param?
-
-3. **How does `g1@global.color.background` work?**
-   - Option A: The engine registers `global.color.background` as a `FloatParam`, and `g1@global.color.background` creates a `Follow { source: background_id, delay: 0, op: Replace }` effect on all of group1's dimmer/color channels. This is the cleanest extension of the existing model.
-   - Option B: It's a stored "indirection" — the cue's command is stored as `SetColor { target: g1, color: Value::Semantic("global.color.background") }` and resolved lazily at fire time.
-
-4. **Command syntax**: `global.color@palette7` — this is a `SetLevel`-style command where the target is a namespace and the value is a palette name. Needs parser support.
-
-5. **Palette switching semantics**: Should `global.color@palette7` be:
-   - Immediate (atomic store to all sub-params)
-   - Faded (using current `FadeMode`)
-   - An effect: `global.color@fx(cycle, palette5, palette7, 4b)` — cycling between palettes?
-
-> [!IMPORTANT]
-> **Open Questions for Design Review**
-> 1. Should palette values be `FloatParam`-backed (feeds into the existing `Follow` effect mechanism), or a separate `PaletteParam` type?
-> 2. How many levels of nesting should be supported? (`global.color.palette.warm.background`?)
-> 3. Should `global.color@palette7` work via the existing command parser, or need a new `SystemCommand::SetPalette` variant?
-> 4. The existing `PresetStore` already does fixture-type-aware color mapping. How does `global.color.background` relate to that? Should `global.color.background = red` mean "look up `red` in the PresetStore and expand to fixture channel values"?
-
-**Suggested minimal implementation path:**
-
-```
-Step 1: Register global.* FloatParams
-  - Add GlobalParamStore (loaded from config/globals.json)
-  - Register each at startup in ParamRegistry
-  - Expose via parser: allow "global.name" as a value reference
-
-Step 2: Parser support for global.param as target/value
-  - `global.tempo@120` → sets global.tempo FloatParam to 120
-  - `f1..10@fx(cycle, 0, global.fx_size, 1b)` → already partially works if
-    ParamRef::Param(id) lookup is wired in parse_fx_spec()
-
-Step 3: Palette groups
-  - PaletteStore loaded from config/palettes.json
-  - A palette is HashMap<String, f32 or ParamRef>
-  - `global.color@palette7` dispatches SetPalette SystemCommand
-  - SetPalette expands to multiple SetLevel/SetColor commands on global.* params
-  - All cues that reference global.color.background get updated via Follow effects
-
-Step 4: Cue/effect references to global params
-  - `g1@global.color.background` registers a Follow effect on g1's color params
-    that mirrors global.color.background
-```
+### 7c. Static Gradient Presets (`G62`) — Why Not `@fx(chase, ..., t=0)`?
+Using `PresetChase` at `t=0` looks tempting, but has three concrete mismatches:
+1. **Closed ring vs. open gradient:** `PresetChase` divides `[0, 1)` into **`N` equal segments** and wraps the last stop back to the first (`Green → White → Red → Green`), so across a fixture row the rightmost fixture blends back toward `Green` instead of ending cleanly on `Red`. A static gradient uses **`N - 1` segments** across `[0.0 ..= 1.0]` so fixture 1 is pure `Green`, the middle is pure `White`, and the last fixture is pure `Red`.
+2. **Phase sign at `t=0`:** In `select_active_element`, `u_k = (0.0 - phase_offset).rem_euclid(1.0)` steps *backward* through stops when frozen at `p_t = 0`.
+3. **No cue easing & unnecessary 50 Hz overhead:** `PresetChase` bypasses `Ease` transitions (`B005`: `@fx` snaps on/off), whereas a static gradient should resolve into ordinary target parameter values per element at activation time — giving full 4-slot cue `in`/`hold`/`out` fades, zero ongoing `EffectEngine` tick cost, and natural reuse of `P16` left-to-right ordering, `E1` element grouping, and future `G61` theme-slot stops.

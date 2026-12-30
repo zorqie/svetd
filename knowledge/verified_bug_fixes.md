@@ -1,41 +1,32 @@
-# SvetD Verified Bug Fixes & Modifications
+# SvetD Verified Bug Fixes
 
-This document tracks all verified bug fixes, modifications, and changes applied to the `svetd` codebase.
-
----
-
-## 1. Double-Modulation Bug
-- **Issue:** When a parameter had a modulation method active (e.g. an active effect modulating the level), `FloatParam::load()` applied the modulated FX value to the base value *twice*, leading to incorrect, elevated levels.
-- **Fix Location:** [`src/param/mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/param/mod.rs)
-- **Details:** Modified the `load()` method to return the pre-computed/modulated value `fx_val` directly when `fx_method != 0`.
+This document records significant, verified bug fixes in `svetd`.
 
 ---
 
-## 2. Group Selection Discrepancy
-- **Issue:** Selecting groups using the `"g"` prefix (e.g., `gTop`) failed to match the group name `"Top"` case-insensitively in target resolution, preventing group-level parameter modifications.
-- **Fix Location:** [`src/engine/mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/mod.rs)
-- **Details:** Updated `resolve_target` under the `Target::Groups` variant to strip the `"g"` prefix case-insensitively when resolving group names and IDs against the group store.
+## 1. Ableton Link (`rusty_link`) Windows MSVC UDP Socket Handle Leak
 
----
+- **Problem:**
+  - Leaving `svetd` running idle overnight (~8–9 hours) caused shutdown (`Ctrl-C` or `End Process`) to stall for several minutes while `svetd.exe` remained in Task Manager burning ~1 full logical core (~8% CPU on a 12-thread CPU) with Resource Monitor reporting *"waiting for some network I/O"*.
+  - Long runs also coincided with system audio interference that cleared immediately once `svetd` exited, even though user-space RAM usage stayed small.
 
-## 3. Exclude Cue Support (Sub Cue)
-- **Issue:** Cues lacked the ability to selectively exclude other cues dynamically from their list of raw commands.
-- **Fix Location:**
-  - [`src/engine/command.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/command.rs): Added `ExcludeCue { cue: String }` variant to the `Command` enum.
-  - [`src/input/parser.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/parser.rs): Parsed `sub q` inside cues.
-  - [`src/engine/mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/mod.rs): Handled `Command::ExcludeCue` in the resolution queue to remove the targeted cue's tracking origin from the active workspace and the effect engine.
+- **Root Cause:**
+  - Memory dump analysis of a ~8h 44m idle run revealed **43,103 live, unclosed OS UDP socket handles** (including **6,195 pending overlapped `WSARecvFrom` IRPs**) accumulated inside Ableton Link's ASIO socket list (`ableton::platforms::link_asio_1_36_0::Socket<512>::Impl`), all stuck at `std::shared_ptr` refcount `uses = 1`.
+  - `rusty_link` (`0.4.8`) builds Ableton Link's C++ library via `cmake-rs`, which passes `-DCMAKE_CXX_FLAGS= -nologo -MD -Brepro -W0` on MSVC — overriding CMake's default `/EHsc` flag and emitting MSVC `warning C4530: C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc`.
+  - Without `/EHsc`, `try`/`catch` in Ableton Link's `PeerGateways` catches `asio::system_error`, **but MSVC omits destructor calls during stack unwinding**, abandoning local `std::shared_ptr<Socket::Impl>` objects without closing their OS handles.
+  - Every 5 seconds, Link's Windows `ScanIpIfAddrs` enumerates disconnected adapters (APIPA `169.254.x.x` and unusable link-local IPv6 interfaces); gateway initialization throws and retries on the next scan, permanently leaking ~7 open UDP socket handles every 5 seconds. On exit, Windows kernel teardown (`ObKillProcess`) had to close tens of thousands of Winsock handles and cancel thousands of pending IRPs one by one on the last surviving thread.
+  - *(Linux / Raspberry Pi / macOS are unaffected because GCC and Clang enable C++ exception unwinding by default.)*
 
----
+- **Fix:**
+  - Added [`.cargo/config.toml`](../.cargo/config.toml) with target-scoped MSVC flags (no-op on non-MSVC targets, no fork of `rusty_link` required):
+    ```toml
+    [env]
+    CXXFLAGS_x86_64_pc_windows_msvc = "/EHsc"
+    CXXFLAGS_aarch64_pc_windows_msvc = "/EHsc"
+    ```
+  - Rebuilt `rusty_link` cleanly (`cargo clean -p rusty_link && cargo build`) so existing pre-fix CMake build directories pick up `/EHsc`.
 
-## 4. Playback Dimmer Scaling & Real-time Triggers
-- **Issue:** Playbacks (faders) were only able to trigger cue lists statically without dynamically scaling dimmer intensities or triggering actions on boundary transitions (like hitting 100% or dropping from it).
-- **Fix Locations:**
-  - [`src/param/playback.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/param/playback.rs): Added triggers for maximum levels (`at_max`, `below_max`). Removed `Clone` to support atomic `last_fader_level` state tracking.
-  - [`src/store/playback_store.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/store/playback_store.rs): Added serialization support for `at_max` and `below_max` fields to `PlaybackConfig`.
-  - [`src/engine/command.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/command.rs): Added `playback: Option<String>` metadata field to `StartCueList`, `StopCueList`, and `AddCue` variants of `SystemCommand`.
-  - [`src/input/parser.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/input/parser.rs): Initialized `playback` metadata as `None` for all parser commands.
-  - [`src/engine/playback.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/playback.rs): Propagated `playback_name` from playbacks to active cue list tickers and triggered cues.
-  - [`src/engine/mod.rs`](file:///c:/Stuff/Apps/_work/2026/rust/svetd/src/engine/mod.rs): 
-    - Destructured and routed `playback` metadata inside the command loop.
-    - Added automatic fader scaling logic that dynamically registers a `Follow` effect in the `EffectEngine` for any target param named `"Dimmer"` that has a `Playback` origin.
-    - Updated command resolution queue and `IncludeCue`/`ExcludeCue` statements to support nested playback origin boundaries.
+- **Verification:**
+  - Confirmed `rusty_link` CMake build logs pass `/EHsc` in `CMAKE_CXX_FLAGS` / `CMAKE_CXX_FLAGS_DEBUG` with zero `C4530` warnings.
+  - Verified live `svetd.exe` `HandleCount` stayed flat at `290` across 4 consecutive 5-second Ableton Link scan cycles (`t = 2s..22s`), and `quit` exited cleanly in `~152 ms` (exit code `0`).
+  - All 202 unit tests pass (`cargo test`).

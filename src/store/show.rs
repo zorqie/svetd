@@ -15,6 +15,7 @@ use crate::store::cue_list_store::CueListStore;
 use crate::store::cue_store::CueStore;
 use crate::store::effect_store::EffectStore;
 use crate::store::executor_store::ExecutorStore;
+use crate::store::global_store::GlobalStore;
 use crate::store::group_store::GroupStore;
 use crate::store::layout_store::{CategoryLayout, LayoutCategory, LayoutStore};
 use crate::store::playback_store::PlaybackStore;
@@ -32,11 +33,12 @@ pub enum StoreKind {
     Playbacks,
     Executors,
     Bindings,
+    Globals,
 }
 
 impl StoreKind {
-    #[allow(dead_code)] // kept for uniform enumeration of all 10 stores
-    pub const ALL: [StoreKind; 10] = [
+    #[allow(dead_code)] // kept for uniform enumeration of all 11 stores
+    pub const ALL: [StoreKind; 11] = [
         StoreKind::Patch,
         StoreKind::Effects,
         StoreKind::Cues,
@@ -47,6 +49,7 @@ impl StoreKind {
         StoreKind::Playbacks,
         StoreKind::Executors,
         StoreKind::Bindings,
+        StoreKind::Globals,
     ];
 
     pub fn filename(self) -> &'static str {
@@ -61,6 +64,7 @@ impl StoreKind {
             StoreKind::Playbacks => "playbacks.json",
             StoreKind::Executors => "executors.json",
             StoreKind::Bindings => "bindings.json",
+            StoreKind::Globals => "globals.json",
         }
     }
 
@@ -76,6 +80,7 @@ impl StoreKind {
             StoreKind::Playbacks => &settings.playbacks,
             StoreKind::Executors => &settings.executors,
             StoreKind::Bindings => &settings.bindings,
+            StoreKind::Globals => &settings.globals,
         }
     }
 
@@ -91,6 +96,7 @@ impl StoreKind {
             "playbacks" => Some(StoreKind::Playbacks),
             "executors" => Some(StoreKind::Executors),
             "bindings" => Some(StoreKind::Bindings),
+            "globals" | "global" => Some(StoreKind::Globals),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ pub enum LoadedStore {
     Playbacks(PlaybackStore),
     Executors(ExecutorStore),
     Bindings(BindingStore),
+    Globals(GlobalStore),
 }
 
 #[derive(Debug)]
@@ -128,6 +135,7 @@ pub struct ShowData {
     pub playbacks: PlaybackStore,
     pub executors: ExecutorStore,
     pub bindings: BindingStore,
+    pub globals: GlobalStore,
 }
 
 pub struct Show {
@@ -141,6 +149,7 @@ pub struct Show {
     pub playbacks: Arc<RwLock<PlaybackStore>>,
     pub executors: Arc<RwLock<ExecutorStore>>,
     pub bindings: Arc<RwLock<BindingStore>>,
+    pub globals: Arc<RwLock<GlobalStore>>,
     paths: Option<StoreSettings>,
 }
 
@@ -157,6 +166,7 @@ impl Default for Show {
             playbacks: Arc::new(RwLock::new(PlaybackStore::new())),
             executors: Arc::new(RwLock::new(ExecutorStore::new())),
             bindings: Arc::new(RwLock::new(BindingStore::new())),
+            globals: Arc::new(RwLock::new(GlobalStore::new())),
             paths: None,
         }
     }
@@ -328,6 +338,7 @@ fn parse_store_json(
         StoreKind::Playbacks => LoadedStore::Playbacks(PlaybackStore::from_json_str(contents)?),
         StoreKind::Executors => LoadedStore::Executors(ExecutorStore::from_json_str(contents)?),
         StoreKind::Bindings => LoadedStore::Bindings(BindingStore::from_json_str(contents)?),
+        StoreKind::Globals => LoadedStore::Globals(GlobalStore::from_json_str(contents)?),
     })
 }
 
@@ -568,7 +579,9 @@ impl ShowData {
             }
             None => {
                 log::warn!("Missing '{}'; using empty default", StoreKind::Executors.filename());
-                ExecutorStore::new()
+                let mut s = ExecutorStore::new();
+                s.ensure_system_executors();
+                s
             }
         };
 
@@ -578,6 +591,14 @@ impl ShowData {
                 BindingStore::from_json_str(&s)?
             }
             None => BindingStore::new(),
+        };
+
+        let globals = match read_entry(StoreKind::Globals)? {
+            Some(s) => {
+                found_any = true;
+                GlobalStore::from_json_str(&s)?
+            }
+            None => GlobalStore::new(),
         };
 
         if require_any && !found_any {
@@ -595,6 +616,7 @@ impl ShowData {
             playbacks,
             executors,
             bindings,
+            globals,
         })
     }
 
@@ -736,6 +758,7 @@ impl Show {
         let playbacks = PlaybackStore::load_from_file(&store.playbacks);
         let executors = ExecutorStore::load_from_file(&store.executors);
         let bindings = BindingStore::load_from_file(&store.bindings);
+        let globals = GlobalStore::load_from_file(&store.globals);
 
         Self {
             patch: Arc::new(RwLock::new(patch)),
@@ -748,6 +771,7 @@ impl Show {
             playbacks: Arc::new(RwLock::new(playbacks)),
             executors: Arc::new(RwLock::new(executors)),
             bindings: Arc::new(RwLock::new(bindings)),
+            globals: Arc::new(RwLock::new(globals)),
             paths: Some(store.clone()),
         }
     }
@@ -763,7 +787,7 @@ impl Show {
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let entries: [(&str, String); 9] = [
+        let entries: [(&str, String); 10] = [
             (
                 StoreKind::Patch.filename(),
                 self.patch.read().unwrap().to_json_string()?,
@@ -799,6 +823,10 @@ impl Show {
             (
                 StoreKind::Bindings.filename(),
                 self.bindings.read().unwrap().to_json_string()?,
+            ),
+            (
+                StoreKind::Globals.filename(),
+                self.globals.read().unwrap().to_json_string()?,
             ),
         ];
 
@@ -867,6 +895,10 @@ impl Show {
             StoreKind::Presets => (
                 &paths.presets,
                 self.presets.read().unwrap().to_json_string()?,
+            ),
+            StoreKind::Globals => (
+                &paths.globals,
+                self.globals.read().unwrap().to_json_string()?,
             ),
             StoreKind::Patch | StoreKind::Layouts | StoreKind::Bindings => {
                 return Err(format!(
@@ -958,6 +990,7 @@ mod tests {
             loaded.executors.executors.len(),
             show.executors.read().unwrap().executors.len()
         );
+        assert_eq!(loaded.globals, *show.globals.read().unwrap());
 
         let mut parse_state = ParserState::default();
         parse_state.saved_effects = loaded.effects.parsed_specs();
@@ -1121,6 +1154,7 @@ mod tests {
             playbacks: dir.join("playbacks.json").to_string_lossy().into_owned(),
             executors: dir.join("executors.json").to_string_lossy().into_owned(),
             bindings: dir.join("bindings.json").to_string_lossy().into_owned(),
+            globals: dir.join("globals.json").to_string_lossy().into_owned(),
         };
 
         let mut show = Show::default();
@@ -1143,6 +1177,7 @@ mod tests {
             StoreKind::Executors,
             StoreKind::Effects,
             StoreKind::Presets,
+            StoreKind::Globals,
         ] {
             show.save_store(kind).unwrap();
             let path = Path::new(kind.configured_path(&store_settings));

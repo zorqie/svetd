@@ -10,6 +10,7 @@ pub struct CompiledChannel {
     pub fine_offset: Option<u16>,
     pub param: Arc<FloatParam>,
     pub dimmer: Option<Arc<FloatParam>>,
+    pub is_dimmer: bool,
 }
 
 pub struct Cell {
@@ -85,6 +86,7 @@ pub struct Fixture {
     pub universe: u16,
     pub profile: Arc<OflProfile>,
     pub has_physical_dimmer: bool,
+    pub ignore_grand_master: bool,
     pub parameters: HashMap<String, Arc<FloatParam>>,
     pub param_order: Vec<String>,
     pub cells: HashMap<String, Cell>,
@@ -210,6 +212,7 @@ impl Fixture {
                         fine_offset: slot.fine_offset,
                         param,
                         dimmer,
+                        is_dimmer: slot.channel.is_intensity(),
                     });
                 } else {
                     let param = parameters[&slot.param_name].clone();
@@ -223,6 +226,7 @@ impl Fixture {
                         fine_offset: slot.fine_offset,
                         param,
                         dimmer,
+                        is_dimmer: slot.channel.is_intensity(),
                     });
                 }
             }
@@ -234,6 +238,7 @@ impl Fixture {
             universe,
             profile,
             has_physical_dimmer,
+            ignore_grand_master: false,
             parameters,
             param_order,
             cells,
@@ -306,17 +311,35 @@ impl Fixture {
         resolved
     }
 
-    pub fn render(&self, dmx_buffer: &mut [u8], times_buffer: &mut [u64]) {
+    pub fn render(
+        &self,
+        dmx_buffer: &mut [u8],
+        times_buffer: &mut [u64],
+        gm_scale: f32,
+        gm_priority: u8,
+    ) {
         if self.address == 0 {
             return;
         }
+        let gm = gm_scale.clamp(0.0, 1.0);
         let base_addr = (self.address - 1) as usize;
         for ch in &self.compiled_channels {
             let mut val = ch.param.load();
             let mut time = ch.param.last_updated();
             if let Some(ref dim) = ch.dimmer {
-                val *= dim.load() / 255.0;
+                let dim_factor = dim.load() / 255.0;
+                let dim_prio = (dim.last_updated() >> 48) as u8;
+                if !self.ignore_grand_master && dim_prio <= gm_priority {
+                    val *= dim_factor * gm;
+                } else {
+                    val *= dim_factor;
+                }
                 time = time.max(dim.last_updated());
+            } else if ch.is_dimmer && !self.ignore_grand_master {
+                let prio = (time >> 48) as u8;
+                if prio <= gm_priority {
+                    val *= gm;
+                }
             }
             let norm = (val / 255.0).clamp(0.0, 1.0);
             if let Some(f_off) = ch.fine_offset {
@@ -403,7 +426,7 @@ mod tests {
             (255.0, 255, 255),
         ] {
             pan.store(val);
-            fix.render(&mut dmx, &mut times);
+            fix.render(&mut dmx, &mut times, 1.0, 200);
             assert_eq!(dmx[0], expected_msb, "Pan MSB for {}", val);
             assert_eq!(dmx[2], expected_lsb, "Pan LSB for {}", val);
             assert_eq!(dmx[1], 0x5A, "null slot DMX must remain untouched");
@@ -413,18 +436,18 @@ mod tests {
         // 8-bit .round() + virtual dimmer scaling & timestamp propagation
         dimmer.store(255.0);
         red.store(127.5);
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(dmx[3], 128);
 
         red.store(127.4);
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(dmx[3], 127);
 
         red.store(255.0);
         let red_ts = red.last_updated();
         dimmer.store(127.5);
         let dim_ts = dimmer.last_updated();
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(dmx[3], 128);
         assert_eq!(times[3], red_ts.max(dim_ts));
     }
@@ -447,7 +470,7 @@ mod tests {
 
         let mut dmx = [0u8; 32];
         let mut times = [0u64; 32];
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(&dmx[0..4], &[128, 0, 128, 0]);
 
         // Seed Pan in LiveWorkspace using param.load_base() (matching CommandProcessor::new)
@@ -470,7 +493,7 @@ mod tests {
         assert_eq!(up.transitions.len(), 1);
         assert_eq!(up.transitions[0].to, 255.0);
         pan.store(up.transitions[0].to);
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(&dmx[0..2], &[255, 255]);
 
         let rel = live.release_origin(
@@ -485,7 +508,7 @@ mod tests {
         assert_eq!(rel.transitions.len(), 1);
         assert_eq!(rel.transitions[0].to, 127.5);
         pan.store(rel.transitions[0].to);
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(&dmx[0..2], &[128, 0]);
     }
 
@@ -576,11 +599,110 @@ mod tests {
 
         let mut dmx = [0u8; 80];
         let mut times = [0u64; 80];
-        fix.render(&mut dmx, &mut times);
+        fix.render(&mut dmx, &mut times, 1.0, 200);
         assert_eq!(dmx[0], 0);
         assert_eq!(dmx[2], 200);
         assert_eq!(dmx[14], 111);
         assert_eq!(dmx[27], 222);
         assert_eq!(dmx[74], 155);
+    }
+
+    #[test]
+    fn test_b096_grand_master_16bit_matrix_and_ignore() {
+        // 1. 16-bit physical dimmer + 16-bit Pan + Red: GM scales ONLY Dimmer
+        let json_16 = r#"{
+            "name": "Test 16bit Dimmer",
+            "availableChannels": {
+                "Dimmer": {
+                    "fineChannelAliases": ["Dimmer fine"],
+                    "capability": { "type": "Intensity" }
+                },
+                "Pan": {
+                    "fineChannelAliases": ["Pan fine"],
+                    "capability": { "type": "Pan" }
+                },
+                "Red": {
+                    "capability": { "type": "ColorIntensity", "color": "Red" }
+                }
+            },
+            "modes": [
+                {
+                    "name": "5ch",
+                    "channels": ["Dimmer", "Dimmer fine", "Pan", "Pan fine", "Red"]
+                }
+            ]
+        }"#;
+        let profile_16 = Arc::new(serde_json::from_str::<OflProfile>(json_16).unwrap());
+        let mut fix_16 = Fixture::new("D16", 1, profile_16, 0);
+        fix_16.parameters["Dimmer"].store(255.0);
+        fix_16.parameters["Pan"].store(200.0);
+        fix_16.parameters["Red"].store(220.0);
+        let mut dmx = [0u8; 16];
+        let mut times = [0u64; 16];
+        fix_16.render(&mut dmx, &mut times, 0.5, 200);
+        assert_eq!(dmx[0], 128);
+        assert_eq!(dmx[1], 0);
+        // Pan (200/255 * 65535 = 51400 = 200, 200) and Red (220) untouched
+        assert_eq!(dmx[2], 200);
+        assert_eq!(dmx[3], 200);
+        assert_eq!(dmx[4], 220);
+
+        // ignore_grand_master = true bypasses GM completely even at 0.0
+        fix_16.ignore_grand_master = true;
+        fix_16.render(&mut dmx, &mut times, 0.0, 200);
+        assert_eq!(dmx[0], 255);
+        assert_eq!(dmx[1], 255);
+
+        // 2. Virtual-dimmer 2-pixel RGB matrix: both pixels scale with GM unless ignored
+        let json_mat = r#"{
+            "name": "Test RGB Matrix",
+            "availableChannels": {},
+            "matrix": {
+                "pixelKeys": [[["P1", "P2"]]],
+                "pixelGroups": { "RGB": "all" }
+            },
+            "templateChannels": {
+                "$pixelKey Red": { "capability": { "type": "ColorIntensity", "color": "Red" } },
+                "$pixelKey Green": { "capability": { "type": "ColorIntensity", "color": "Green" } },
+                "$pixelKey Blue": { "capability": { "type": "ColorIntensity", "color": "Blue" } }
+            },
+            "modes": [
+                {
+                    "name": "6ch",
+                    "channels": ["P1 Red", "P1 Green", "P1 Blue", "P2 Red", "P2 Green", "P2 Blue"]
+                }
+            ]
+        }"#;
+        let profile_mat = Arc::new(serde_json::from_str::<OflProfile>(json_mat).unwrap());
+        let mut fix_mat = Fixture::new("MAT", 1, profile_mat, 0);
+        fix_mat.parameters["Dimmer"].store(255.0);
+        fix_mat.cells["P1"].parameters["Red"].store(200.0);
+        fix_mat.cells["P2"].parameters["Blue"].store(160.0);
+        let mut mdmx = [0u8; 16];
+        let mut mtimes = [0u64; 16];
+        fix_mat.render(&mut mdmx, &mut mtimes, 0.5, 200);
+        assert_eq!(mdmx[0], 100);
+        assert_eq!(mdmx[5], 80);
+
+        fix_mat.ignore_grand_master = true;
+        fix_mat.render(&mut mdmx, &mut mtimes, 0.0, 200);
+        assert_eq!(mdmx[0], 200);
+        assert_eq!(mdmx[5], 160);
+
+        // 3. 3in1_pixel_bar (physical master Dimmer + cell RGB + Strobe)
+        let bar_profile =
+            Arc::new(OflProfile::load("config/profiles/3in1_pixel_bar.json").unwrap());
+        let bar = Fixture::new("B1", 1, bar_profile, 0);
+        bar.parameters["Dimmer"].store(200.0);
+        bar.parameters["Strobe"].store(150.0);
+        bar.cells["P1"].parameters["Red"].store(222.0);
+        bar.cells["Beam_1"].parameters["Warm_White"].store(180.0);
+        let mut bdmx = [0u8; 80];
+        let mut btimes = [0u64; 80];
+        bar.render(&mut bdmx, &mut btimes, 0.5, 200);
+        assert_eq!(bdmx[0], 100); // master Dimmer scaled
+        assert_eq!(bdmx[1], 150); // Strobe untouched
+        assert_eq!(bdmx[2], 180); // Beam 1 untouched
+        assert_eq!(bdmx[27], 222); // P1 Red untouched
     }
 }

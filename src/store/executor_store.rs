@@ -1,7 +1,26 @@
-use crate::param::executor::Executor;
+use crate::param::executor::{Executor, ExecutorType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+
+pub const DBO_EXECUTOR_ID: &str = "dbo";
+
+pub fn is_system_executor_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case(DBO_EXECUTOR_ID)
+}
+
+pub fn default_dbo_executor() -> Executor {
+    Executor {
+        name: "DBO".to_string(),
+        exec_type: ExecutorType::Toggle,
+        on_cmd: Some("gAll@0".to_string()),
+        off_cmd: None,
+        ease_in: None,
+        ease_out: None,
+        priority: 255,
+        quantize: None,
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutorStore {
@@ -14,9 +33,39 @@ impl ExecutorStore {
         Self::default()
     }
 
+    /// Ensure reserved system executors exist under their canonical IDs.
+    pub fn ensure_system_executors(&mut self) {
+        let non_canon_dbo: Vec<String> = self
+            .executors
+            .keys()
+            .filter(|k| is_system_executor_id(k) && k.as_str() != DBO_EXECUTOR_ID)
+            .cloned()
+            .collect();
+        for key in non_canon_dbo {
+            if let Some(exec) = self.executors.remove(&key) {
+                self.executors
+                    .entry(DBO_EXECUTOR_ID.to_string())
+                    .or_insert(exec);
+            }
+        }
+        self.executors
+            .entry(DBO_EXECUTOR_ID.to_string())
+            .or_insert_with(default_dbo_executor);
+    }
+
+    #[allow(dead_code)] // deletion guard for future CLI/API executor delete
+    pub fn remove_executor(&mut self, id: &str) -> Result<Option<Executor>, String> {
+        if is_system_executor_id(id) {
+            return Err("System executor 'dbo' cannot be deleted".to_string());
+        }
+        Ok(self.executors.remove(id))
+    }
+
     pub fn from_json_str(contents: &str) -> Result<Self, String> {
-        serde_json::from_str::<ExecutorStore>(contents)
-            .map_err(|e| format!("Failed to parse executors JSON: {}", e))
+        let mut store = serde_json::from_str::<ExecutorStore>(contents)
+            .map_err(|e| format!("Failed to parse executors JSON: {}", e))?;
+        store.ensure_system_executors();
+        Ok(store)
     }
 
     pub fn to_json_string(&self) -> Result<String, String> {
@@ -32,7 +81,9 @@ impl ExecutorStore {
                 log::warn!("Could not parse executors file: {}", path);
             }
         }
-        Self::new()
+        let mut store = Self::new();
+        store.ensure_system_executors();
+        store
     }
 
     pub fn save_to_file(&self, path: &str) {
@@ -71,6 +122,30 @@ mod tests {
         let x2 = store.executors.get("2").unwrap();
         assert!(!x2.name.is_empty());
         assert!(x2.on_cmd.is_some());
+
+        // Auto-seeded "dbo" system executor
+        let dbo = store.executors.get("dbo").expect("dbo must be auto-seeded");
+        assert_eq!(dbo.name, "DBO");
+        assert_eq!(dbo.exec_type, ExecutorType::Toggle);
+        assert_eq!(dbo.on_cmd.as_deref(), Some("gAll@0"));
+        assert_eq!(dbo.priority, 255);
+
+        // Non-deletable guard (case-insensitive)
+        let mut store_del = store.clone();
+        assert!(store_del.remove_executor("dbo").is_err());
+        assert!(store_del.remove_executor("DBO").is_err());
+        assert!(store_del.remove_executor("2").unwrap().is_some());
+
+        // User overrides on "dbo" in JSON are preserved (and casing normalized)
+        let custom = ExecutorStore::from_json_str(
+            r#"{"executors":{"DBO":{"name":"HouseSafe","exec_type":"Toggle","on_cmd":"gAll-gHouse@0","off_cmd":null,"ease_in":"1s","ease_out":"1s","priority":250}}}"#,
+        )
+        .unwrap();
+        assert!(!custom.executors.contains_key("DBO"));
+        let custom_dbo = custom.executors.get("dbo").unwrap();
+        assert_eq!(custom_dbo.name, "HouseSafe");
+        assert_eq!(custom_dbo.on_cmd.as_deref(), Some("gAll-gHouse@0"));
+        assert_eq!(custom_dbo.priority, 250);
 
         // Legacy fade_in/fade_out deserialize aliases + ease_in/ease_out serialization
         let legacy: Executor = serde_json::from_str(

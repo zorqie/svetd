@@ -282,22 +282,98 @@ pub fn hash_rand(seed: u64, slot: usize, period_idx: i64) -> f32 {
 pub enum ParamRef {
     Literal(f32),
     Param(ParamId),
+    /// Parse-time / persisted reference to a named runtime parameter
+    /// (e.g. `"global.fx_size"`, `"pb.1"`, `"pb.3.value"`).
+    /// Resolved to Param(ParamId) at bind time by the engine.
+    Named(String),
     /// Parse-time placeholder: index into EffectSpec.sub_effects.
     /// Resolved to Param(ParamId) at bind time by the engine.
     SubEffect(usize),
 }
 
 impl ParamRef {
+    /// Format a canonical named parameter ref for CLI / display output.
+    /// `"global.<name>"` renders as `"$<name>"`; other names render as-is.
+    pub fn format_named_cli(name: &str) -> String {
+        if let Some(rest) = name.strip_prefix("global.") {
+            format!("${}", rest)
+        } else {
+            name.to_string()
+        }
+    }
+
     /// Resolve this reference to a concrete f32 value.
     pub fn resolve(&self, registry: &super::registry::ParamRegistry) -> f32 {
         match self {
             ParamRef::Literal(v) => *v,
             ParamRef::Param(id) => registry.load_computed(*id),
+            ParamRef::Named(name) => {
+                panic!(
+                    "Unresolved Named('{}') reached runtime — must be resolved at bind time",
+                    name
+                )
+            }
             ParamRef::SubEffect(idx) => {
-                panic!("Unresolved SubEffect({}) reached runtime — must be resolved at bind time", idx)
+                panic!(
+                    "Unresolved SubEffect({}) reached runtime — must be resolved at bind time",
+                    idx
+                )
             }
         }
     }
+}
+
+fn is_valid_named_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parse a named runtime parameter reference (`$name`, `global.<name>`, `pb.<id>`, `pb.<id>.value`)
+/// into its canonical registry key (`"global.<name>"`, `"pb.<id>"`, or `"pb.<id>.value"`).
+pub fn parse_named_param_ref(val: &str) -> Option<String> {
+    let t = val.trim();
+    if let Some(name) = t.strip_prefix('$') {
+        return is_valid_named_ident(name).then(|| format!("global.{}", name));
+    }
+    if t.len() > 7 && t[..7].eq_ignore_ascii_case("global.") {
+        let name = &t[7..];
+        return is_valid_named_ident(name).then(|| format!("global.{}", name));
+    }
+    if t.len() > 3 && t[..3].eq_ignore_ascii_case("pb.") {
+        let rest = &t[3..];
+        if rest.len() > 6 && rest[rest.len() - 6..].eq_ignore_ascii_case(".value") {
+            let id = &rest[..rest.len() - 6];
+            return (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+                .then(|| format!("pb.{}.value", id));
+        }
+        return (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .then(|| format!("pb.{}", rest));
+    }
+    None
+}
+
+/// Parse a named duration reference (`$name`, `$name:b`, `$name:s`, `global.name:b`, `pb.3.value:s`),
+/// applying `default_unit` when `:b`/`:s` is omitted.
+pub fn parse_named_duration_ref(
+    val: &str,
+    default_unit: crate::settings::TimeUnit,
+) -> Option<EffectDuration> {
+    let t = val.trim();
+    let (base, unit) = if let Some(b) = t.strip_suffix(":b").or_else(|| t.strip_suffix(":B")) {
+        (b, crate::settings::TimeUnit::Beats)
+    } else if let Some(b) = t.strip_suffix(":s").or_else(|| t.strip_suffix(":S")) {
+        (b, crate::settings::TimeUnit::Seconds)
+    } else {
+        (t, default_unit)
+    };
+    let canon = parse_named_param_ref(base)?;
+    Some(match unit {
+        crate::settings::TimeUnit::Beats => EffectDuration::Beats(ParamRef::Named(canon)),
+        crate::settings::TimeUnit::Seconds => EffectDuration::Seconds(ParamRef::Named(canon)),
+    })
 }
 
 /// Duration expressed in seconds or beats.
@@ -419,6 +495,12 @@ impl Serialize for EffectDuration {
             EffectDuration::Beats(ParamRef::Literal(b)) => {
                 serializer.serialize_str(&format!("{}b", b))
             }
+            EffectDuration::Seconds(ParamRef::Named(n)) => {
+                serializer.serialize_str(&format!("{}:s", ParamRef::format_named_cli(n)))
+            }
+            EffectDuration::Beats(ParamRef::Named(n)) => {
+                serializer.serialize_str(&format!("{}:b", ParamRef::format_named_cli(n)))
+            }
             _ => {
                 #[derive(Serialize)]
                 enum Raw<'a> {
@@ -456,6 +538,17 @@ impl<'de> Deserialize<'de> for EffectDuration {
 
         match Helper::deserialize(deserializer)? {
             Helper::Str(s) => EffectDuration::parse_str(&s)
+                .or_else(|| {
+                    if s.ends_with(":b")
+                        || s.ends_with(":B")
+                        || s.ends_with(":s")
+                        || s.ends_with(":S")
+                    {
+                        parse_named_duration_ref(&s, crate::settings::TimeUnit::Seconds)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| serde::de::Error::custom(format!("invalid duration: {}", s))),
             Helper::Num(n) => Ok(EffectDuration::seconds(n)),
             Helper::FullSeconds { seconds } => Ok(EffectDuration::Seconds(seconds)),
@@ -533,6 +626,12 @@ fn format_fx_duration(d: &EffectDuration, subs: &[SubEffectSpec]) -> String {
                 "0s".to_string()
             }
         }
+        EffectDuration::Seconds(ParamRef::Named(n)) => {
+            format!("{}:s", ParamRef::format_named_cli(n))
+        }
+        EffectDuration::Beats(ParamRef::Named(n)) => {
+            format!("{}:b", ParamRef::format_named_cli(n))
+        }
         EffectDuration::Seconds(ParamRef::Param(id))
         | EffectDuration::Beats(ParamRef::Param(id)) => format!("p{}", id.0),
     }
@@ -567,6 +666,7 @@ fn format_param_ref_pct(p: &ParamRef, subs: &[SubEffectSpec]) -> String {
                 "0%".to_string()
             }
         }
+        ParamRef::Named(n) => ParamRef::format_named_cli(n),
         ParamRef::Param(id) => format!("p{}", id.0),
     }
 }

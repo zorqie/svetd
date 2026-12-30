@@ -268,7 +268,7 @@ pub(crate) fn parse_command_line_with_state(
         return Ok(None);
     }
     if line.starts_with('/') {
-        return Ok(Some(vec![path::parse_path_command(line)?]));
+        return Ok(Some(vec![path::parse_path_command(line, default_unit)?]));
     }
 
     let (verb, rest) = split_verb(line);

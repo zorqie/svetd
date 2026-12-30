@@ -11,6 +11,7 @@ pub enum InputTriggerSource {
     Midi,
     WebSocket(Option<String>),
     Cli,
+    Link,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

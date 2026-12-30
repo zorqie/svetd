@@ -1206,12 +1206,55 @@ fn value_kind_of_at(value: &AtValue) -> ValueKind {
     }
 }
 
+fn effect_preserves_static_base(spec: &crate::engine::fx::EffectSpec) -> bool {
+    if spec.op != crate::engine::fx::MathOp::Replace {
+        return true;
+    }
+    if let crate::engine::fx::EffectFn::PresetChase { mix, .. } = &spec.effect {
+        return !matches!(mix, crate::engine::fx::ParamRef::Literal(v) if *v >= 100.0);
+    }
+    false
+}
+
 fn param_set_of_at(target: &Target, value: &AtValue, presets: &PresetStore) -> ParamSet {
     if let Target::WithParameters(_, ps) = target {
         return ParamSet::Known(ps.iter().map(|s| s.to_lowercase()).collect());
     }
     match value {
-        AtValue::Level(_) | AtValue::Effect(_) => {
+        AtValue::Level(_) => ParamSet::Known(BTreeSet::from(["dimmer".to_string()])),
+        AtValue::Effect(spec) => {
+            if let crate::engine::fx::EffectFn::PresetChase { presets: names, .. } = &spec.effect {
+                let mut common: Option<BTreeSet<String>> = None;
+                let mut all_found = !names.is_empty();
+                for name in names {
+                    if let Some(preset) = presets.get(name) {
+                        if !preset.params.is_empty() {
+                            let keys: BTreeSet<String> =
+                                preset.params.keys().map(|k| k.to_lowercase()).collect();
+                            common = Some(match common {
+                                Some(acc) => acc.intersection(&keys).cloned().collect(),
+                                None => keys,
+                            });
+                            continue;
+                        }
+                    }
+                    all_found = false;
+                    break;
+                }
+                if all_found {
+                    if let Some(keys) = common.filter(|k| !k.is_empty()) {
+                        return ParamSet::Known(keys);
+                    }
+                }
+                return ParamSet::UnknownPreset(format!(
+                    "chase:{}",
+                    names
+                        .iter()
+                        .map(|n| n.to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
             ParamSet::Known(BTreeSet::from(["dimmer".to_string()]))
         }
         AtValue::Preset(name) => {
@@ -1426,6 +1469,14 @@ impl ProgrammerWorkspace {
                     } = tc_a.cmd
                     {
                         if chs_a.0.iter().any(|ch| b_set.contains(ch)) {
+                            if matches!(
+                                (val_a, val_b),
+                                (ChannelValue::Level(_), ChannelValue::Effect(spec_b))
+                                    if effect_preserves_static_base(spec_b)
+                            ) {
+                                new_commands.push(tc_a);
+                                continue;
+                            }
                             let kind_a = match val_a {
                                 ChannelValue::Level(_) => ValueKind::Level,
                                 ChannelValue::Effect(_) => ValueKind::Effect,
@@ -1512,6 +1563,15 @@ impl ProgrammerWorkspace {
                     {
                         let (elems_a, params_a) = extract_target_parts(target_a);
                         if !elems_a.iter().any(|e| seen_b.contains(&e.key())) {
+                            new_commands.push(tc_a);
+                            continue;
+                        }
+
+                        if matches!(
+                            (val_a, val_b),
+                            (AtValue::Level(_) | AtValue::Preset(_), AtValue::Effect(spec_b))
+                                if effect_preserves_static_base(spec_b)
+                        ) {
                             new_commands.push(tc_a);
                             continue;
                         }

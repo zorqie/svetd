@@ -87,6 +87,7 @@ pub struct EngineSnapshot {
     #[serde(serialize_with = "crate::store::id::serialize_numeric_sorted_map")]
     pub cuelists: BTreeMap<String, CueListSnapshot>,
     pub pgm: ProgrammerSnapshot,
+    pub quantize: crate::settings::QuantizeGrid,
 }
 
 #[derive(Debug, Clone)]
@@ -109,9 +110,13 @@ pub struct LifecycleTracker {
     cue_states: BTreeMap<String, LifecycleState>,
     list_states: BTreeMap<String, TrackedCueList>,
     pgm: ProgrammerSnapshot,
+    quantize: crate::settings::QuantizeGrid,
 }
 
 impl LifecycleTracker {
+    pub fn set_quantize(&mut self, grid: crate::settings::QuantizeGrid) {
+        self.quantize = grid;
+    }
     pub fn on_step_triggered(
         &mut self,
         list_id: &str,
@@ -419,6 +424,7 @@ impl LifecycleTracker {
             cues: self.cue_states.clone(),
             cuelists,
             pgm: self.pgm.clone(),
+            quantize: self.quantize,
         }
     }
 }
